@@ -21,12 +21,18 @@
 
 活性自检：所有被扫文件必须存在，`test_llm` 函数体必须截取成功且含哨兵点，
 纯函数定义处必须恰好 1 处。路径或正则一失效就判红，绝不让空集算通过。
+
+前端仓定位：优先读 `PANEL_FRONTEND_ROOT`（ci.yml / release.yml 都下发，指向
+checkout 进后端仓内部的 `./forkpanel-frontend`）；未设时回退本地兄弟目录。
+与 check-api-method.py / check_gate_holes.py 同口径。2026-11-28 实证：本守卫
+曾硬编码兄弟目录，CI 里三个前端文件全部找不到 ⇒ make guards 恒红。
 """
+import os
 from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
-FE = ROOT.parent / 'forkpanel-frontend'
+FE = Path(os.environ.get('PANEL_FRONTEND_ROOT') or (ROOT.parent / 'forkpanel-frontend'))
 FILES = {
     'settings.rs': ROOT / 'crates/panel-api/src/routes/settings.rs',
     'SettingsView.vue': FE / 'src/views/SettingsView.vue',

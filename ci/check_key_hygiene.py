@@ -28,11 +28,16 @@
 
 用法：python3 ci/check_key_hygiene.py [仓库根目录]
 """
+import os
 import re
 import sys
 from pathlib import Path
 
 ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
+# CI 把前端仓 checkout 进后端仓内部，并用 PANEL_FRONTEND_ROOT 指过去；
+# 本地两仓是兄弟目录。口径与 check-api-method.py 一致，不能硬编码兄弟目录。
+FE_ROOT = Path(os.environ.get('PANEL_FRONTEND_ROOT') or (ROOT.parent / 'forkpanel-frontend'))
+FE_REL = os.path.relpath(FE_ROOT, ROOT)
 fail = 0
 
 
@@ -112,8 +117,8 @@ CLI_DB = "crates/panel-cli/src/cmd/db.rs"
 CLI_KEY = "crates/panel-cli/src/cmd/key.rs"
 SETTINGS = "crates/panel-api/src/routes/settings.rs"
 OPENAPI_BE = "docs/api/openapi.yaml"
-OPENAPI_FE = "../forkpanel-frontend/src/api/openapi.yaml"
-FE_BACKUPS = "../forkpanel-frontend/src/views/BackupsView.vue"
+OPENAPI_FE = f"{FE_REL}/src/api/openapi.yaml"
+FE_BACKUPS = f"{FE_REL}/src/views/BackupsView.vue"
 
 print("== [1] encrypt 默认开启，四处一致 ==")
 be = production(BE_BACKUP)

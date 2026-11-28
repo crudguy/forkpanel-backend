@@ -188,7 +188,7 @@ echo "== [7] 前端可移植性与 XSS =="
 # ⚠ P1-4：前端已拆为独立仓（../forkpanel-frontend/src），硬编码 `web/src` 永远为假，
 #   规则[7] 永不执行、只打「骨架阶段跳过」——不是 [skip]、不判失败。改为与
 #   check-api-contract.sh 同款目录探测：先前端仓 src，再兜底旧 web/src。
-FE_DIR="${FE_DIR:-$ROOT/../forkpanel-frontend}"
+FE_DIR="${FE_DIR:-${PANEL_FRONTEND_ROOT:-$ROOT/../forkpanel-frontend}}"
 FE_SRC=""
 for cand in "$FE_DIR/src" "$ROOT/web/src"; do
   if [ -d "$cand" ]; then FE_SRC="$cand"; break; fi

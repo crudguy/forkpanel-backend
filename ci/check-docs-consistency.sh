@@ -20,7 +20,7 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
-FE="${FE_DIR:-$HERE/../forkpanel-frontend}"
+FE="${FE_DIR:-${PANEL_FRONTEND_ROOT:-$HERE/../forkpanel-frontend}}"
 CRATES="$HERE/crates"
 ALL_RS="$(find "$CRATES" -name '*.rs' -type f)"
 ALL_TOML="$(find "$CRATES" -name 'Cargo.toml' -type f)"

@@ -54,7 +54,10 @@ BACKEND_REL = 'docs/api/openapi.yaml'
 # 前端仓是独立 git 仓，默认同级；可用环境变量或第二参数覆盖。
 FRONTEND_REL = os.environ.get(
     'PANEL_FRONTEND_OPENAPI',
-    os.path.join('..', 'forkpanel-frontend', 'src', 'api', 'openapi.yaml'),
+    os.path.join(
+        os.environ.get('PANEL_FRONTEND_ROOT', os.path.join('..', 'forkpanel-frontend')),
+        'src', 'api', 'openapi.yaml',
+    ),
 )
 
 # flow mapping 里作为"结构"出现是合法的：值开头、逗号后、嵌套开始。

@@ -19,6 +19,9 @@
   [4] check-frontend-loc.sh：全文不再有 `exit 0`
   [5] 前端 Makefile：`check:` 的依赖列表含 contract，且 contract 目标跑同一个脚本
   [6] 前端 package.json 的 `check:contract` 与 Makefile 同源（防两处漂移）
+  [7] 所有读前端源码的守卫都吃 PANEL_FRONTEND_ROOT（2026-11-28：有守卫
+      硬编码兄弟目录，CI 把前端 checkout 进后端仓内部 ⇒ 三个文件找不到、
+      make guards 恒红；修一条不够，必须一次钉住全部）
 
 恒绿纪律：判据一律剔注释（本项目注释里大量出现 `exit 0` / `[skip]` 字样，
 直接 grep 会让注释冒充实现）；提取为空即判红，绝不当通过。
@@ -208,8 +211,43 @@ if "ci/check-contract.sh" in script:
 else:
     bad(f"package.json 的 check:contract 与 Makefile 漂移（实得：{script!r}）")
 
+# ───────────────────────────────────────────────────────────────────────────
+print("== [7] 前端路径守卫统一吃 PANEL_FRONTEND_ROOT ==")
+# CI 把前端仓 checkout 进后端仓内部（ci.yml / release.yml 的 `path:`），
+# 本地两仓才是兄弟目录。任何一处退回硬编码兄弟目录，CI 就会「找不到文件」
+# 恒红或静默跳过；逐个点名，避免只修用户当场看到的那一条。
+PATH_GUARDS = (
+    "ci/check-api-method.py",
+    "ci/check-api-contract.sh",
+    "ci/check_audit_wired.py",
+    "ci/check-docs-consistency.sh",
+    "ci/check-frontend-loc.sh",
+    "ci/check-layering.sh",
+    "ci/check-permissions.sh",
+    "ci/check-pkg-whitelist.sh",
+    "ci/check_gate_holes.py",
+    "ci/check_key_hygiene.py",
+    "ci/check_llm_test_tightening.py",
+    "ci/check_openapi.py",
+    "ci/check_site_rollback.py",
+    "ci/check-ui-guards.sh",
+)
+for rel in PATH_GUARDS:
+    src = strip_comments(read(ROOT / rel))
+    # 判据必须指向**代码**，不能只看 PANEL_FRONTEND_ROOT 字样：多个守卫的
+    # docstring 本来就在解释这个 env，字面匹配会让「删掉代码里的读取」恒绿。
+    if rel.endswith(".sh"):
+        wired = "PANEL_FRONTEND_ROOT:-" in src
+    else:
+        wired = bool(re.search(
+            r"os\.environ(?:\.get)?\(\s*['\"]PANEL_FRONTEND_ROOT['\"]", src))
+    if wired:
+        ok(f"{rel} 认 PANEL_FRONTEND_ROOT")
+    else:
+        bad(f"{rel} 退回硬编码前端路径——CI 布局（前端在后端仓内部）会找不到或静默跳过")
+
 if fail:
     print("✗ check_gate_holes：门禁接线未通过")
     sys.exit(1)
-print("PASS：3 个门禁洞的接线均已在位（行为由负向对照矩阵与真跑脚本覆盖）")
+print("PASS：3 个门禁洞 + 前端路径口径的接线均已在位（行为由负向对照矩阵与真跑脚本覆盖）")
 sys.exit(0)
