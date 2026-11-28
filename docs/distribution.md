@@ -6,7 +6,7 @@ ForkPanel 以**单一静态二进制 + 一键安装器**的形式分发。用户
 
 ```bash
 # 两步法（推荐）：先把脚本下载到本地，确认完整再执行，避免管道中途断流半执行
-TAG=v0.1.1
+TAG=v0.1.0
 wget -O get-panel.sh https://raw.githubusercontent.com/crudguy/forkpanel-backend/$TAG/deploy/get-panel.sh
 # curl 备选：curl -fSL --retry 5 --retry-delay 2 -o get-panel.sh <同一 URL>
 sudo sh get-panel.sh
@@ -23,16 +23,16 @@ sudo sh get-panel.sh
 
 ```bash
 # 两步法：TAG 钉死取脚本的版本（信任根），PANEL_VERSION 只影响执行时下载的二进制
-TAG=v0.1.1
+TAG=v0.1.0
 wget -O get-panel.sh https://raw.githubusercontent.com/crudguy/forkpanel-backend/$TAG/deploy/get-panel.sh
-PANEL_VERSION=0.1.1 sudo -E sh get-panel.sh
+PANEL_VERSION=0.1.0 sudo -E sh get-panel.sh
 ```
 
 ## 仅下载验签、不安装（调试 / 审计）
 
 ```bash
 # 两步法：先下载，再传 --no-install 仅验签不安装
-TAG=v0.1.1
+TAG=v0.1.0
 wget -O get-panel.sh https://raw.githubusercontent.com/crudguy/forkpanel-backend/$TAG/deploy/get-panel.sh
 sudo sh get-panel.sh --no-install
 ```
@@ -62,7 +62,7 @@ PANEL_CACHE_DIR=/data/forkpanel-cache sudo -E sh get-panel.sh
 
 ```bash
 # 两步法：先下载钉死版本 tag（$TAG）的脚本，执行时切到自建/镜像源
-TAG=v0.1.1
+TAG=v0.1.0
 wget -O get-panel.sh https://raw.githubusercontent.com/crudguy/forkpanel-backend/$TAG/deploy/get-panel.sh
 PANEL_RELEASE_BASE=https://releases.forkpanel.dev sudo -E sh get-panel.sh
 ```
@@ -102,6 +102,12 @@ sudo panel uninstall        # 等价于 /usr/local/bin/panel --config /etc/forkp
 > ⚠ 轮换后，此前已发布的 Release 资产仍由**旧私钥**签名，新公钥验不过——
 > 用户必须钉到轮换后重新发版的 tag（见「安装指定版本」），并重新拉取安装器。
 > 这也是宣发一律钉死版本 tag、不从 `main` 实时取脚本的原因之一。
+>
+> **覆盖同 tag 发版时更要注意**：本次是强移 `v0.1.0` tag 到新 commit 并重跑流水线，
+> 资产被同名覆盖，但**已经下载到用户机器上的旧安装器（内嵌旧公钥）和旧 tarball 缓存
+> 不会自动更新**。用户必须重新按两步法拉取 `$TAG/deploy/get-panel.sh`，并清理
+> `PANEL_CACHE_DIR`（默认 `~/.cache/forkpanel-install`）里的旧缓存；否则验签会失败。
+> 宣发必须明确说明「同一版本号内容已替换」，不要只说升级。
 
 ### 首次发布前：生成并配置正式密钥（一次性）
 
