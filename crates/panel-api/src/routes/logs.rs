@@ -31,6 +31,8 @@ pub struct ReadQ {
     pub grep: Option<String>,
     pub level: Option<String>,
     pub since: Option<i64>,
+    /// 截止时间戳（含）；仅 read 端点支持，download/stats 契约未声明。
+    pub until: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -83,6 +85,11 @@ pub async fn read(
     }
 
     let src = find_source(&state, &id).await?;
+    if let (Some(s), Some(u)) = (q.since, q.until) {
+        if s > u {
+            return Err(ApiError::bad_request("until", "截止时间戳不得早于起始时间戳"));
+        }
+    }
     let lines = q.lines.unwrap_or(200).min(MAX_LINES);
 
     // grep 长度限制：超长 pattern 会让匹配退化
@@ -99,6 +106,7 @@ pub async fn read(
         level: q.level,
         follow: false,
         since_unix: q.since,
+        until_unix: q.until,
     };
     let out = state.os.logs().read(&src, query).await?;
     let dtos: Vec<LineDto> = out.into_iter().map(|l| LineDto {
@@ -156,7 +164,7 @@ pub async fn download(
         g => g,
     };
     let query = panel_os::LogQuery {
-        lines, grep, level: q.level, follow: false, since_unix: q.since,
+        lines, grep, level: q.level, follow: false, since_unix: q.since, until_unix: None,
     };
     let out = state.os.logs().read(&src, query).await?;
 
@@ -231,7 +239,7 @@ pub async fn stats(
         g => g,
     };
     let query = panel_os::LogQuery {
-        lines, grep, level: q.level, follow: false, since_unix: q.since,
+        lines, grep, level: q.level, follow: false, since_unix: q.since, until_unix: None,
     };
     let out = state.os.logs().read(&src, query).await?;
     let nb = q.buckets.unwrap_or(12).clamp(1, 60);
@@ -486,4 +494,14 @@ mod tests {
             assert!(!hay.contains(p) || hay.contains(p));
         }
     }
+    /// 契约声明了 `until`：必须真的传进 LogQuery，不能只写在 openapi 里没人读。
+    #[test]
+    fn read_endpoint_wires_until_into_query() {
+        let prod = panel_testutil::production_source(include_str!("logs.rs"));
+        assert_eq!(prod.matches("until_unix: q.until").count(), 1,
+            "read 必须把 until 传进 LogQuery（恰好一处）");
+        assert_eq!(prod.matches("until_unix: None").count(), 2,
+            "download/stats 契约未声明 until，必须显式留空（恰好两处）");
+    }
+
 }

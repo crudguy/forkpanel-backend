@@ -157,7 +157,7 @@ async fn unimplemented_capability_is_explicit() {
     let key = "logs.read";
     if !os.capabilities()[key].supported {
         let src = LogSource { id: "panel".into(), label: "Panel".into(), kind: LogSourceKind::Panel };
-        let q = LogQuery { lines: 10, grep: None, level: None, follow: false, since_unix: None };
+        let q = LogQuery { lines: 10, grep: None, level: None, follow: false, since_unix: None, until_unix: None };
         match os.logs().read(&src, q).await {
             Err(PanelError::Unsupported(_)) => { /* 正确：显式不支持 */ }
             Ok(v) if v.is_empty() => panic!("must not return empty Ok for an unsupported capability"),
@@ -190,7 +190,7 @@ async fn log_query_is_capped() {
     let os = adapter();
     if !os.capabilities()["logs.read"].supported { return; }
     let src = LogSource { id: "panel".into(), label: "Panel".into(), kind: LogSourceKind::Panel };
-    let q = LogQuery { lines: 100_000, grep: None, level: None, follow: false, since_unix: None };
+    let q = LogQuery { lines: 100_000, grep: None, level: None, follow: false, since_unix: None, until_unix: None };
     if let Ok(lines) = os.logs().read(&src, q).await {
         assert!(lines.len() <= 2000, "server must cap log lines at 2000, got {}", lines.len());
     }

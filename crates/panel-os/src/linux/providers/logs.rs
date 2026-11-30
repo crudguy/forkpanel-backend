@@ -63,7 +63,7 @@ pub(super) fn read_file_tail(path: &Path, n: usize, grep: Option<&str>, q: &LogQ
         // 文件源的行没有时间戳：since 命中不了任何行——这是诚实的（"只要某时刻
         // 之后的日志"，而我们从不知道这些行的时刻），前端会按数据禁用该控件。
         .filter(|l| crate::traits::level_matches(q.level.as_deref(), l.level.as_deref(), &l.text))
-        .filter(|l| q.since_unix.map(|s| l.ts_unix.is_some_and(|t| t >= s)).unwrap_or(true))
+        .filter(|l| crate::traits::ts_in_window(l.ts_unix, q))
         .collect();
     if out.len() > n { out = out.split_off(out.len() - n); }
     out
@@ -144,6 +144,7 @@ pub(super) async fn journal_read(src: &LogSource, n: usize, q: &LogQuery) -> Res
     args.extend(journal_source_args(src));
     // since 走 journalctl 原生参数：@<unix> 精确到秒，服务端过滤，无需拉回再丢
     if let Some(s) = q.since_unix { args.push("--since".into()); args.push(format!("@{s}")); }
+    if let Some(u) = q.until_unix { args.push("--until".into()); args.push(format!("@{u}")); }
     let aref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let out = crate::cmd::run(
         Bin::Journalctl, &aref,
@@ -154,6 +155,7 @@ pub(super) async fn journal_read(src: &LogSource, n: usize, q: &LogQuery) -> Res
         .filter_map(parse_journal_json)
         .filter(|l| q.grep.as_deref().map(|g| g.is_empty() || l.text.contains(g)).unwrap_or(true))
         .filter(|l| crate::traits::level_matches(q.level.as_deref(), l.level.as_deref(), &l.text))
+        .filter(|l| crate::traits::ts_in_window(l.ts_unix, q))
         .collect();
     if lines.len() > n { lines = lines.split_off(lines.len() - n); }
     Ok(lines)

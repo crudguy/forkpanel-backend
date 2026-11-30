@@ -278,11 +278,11 @@ pub async fn follow_source(
     // level / since 一路传到 provider：此前这里硬编码 None，SSE 端点文档化的 level/since
     // 参数被静默丢弃（历史补读与实时流都必须尊重它们，否则"跟随中切的筛选"只对一次性读生效）
     let history = state.os.logs().read(&src, panel_os::LogQuery {
-        lines: n, grep: filter.clone(), level: level.clone(), follow: false, since_unix: since,
+        lines: n, grep: filter.clone(), level: level.clone(), follow: false, since_unix: since, until_unix: None,
     }).await.unwrap_or_default();
 
     let rx = match state.os.logs().follow(&src, panel_os::LogQuery {
-        lines: n, grep: filter, level, follow: true, since_unix: since,
+        lines: n, grep: filter, level, follow: true, since_unix: since, until_unix: None,
     }).await {
         Ok(rx) => rx,
         Err(e) => {

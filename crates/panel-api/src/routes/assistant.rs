@@ -211,7 +211,7 @@ async fn collect(state: &Shared) -> Ctx {
 async fn collect_err_lines(os: &dyn panel_os::OsAdapter) -> Vec<String> {
     let Ok(srcs) = os.logs().sources().await else { return Vec::new() };
     let Some(sys) = srcs.into_iter().find(|s| s.id == "system") else { return Vec::new() };
-    let q = LogQuery { lines: 200, grep: None, level: None, follow: false, since_unix: None };
+    let q = LogQuery { lines: 200, grep: None, level: None, follow: false, since_unix: None, until_unix: None };
     let Ok(lines) = os.logs().read(&sys, q).await else { return Vec::new() };
     lines
         .into_iter()

@@ -168,7 +168,7 @@ mod user_provider_tests {
         let f = d.join("app.log");
         std::fs::write(&f, "started ok\nconnection failed\nserved request\nwarn: disk low\nboom panic\n").unwrap();
 
-        let base = LogQuery { lines: 100, grep: None, level: None, follow: false, since_unix: None };
+        let base = LogQuery { lines: 100, grep: None, level: None, follow: false, since_unix: None, until_unix: None };
 
         // 不筛：5 行全在
         assert_eq!(read_file_tail(&f, 100, None, &base).len(), 5);

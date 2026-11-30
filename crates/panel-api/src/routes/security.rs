@@ -242,7 +242,7 @@ pub async fn ssh_logins(
             grep: Some("sshd".into()),
             level: None,
             follow: false,
-            since_unix: None,
+            since_unix: None, until_unix: None,
         }).await?;
         source = "journald";
         for l in lines {

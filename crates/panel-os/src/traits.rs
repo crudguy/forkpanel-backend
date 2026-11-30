@@ -784,6 +784,19 @@ pub struct LogQuery {
     pub level: Option<String>,
     pub follow: bool,
     pub since_unix: Option<i64>,
+    /// 截止时间戳（含）；None = 不限。契约 `/logs/{id}?until=` 的唯一消费者。
+    pub until_unix: Option<i64>,
+}
+
+/// since/until 的统一口径。抽公共函数而非三处各写 filter：
+/// 文件源没有时间戳，有界查询时如实过滤掉（不伪造"在窗口内"）。
+pub fn ts_in_window(ts: Option<i64>, q: &LogQuery) -> bool {
+    let t = match ts {
+        Some(t) => t,
+        None => return q.since_unix.is_none() && q.until_unix.is_none(),
+    };
+    q.since_unix.map(|s| t >= s).unwrap_or(true)
+        && q.until_unix.map(|u| t <= u).unwrap_or(true)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2662,5 +2675,42 @@ mod tests {
         assert!(!level_matches(Some("info"), None, "GET / 200"));
         // 未知档位请求不匹配任何行（不静默放行）
         assert!(!level_matches(Some("verbose"), None, "verbose debug output"));
+    }
+}
+
+
+#[cfg(test)]
+mod log_window_tests {
+    use super::*;
+
+    fn q(since: Option<i64>, until: Option<i64>) -> LogQuery {
+        LogQuery { lines: 10, grep: None, level: None, follow: false,
+                   since_unix: since, until_unix: until }
+    }
+
+    #[test]
+    fn until_is_inclusive_and_bounded_by_since() {
+        let both = q(Some(100), Some(110));
+        assert!(ts_in_window(Some(100), &both));
+        assert!(ts_in_window(Some(110), &both), "until 必须是闭区间");
+        assert!(!ts_in_window(Some(99), &both));
+        assert!(!ts_in_window(Some(111), &both));
+    }
+
+    #[test]
+    fn one_sided_windows_keep_original_semantics() {
+        let open = q(None, None);
+        assert!(ts_in_window(None, &open));
+        assert!(ts_in_window(Some(5), &open));
+        assert!(ts_in_window(Some(111), &q(Some(100), None)));
+        assert!(ts_in_window(Some(99), &q(None, Some(110))));
+    }
+
+    #[test]
+    fn untimestamped_file_lines_are_excluded_when_window_is_bounded() {
+        // 文件源没有时间戳：有界查询不能假装它在窗口内（与 since 同口径）
+        assert!(!ts_in_window(None, &q(Some(100), None)));
+        assert!(!ts_in_window(None, &q(None, Some(110))));
+        assert!(ts_in_window(None, &q(None, None)));
     }
 }

@@ -397,7 +397,7 @@ impl LogProvider for MockLogs {
         })
         .filter(|l| q.grep.as_deref().map(|g| g.is_empty() || l.text.contains(g)).unwrap_or(true))
         .filter(|l| crate::traits::level_matches(q.level.as_deref(), l.level.as_deref(), &l.text))
-        .filter(|l| q.since_unix.map(|s| l.ts_unix.is_some_and(|t| t >= s)).unwrap_or(true))
+        .filter(|l| crate::traits::ts_in_window(l.ts_unix, &q))
         .collect())
     }
     async fn follow(&self, _s: &LogSource, _q: LogQuery) -> Result<Receiver<LogLine>> {
