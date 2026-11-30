@@ -52,6 +52,7 @@ pub mod sse;
 pub mod totp;
 pub mod webhook;
 pub mod alert;
+pub mod alert_rules;
 pub mod audit_chain;
 pub mod ssh_login;
 

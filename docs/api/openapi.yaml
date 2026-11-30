@@ -606,6 +606,29 @@ components:
         推送站内通知（source=security）；同窗内每站至多一条（时间桶去重），攻击持续则每窗一条。
         告警进站内通知中心。
 
+    # ───────────── 外部告警事件规则（G8） ─────────────
+    AlertRule:
+      type: object
+      required: [event, enabled, min_interval_secs]
+      properties:
+        event:
+          type: string
+          enum: [backup.failed, cert.failed, job.failed, login.lockout]
+          description: 事件名（固定集合；未知事件会被拒绝）
+        enabled: { type: boolean, description: 是否允许该事件外发 }
+        min_interval_secs:
+          type: integer
+          minimum: 1
+          maximum: 86400
+          description: 同事件节流窗口（秒），默认 300
+      description: 一条外部告警事件规则。文件里缺失的事件按默认补齐，不会静默漏告警。
+    AlertRules:
+      type: object
+      properties:
+        configured: { type: boolean, description: 是否已配置外部 webhook；false 时规则不生效，PUT 会拒绝 }
+        rules: { type: array, items: { $ref: '#/components/schemas/AlertRule' } }
+      description: 外部告警规则集合。与 webhook 地址同目录存文件，不依赖数据库。
+
     # ───────────── 软件包 ─────────────
     Package:
       type: object
@@ -1865,6 +1888,46 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Envelope', properties: { data: { $ref: '#/components/schemas/Directories' } } }
+
+  /api/v1/system/alert-rules:
+    get:
+      operationId: get_system_alert_rules
+      tags: [system]
+      summary: 外部告警事件规则（读需 system.view）
+      description: |
+        规则与 webhook 地址同目录存文件，不依赖数据库；文件缺失 / 损坏时按默认规则
+        （全部启用、窗口 300 秒）执行，绝不静默关闭告警。`configured=false` 表示
+        尚未配置外部告警通道，此时规则写了也不生效。
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Envelope', properties: { data: { $ref: '#/components/schemas/AlertRules' } } }
+    put:
+      operationId: put_system_alert_rules
+      tags: [system]
+      summary: 更新外部告警事件规则（写需 system.manage；须覆盖全部事件）
+      description: |
+        未配置外部告警通道时返回 400，不假装规则已生效。未知事件 / 重复事件 /
+        窗口越界 / 缺少事件同样返回 400。写入为同目录临时文件 + rename 原子替换。
+      security: [cookieAuth, csrfHeader]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rules]
+              properties:
+                rules: { type: array, items: { $ref: '#/components/schemas/AlertRule' } }
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Envelope', properties: { data: { type: object, properties: { ok: { type: boolean }, rules: { type: array, items: { $ref: '#/components/schemas/AlertRule' } } } } } }
+        '400': { description: 未配置通道 / 事件非法 / 窗口越界 / 缺少事件 }
 
   /api/v1/system/restart:
     post:

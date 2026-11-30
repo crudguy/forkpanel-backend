@@ -30,13 +30,12 @@
 //! 静默跳过，**不报错也不假装发出**。配了但发送失败 → 返回 `Err` 由调用方记 warn，
 //! **绝不因此中断业务**（备份失败的原因不该被「告警发不出去」覆盖掉）。
 
-use crate::webhook;
+use crate::{alert_rules, webhook};
 use panel_core::Result;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::Duration;
 
 /// 配置文件名。与 `deploy/notify-failure.sh` 里的 `WH=/etc/forkpanel/alert-webhook`
 /// 及 `ci/check_logging.py` 的清单**必须一致**——改这里就要同步改那两处。
@@ -60,7 +59,9 @@ pub const MAX_PER_HOUR: usize = 30;
 /// 生命周期与进程一致：`serve` 启动时 `load` 一次，之后只读（除节流用的内部计数）。
 pub struct AlertSink {
     url: String,
-    min_interval: Duration,
+    /// 规则文件所在目录。每次 fire 时重读，让设置页改完规则立即生效，
+    /// 不必重启进程（告警是旁路，重启代价远大于一次文件读）。
+    config_dir: std::path::PathBuf,
     /// 每个 event 上次外发的时间（Unix 秒）。只用于节流，丢了也不影响正确性
     /// ⇒ 中毒可恢复，符合 `sync::lock_recover` 的适用前提。
     last: Mutex<HashMap<String, i64>>,
@@ -75,7 +76,7 @@ impl AlertSink {
         webhook::validate_url(url)?;
         Ok(Self {
             url: url.to_string(),
-            min_interval: Duration::from_secs(DEFAULT_MIN_INTERVAL_SECS),
+            config_dir: std::path::PathBuf::new(),
             last: Mutex::new(HashMap::new()),
         })
     }
@@ -100,7 +101,10 @@ impl AlertSink {
             return None;
         }
         match Self::new(url) {
-            Ok(s) => Some(s),
+            Ok(mut s) => {
+                s.config_dir = config_dir.to_path_buf();
+                Some(s)
+            },
             Err(e) => {
                 eprintln!(
                     "[panel] 告警配置被忽略 {}: {e}（只接受 http(s) 绝对 URL）",
@@ -111,12 +115,20 @@ impl AlertSink {
         }
     }
 
-    /// 外发一条告警。返回 `Ok(true)` = 真的发出去了；`Ok(false)` = 被节流拦下。
+    /// 规则文件所在目录（给规则 CRUD 端点读写；未配置通道时为 `new` 的空路径）。
+    pub fn config_dir(&self) -> &Path { &self.config_dir }
+
+    /// 外发一条告警。返回 `Ok(true)` = 真的发出去了；`Ok(false)` = 规则关闭或被节流。
     ///
     /// 调用方纪律：**永远不要 `?` 到业务流程上**——告警失败不能改变业务结果。
     pub async fn fire(&self, event: &str, detail: &str) -> Result<bool> {
+        let rule = alert_rules::rule_for(&alert_rules::load(&self.config_dir), event);
+        if !rule.enabled {
+            // 用户显式关闭该事件，静默即可（不是故障，不刷日志）
+            return Ok(false);
+        }
         let now = panel_core::now_unix();
-        if !self.claim(event, now) {
+        if !self.claim(event, now, rule.min_interval_secs) {
             // 节流是常态（每分钟任务持续失败），不刷 journald
             eprintln!("[panel] 告警被节流：{event}");
             return Ok(false);
@@ -138,10 +150,9 @@ impl AlertSink {
 
     /// 抢占节流名额：允许则记账并返回 true。抽成独立函数以便单测覆盖
     /// 「窗口内拒绝 / 窗口外放行 / 时钟回拨」三种情况。
-    fn claim(&self, event: &str, now: i64) -> bool {
+    fn claim(&self, event: &str, now: i64, window_secs: u64) -> bool {
         let mut last = panel_core::sync::lock_recover(&self.last);
-        let window = self.min_interval.as_secs();
-        if !throttle_allows(last.get(event).copied(), now, window) {
+        if !throttle_allows(last.get(event).copied(), now, window_secs) {
             return false;
         }
         // 跨事件的总量闸门：只留最近一小时内的记录，顺带把 map 限制在
@@ -305,6 +316,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 规则文件必须真的改变外发行为：关掉的事件不投递，未关的仍走到投递。
+    #[tokio::test]
+    async fn fire_honors_disabled_rule_from_file() {
+        let dir = std::env::temp_dir().join(format!("fp-alert-fire-rule-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join(WEBHOOK_FILE), "http://127.0.0.1:1/never\n").unwrap();
+        let mut rules = alert_rules::defaults();
+        rules[0].enabled = false;
+        std::fs::write(dir.join(alert_rules::RULES_FILE), serde_json::to_vec(&rules).unwrap()).unwrap();
+        let sink = AlertSink::load(&dir).expect("合法 webhook 应加载成功");
+        // 关闭的事件：直接返回 false，不发网络请求（不可达地址也不会报错）
+        assert!(!sink.fire(events::BACKUP_FAILED, "x").await.unwrap());
+        // 未关闭的事件：确实往下走到投递（端口 1 不可达 → Err；curl 缺失也会 Err）。
+        // 这条防止「fire 无条件 return false」让上一条假绿。
+        assert!(sink.fire(events::CERT_FAILED, "x").await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 节流记账必须真的拦住第二次调用（而不是只让纯函数返回 false）。
     #[tokio::test]
     async fn fire_throttles_second_call_in_same_window() {
@@ -312,9 +341,9 @@ mod tests {
         // 故这里只验证 claim 的记账行为，不真发网络请求。
         let s = AlertSink::new("http://127.0.0.1:1/never").unwrap();
         let now = panel_core::now_unix();
-        assert!(s.claim(events::JOB_FAILED, now), "首次应抢到名额");
-        assert!(!s.claim(events::JOB_FAILED, now), "同窗口第二次必须被拦");
+        assert!(s.claim(events::JOB_FAILED, now, DEFAULT_MIN_INTERVAL_SECS), "首次应抢到名额");
+        assert!(!s.claim(events::JOB_FAILED, now, DEFAULT_MIN_INTERVAL_SECS), "同窗口第二次必须被拦");
         // 不同事件互不影响
-        assert!(s.claim(events::CERT_FAILED, now), "不同 event 各自记账");
+        assert!(s.claim(events::CERT_FAILED, now, DEFAULT_MIN_INTERVAL_SECS), "不同 event 各自记账");
     }
 }

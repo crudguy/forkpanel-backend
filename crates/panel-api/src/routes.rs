@@ -8,6 +8,7 @@
 //! 不伪造数据、不留"半成品假成功"——能力缺失 = 明确告知，而非伪装成功。
 
 pub mod apps;
+pub mod alert_rules;
 pub mod auth;
 pub mod cron;
 pub mod cron_templates;
@@ -111,6 +112,9 @@ pub fn build_router(state: Shared) -> Router {
         .route("/api/v1/metrics/history", get(system::history))
         .route("/api/v1/system/users", get(system::users))
         .route("/api/v1/system/directories", get(system::directories))
+        // 外部告警事件规则（启停 / 节流窗口）。规则与 webhook 地址同目录存文件，
+        // 库挂掉时仍能按既定规则外发；GET 需 system.view，PUT 需 system.manage。
+        .route("/api/v1/system/alert-rules", get(alert_rules::get_rules).put(alert_rules::put_rules))
         .route("/api/v1/system/restart", post(system::restart))
         .route("/api/v1/system/reboot", post(system::reboot))
         .route("/api/v1/system/upgrade/check", get(system::upgrade_check))
@@ -744,6 +748,17 @@ mod tests {
             prod.matches(r#".route("/api/v1/audit/export", get(audit::export))"#).count(),
             1,
             "审计导出路由必须恰好挂载一次"
+        );
+    }
+
+    /// 告警规则端点必须真的挂进路由：漏挂时前端拿到 404，而规则模块单测全绿。
+    #[test]
+    fn alert_rules_route_is_wired_as_get_and_put() {
+        let prod = crate::test_support::production_source(include_str!("routes.rs"));
+        assert_eq!(
+            prod.matches(r#".route("/api/v1/system/alert-rules", get(alert_rules::get_rules).put(alert_rules::put_rules))"#).count(),
+            1,
+            "告警规则路由必须恰好挂载一次（GET 读 + PUT 写）"
         );
     }
 
