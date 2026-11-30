@@ -465,6 +465,8 @@ pub fn build_router(state: Shared) -> Router {
         .route("/api/v1/auth/mfa/enroll", post(auth::mfa_enroll))
         .route("/api/v1/auth/mfa/verify", post(auth::mfa_verify))
         .route("/api/v1/auth/mfa/disable", post(auth::mfa_disable))
+        // 二次提权：已登录 + 已绑 MFA 才能换取 15 分钟内存态高权限。
+        .route("/api/v1/auth/elevate", post(auth::elevate))
         .merge(system_r)
         .merge(proc_r)
         .merge(svc_r)
@@ -782,5 +784,34 @@ mod tests {
             body.contains("perm::AUDIT_VIEW"),
             "导出必须要求 AUDIT_VIEW，否则等于把审计材料对无权限角色敞开"
         );
+    }
+
+    /// 高危操作必须逐个显式接二次提权门：漏一个就等于「管理模式」形同虚设，
+    /// 而普通行为测试（未提权也能重启）在 mock 环境里不会变红。
+    #[test]
+    fn high_risk_handlers_are_elevation_gated() {
+        let cases: [(&str, &str, usize, &str); 4] = [
+            (include_str!("routes/system.rs"),
+             "crate::auth::require_elevated(&s, crate::now_unix())?;", 3,
+             "restart / reboot / upgrade"),
+            (include_str!("routes/expose.rs"),
+             "crate::auth::require_elevated(&s, crate::now_unix())?;", 2,
+             "expose apply / remove"),
+            (include_str!("routes/security.rs"),
+             "crate::auth::require_elevated(&s, crate::now_unix())?;", 1,
+             "ssh_port_set"),
+            (include_str!("routes/terminal.rs"),
+             "crate::auth::require_elevated(&auth.0, crate::now_unix()).is_err()", 1,
+             "terminal WS 升级"),
+        ];
+        for (src, needle, want, who) in cases {
+            let prod = crate::test_support::production_source(src);
+            let got = prod.matches(needle).count();
+            assert_eq!(got, want, "{who}：提权门应恰好 {want} 处，实际 {got} 处");
+        }
+        // needle 运行时拼出来，避免守卫自身源码里的字面量被计入（自匹配恒绿）。
+        let src = include_str!("routes.rs");
+        let needle = format!(r#".route("/api/v1/auth/elevate", {}(auth::elevate))"#, "post");
+        assert_eq!(src.matches(&needle).count(), 1, "提权端点必须真的挂进路由");
     }
 }

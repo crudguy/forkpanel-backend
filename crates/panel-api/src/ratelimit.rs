@@ -45,6 +45,11 @@ const WINDOW: Duration = Duration::from_secs(60);
 /// journald、跑 apt/docker 子进程，单次成本与一次小写入相当，且都能被无限重放。
 const READ_LIMIT: usize = 30;
 
+/// 二次提权专用档：5 次 / 5 分钟。TOTP 只有 6 位且 ±1 步漂移，
+/// 5 次足以覆盖「输错一位再试」与时钟略偏，又能把在线爆破压到极低。
+const ELEVATE_LIMIT: usize = 5;
+const ELEVATE_WINDOW: Duration = Duration::from_secs(300);
+
 /// key 数硬上限（同 LoginGuard 的 `MAX_KEYS` 思路）：防止被构造出无限多 key。
 /// 真实场景 = 用户数 × 动作数，10k 足够。
 const MAX_KEYS: usize = 10_000;
@@ -107,6 +112,11 @@ impl ActionLimiter {
     /// 只读高成本档位（30 次 / 60 秒）
     pub fn read() -> Self {
         Self::new(READ_LIMIT, WINDOW)
+    }
+
+    /// TOTP 二次提权专用档位（5 次 / 5 分钟）
+    pub fn elevation() -> Self {
+        Self::new(ELEVATE_LIMIT, ELEVATE_WINDOW)
     }
 
     /// 放行返回 `Ok(())` 并记账；超限返回 `Err(retry_after_secs)`（**不记账**）。
@@ -390,5 +400,21 @@ mod tests {
         assert!(l.check_ip(b, t0).is_ok());
         // 窗口滑过即恢复
         assert!(l.check_ip(a, at(t0, IP_WINDOW.as_secs() + 1)).is_ok());
+    }
+
+    #[test]
+    fn elevation_limiter_has_its_own_budget() {
+        let elev = ActionLimiter::elevation();
+        let heavy = ActionLimiter::heavy();
+        let t = Instant::now();
+        for _ in 0..ELEVATE_LIMIT {
+            assert!(elev.check_at("owner", "auth.elevate", t).is_ok());
+        }
+        let wait = elev.check_at("owner", "auth.elevate", t).unwrap_err();
+        assert!((1..=ELEVATE_WINDOW.as_secs()).contains(&wait));
+        // 独立的档位：提权额度耗尽不影响正常高危动作额度
+        assert!(heavy.check_at("owner", "system.restart", t).is_ok());
+        // 窗口滑过即恢复；被拒的请求不计数
+        assert!(elev.check_at("owner", "auth.elevate", at(t, ELEVATE_WINDOW.as_secs() + 1)).is_ok());
     }
 }

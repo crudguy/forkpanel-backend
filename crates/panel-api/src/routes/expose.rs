@@ -129,6 +129,7 @@ pub async fn apply(
     Json(req): Json<ApplyReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::SYSTEM_MANAGE)?;
+    crate::auth::require_elevated(&s, crate::now_unix())?;
     ensure_supported(&state)?;
 
     // ── 入参校验（共享规则，见 panel_core::expose）──
@@ -205,6 +206,7 @@ pub async fn remove(
     Auth(s): Auth,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::SYSTEM_MANAGE)?;
+    crate::auth::require_elevated(&s, crate::now_unix())?;
     ensure_supported(&state)?;
 
     let out = tokio::task::spawn_blocking(|| invoke_script(&["--uninstall".to_string()]))

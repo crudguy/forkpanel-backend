@@ -75,6 +75,8 @@ mod tests {
             created_at: 0,
             last_seen: 0,
             expires_at: i64::MAX,
+        
+            elevated_until: 0,
         }
     }
 

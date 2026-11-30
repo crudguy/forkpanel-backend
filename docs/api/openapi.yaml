@@ -272,6 +272,7 @@ components:
         capabilities: { type: object, additionalProperties: { $ref: '#/components/schemas/Capability' } }
         tier:         { type: string, enum: [nano, small, standard] }
         mfa_enabled:  { type: boolean, description: "MFA 是否已启用（审计 F8：由 /auth/me 权威下发，前端不再靠 enroll 报错文案反推）" }
+        elevated_until: { type: integer, description: "当前会话二次提权到期 Unix 秒；0 = 未提权（纯内存，重启即失效）" }
         # ⚠ 曾把 capabilities 写成 CapabilitiesResponse（含 platform/features，那是
         #   /system/capabilities 的形状）、还多一个 polling——均与 MeResp 不符，已修。
     ChangePasswordRequest:
@@ -1824,6 +1825,32 @@ paths:
         '400': { description: 口令或恢复码不正确 / MFA 未启用 }
 
   # ───────── 系统 / 能力 / 指标 ─────────
+  /api/v1/auth/elevate:
+    post:
+      operationId: post_auth_elevate
+      tags: [auth]
+      summary: TOTP 二次提权（进入管理模式 15 分钟）
+      description: |
+        已登录且已绑定 MFA 的会话，重新出示 6 位动态口令换取**内存态**提权，
+        进程重启即失效。独立限流 5 次/5 分钟；只收动态口令，不收恢复码。
+        高危端点（重启 / 关机 / 升级 / 公网暴露 / SSH 端口 / Web 终端）要求此状态，
+        未提权返回 10013。
+      security: [cookieAuth, csrfHeader]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [code], properties: { code: { type: string, description: "6 位动态口令" } } }
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Envelope', properties: { data: { type: object, properties: { elevated_until: { type: integer, description: "提权到期 Unix 秒" } } } } }
+        '400': { description: "10014 未绑定 MFA / 动态口令错误；10001 参数缺失" }
+        '403': { description: "10002 会话失效；10013 高危操作未提权" }
+        '429': { description: "10006 提权尝试过于频繁" }
+
   /api/v1/system/capabilities:
     get:
       operationId: get_system_capabilities

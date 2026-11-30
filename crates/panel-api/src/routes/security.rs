@@ -188,6 +188,7 @@ pub async fn ssh_port_set(
     PanelJson(req): PanelJson<SshPortReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::SECURITY_MANAGE)?;
+    crate::auth::require_elevated(&s, crate::now_unix())?;
     if !is_port_confirm(&req.confirm_token) {
         return Err(ApiError::bad_request(
             "confirm_token",
@@ -287,6 +288,8 @@ mod tests {
             created_at: 0,
             last_seen: 0,
             expires_at: 0,
+        
+            elevated_until: 0,
         }
     }
 

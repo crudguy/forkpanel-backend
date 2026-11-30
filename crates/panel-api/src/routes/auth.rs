@@ -35,6 +35,9 @@ pub struct MeResp {
     /// MFA 是否已启用（审计 F8）：此前前端靠「重复 enroll 得到的 400 中文文案」
     /// 反推状态——刷新即丢、后端改文案即失效。由 /auth/me 权威下发。
     pub mfa_enabled: bool,
+    /// 当前会话二次提权的到期时间（Unix 秒）；0 = 未提权。纯展示，
+    /// 真正的门在后端 `require_elevated`——前端只据此引导用户提权。
+    pub elevated_until: i64,
 }
 
 /// 自动封禁的 IP 白名单判定（纯函数，便于单测）。
@@ -338,6 +341,8 @@ pub async fn login(
         // 登录这一刻的来源 IP，之后所有审计记录都带它（见 Session::ip）
         ip: ip.clone(),
         created_at: 0, last_seen: 0, expires_at: 0,
+    
+        elevated_until: 0,
     };
     state.sessions.insert(sid.clone(), sess.clone());
 
@@ -395,6 +400,7 @@ pub async fn me(State(state): State<Shared>, Auth(s): Auth) -> Json<serde_json::
         capabilities: state.capabilities.clone(),
         tier: tier_name(state.tier),
         mfa_enabled,
+        elevated_until: s.elevated_until,
     })
 }
 
@@ -739,6 +745,61 @@ pub async fn mfa_disable(
         .await?;
     audit(&state, &s, "auth.mfa.disable", &s.username, "ok").await;
     Ok(ok(true))
+}
+
+/// 二次提权请求体。**只收动态口令，不收恢复码**——恢复码是「没带手机」的登录兜底，
+/// 不该成为进入管理模式的高频凭据；否则恢复码会被日常消耗掉，真需要时反而没了。
+#[derive(Debug, Deserialize)]
+pub struct ElevateReq {
+    pub code: String,
+}
+
+/// POST /auth/elevate —— 验证 TOTP 后换取 15 分钟内存态提权。
+///
+/// 独立于登录：已登录会话必须重新证明「人在场」才能做重启 / 关终端这类动作。
+/// 限速放在最前面（连哈希都不做），且用 AppState 的**独立档位**，不与高危动作共用额度。
+pub async fn elevate(
+    State(state): State<Shared>,
+    Auth(s): Auth,
+    CurrentSid(sid): CurrentSid,
+    PanelJson(req): PanelJson<ElevateReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if let Err(retry) = state.elevate_limits.check(&s.username, "auth.elevate") {
+        return Err(ApiError::too_many_requests(retry));
+    }
+    let code = req.code.trim();
+    if code.is_empty() {
+        return Err(ApiError::elevation_failed("请输入动态口令"));
+    }
+    let uid = s.user_id;
+    let (secret_enc, enabled_at) = state
+        .pool
+        .with(move |conn| {
+            conn.query_row(
+                "SELECT mfa_secret_enc, mfa_enabled_at FROM users WHERE id = ?1",
+                [uid],
+                |r| Ok((r.get::<_, Option<Vec<u8>>>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .map_err(|e| panel_core::PanelError::Database(e.to_string()))
+        })
+        .await?;
+    if enabled_at.is_none() {
+        return Err(ApiError::elevation_failed("未绑定两步验证，无法进入管理模式"));
+    }
+    let Some(blob) = secret_enc else {
+        return Err(ApiError::unsupported("MFA 数据缺失，请联系管理员重置"));
+    };
+    let master = state.require_secret_key()?;
+    let secret = master.decrypt(&blob).map_err(ApiError::from)?;
+    if !crate::totp::verify(&secret, code, crate::now_unix()) {
+        return Err(ApiError::elevation_failed("动态口令不正确"));
+    }
+    let until = crate::now_unix() + auth::ELEVATION_WINDOW_SECS;
+    if !state.sessions.set_elevated_until(&sid, until) {
+        return Err(ApiError::unauthorized());
+    }
+    audit(&state, &s, "auth.elevate", &s.username, "ok").await;
+    Ok(ok(serde_json::json!({ "elevated_until": until })))
 }
 
 pub async fn bootstrap(

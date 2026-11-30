@@ -922,6 +922,8 @@ mod tests {
             permissions: permissions.iter().map(|s| s.to_string()).collect(),
             allowed_roots: vec![], ip: "unknown".into(),
             created_at: 0, last_seen: 0, expires_at: 0,
+        
+            elevated_until: 0,
         }
     }
     #[test]

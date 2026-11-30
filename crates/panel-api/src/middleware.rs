@@ -363,6 +363,8 @@ mod tests {
                 created_at: 0,
                 last_seen: 0,
                 expires_at: 0,
+            
+                elevated_until: 0,
             },
         );
         let mut h = HeaderMap::new();
