@@ -233,7 +233,8 @@ pub async fn ssl_apply(
                 .filter(|e| !e.is_empty())
                 .ok_or_else(|| ApiError::bad_request("email", "http-01 签发需要账户邮箱"))?
                 .to_string();
-            // 注：certbot 回退路线目前只签**主域名**（多域名 SAN 待扩展）
+            // http-01 已支持多域名 SAN（逐个 -d 传 certbot）；dns-01 仍只签主域名，
+            // 因 hook 按单域名写 TXT + 定位 zone，多域名需动态查表，无真机暂不做。
             let webroot = resolve_site_root(&state, &site.root, &site.name)?
                 .as_path()
                 .to_path_buf();
@@ -524,7 +525,6 @@ pub struct AcmeTask {
 impl panel_task::TaskBody for AcmeTask {
     async fn run(&self, progress: panel_task::Progress) -> Result<panel_task::TaskOutcome> {
         progress.set(10, "调用 certbot").await;
-        // 注：certbot 回退路线目前只签**主域名**（多域名 SAN 待扩展）
         let primary = self
             .domains
             .first()
@@ -532,7 +532,9 @@ impl panel_task::TaskBody for AcmeTask {
             .ok_or_else(|| PanelError::Internal("证书域名为空".into()))?;
         let (cert_pem, key_pem) = match self.mode {
             AcmeMode::Issue => match &self.challenge {
-                AcmeChallenge::Http01 => tls::issue_acme(&primary, &self.email, &self.webroot).await?,
+                // http-01 支持多域名 SAN：把所有域名逐个 `-d` 传给 certbot，
+                // 证书目录按主域名（domains[0]）命名，读回也用主域名。
+                AcmeChallenge::Http01 => tls::issue_acme(&self.domains, &self.email, &self.webroot).await?,
                 AcmeChallenge::Dns01 { provider } => {
                     progress.set(25, "写入 DNS 挑战记录").await;
                     issue_acme_dns01(self, provider, &self.dns_token, &self.zone_hint, &primary).await?
@@ -599,6 +601,10 @@ impl panel_task::TaskBody for AcmeTask {
 /// 那就是**明文凭据落盘**——与「凭据密文入库、明文不落盘」的纪律冲突，且 certbot
 /// 失败时留下的临时文件/备份/日志极易漏清理。这里改为：凭据**只经环境变量**交给
 /// 面板生成的**固定** hook 脚本，凭据不进 argv（`ps` 全机可见）、不落盘、不进日志。
+///
+/// ⚠ **仅签单域名**：dns-01 的 hook 用固定 env（`PANEL_CF_RECORD`/`PANEL_CF_ZONE_ID`）
+/// 写一个域名的 TXT，调用方目前只传主域名。多域名 SAN 在 dns-01 下**未实现**
+/// （要按 `CERTBOT_DOMAIN` 动态查 zone + 写多条 TXT，且无真机可验）；http-01 已支持。
 ///
 /// # 清理为什么必须无条件执行
 /// 无论签发成功、失败、超时，都要删掉 `_acme-challenge` 下的 TXT 记录。留着的后果
@@ -1255,5 +1261,43 @@ mod dns_provider_pick_tests {
     fn blank_string_is_treated_as_unspecified() {
         assert_eq!(pick_dns_provider(&v(&["cloudflare"]), Some("")).unwrap(), "cloudflare");
         assert_eq!(pick_dns_provider(&v(&["cloudflare"]), Some("   ")).unwrap(), "cloudflare");
+    }
+}
+
+/// 源码级接线守卫：多域名 SAN 必须真的接进 HTTP-01 分支，dns-01 仍只签主域名。
+/// 纯函数 `acme_http01_args` 测的是 argv 拼装；这里钉的是「AcmeTask 调用时传入全部
+/// domains」——漏接（仍传 &primary）时纯函数测试全绿但功能没生效，故另配此守卫。
+#[cfg(test)]
+mod san_wiring_tests {
+    const SRC: &str = include_str!("ssl.rs");
+
+    fn production() -> String {
+        // 只取第一个 #[cfg(test)] 之前的生产段：否则测试模块里的 needle 字面量
+        // 自己会被算进 matches 计数，判据就变成了「数自己」（恒红/假绿同族）。
+        let prod_end = SRC.find("#[cfg(test)]").unwrap_or(SRC.len());
+        SRC[..prod_end]
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("*") && !l.starts_with("/*"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn http01_issue_passes_all_domains() {
+        let prod = production();
+        let needle = "tls::issue_acme(&self.domains, &self.email, &self.webroot)";
+        assert_eq!(prod.matches(needle).count(), 1,
+            "HTTP-01 必须用全部 domains 签发（恰好一次），实际源码：\n{prod}");
+        assert!(!prod.contains("tls::issue_acme(&primary,"),
+            "HTTP-01 不得退回只签主域名");
+    }
+
+    #[test]
+    fn dns01_still_uses_primary_and_is_documented() {
+        let prod = production();
+        let needle = "issue_acme_dns01(self, provider, &self.dns_token, &self.zone_hint, &primary)";
+        assert_eq!(prod.matches(needle).count(), 2,
+            "dns-01 首签/续期都仍用主域名（恰好两处），实际源码：\n{prod}");
     }
 }

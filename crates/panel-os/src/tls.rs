@@ -59,32 +59,48 @@ pub async fn htpasswd_line(user: &str, pass: &str) -> Result<String> {
     }
 }
 
-/// 以 **http-01 webroot** 方式用 certbot 签发证书。
+/// 拼 http-01 webroot 签发的 certbot argv。
+///
+/// 抽成纯函数以便真跑断言：N 个域名必须产出 N 组 `-d <domain>`，且**主域名
+/// （domains[0]）就是 certbot 用来命名证书目录的那个**——读回证书只认它。
+/// 域名/邮箱由调用方校验，这里只负责 argv 结构，绝不经 shell。
+pub fn acme_http01_args<'a>(domains: &'a [String], email: &'a str, webroot: &'a str) -> Vec<&'a str> {
+    let mut args = vec!["certonly", "--webroot", "-w", webroot];
+    for d in domains {
+        args.push("-d");
+        args.push(d.as_str());
+    }
+    args.extend(["--non-interactive", "--agree-tos", "-m", email, "--keep-until-expiring", "--quiet"]);
+    args
+}
+
+/// 以 **http-01 webroot** 方式用 certbot 签发证书（支持多域名 SAN）。
 ///
 /// 走 `cmd::run`（唯一子进程出口，argv 直传不经 shell）；域名与邮箱由调用方校验。
-/// 返回 `(fullchain, privkey)` 的 PEM 文本——落盘加密沿用自签的同一条路径。
+/// certbot 把一张证书里的全部域名作为 SAN，证书目录以**第一个域名**命名，
+/// 故读回时用 `domains[0]`。返回 `(fullchain, privkey)` 的 PEM 文本。
 pub async fn issue_acme(
-    domain: &str,
+    domains: &[String],
     email: &str,
     webroot: &std::path::Path,
 ) -> Result<(String, String)> {
     let w = webroot
         .to_str()
         .ok_or_else(|| panel_core::PanelError::Internal("webroot 路径非 UTF-8".into()))?;
+    let primary = domains
+        .first()
+        .ok_or_else(|| panel_core::PanelError::Internal("ACME 域名列表为空".into()))?;
+    let args = acme_http01_args(domains, email, w);
     let out = crate::cmd::run(
         Bin::Certbot,
-        &[
-            "certonly", "--webroot", "-w", w, "-d", domain,
-            "--non-interactive", "--agree-tos", "-m", email,
-            "--keep-until-expiring", "--quiet",
-        ],
+        &args,
         crate::cmd::CmdOpt { timeout: std::time::Duration::from_secs(600), ..Default::default() },
     )
     .await?;
     if out.code != Some(0) {
         return Err(panel_core::PanelError::Command { bin: "certbot".into(), detail: panel_core::sanitize::external_output(&out.stderr, &[email], panel_core::sanitize::EXTERNAL_OUTPUT_MAX) });
     }
-    read_acme_pair(domain)
+    read_acme_pair(primary)
 }
 
 /// 续期：`certbot renew` 后重读该域名的证书对。
@@ -403,6 +419,36 @@ pub async fn issue_leaf_signed_by_ca(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acme_http01_args_emits_one_dash_d_per_domain() {
+        let domains: Vec<String> = vec!["a.example.com".into(), "b.example.com".into(), "c.example.com".into()];
+        let args = acme_http01_args(&domains, "me@example.com", "/var/www/acme");
+        // 每个域名恰好一组 `-d <domain>`，且顺序与输入一致
+        let d_pos: Vec<usize> = args.iter().enumerate()
+            .filter(|(_, a)| **a == "-d").map(|(i, _)| i).collect();
+        assert_eq!(d_pos.len(), 3, "3 个域名必须产出 3 组 -d，实际 argv={args:?}");
+        // `-d` 必须连续排布（-d,域名,-d,域名,...），且域名顺序与输入一致
+        assert!(d_pos.windows(2).all(|w| w[1] == w[0] + 2), "-d 必须连续两组，实际 {d_pos:?}");
+        for (i, d) in domains.iter().enumerate() {
+            assert_eq!(args[d_pos[i] + 1], d.as_str(), "第 {} 组 -d 的域名", i + 1);
+        }
+        // 主域名在 argv 里排第一组 -d（certbot 用它命名证书目录）
+        assert_eq!(args[d_pos[0] + 1], "a.example.com");
+        assert!(args.contains(&"--webroot"));
+        assert!(args.contains(&"me@example.com"));
+    }
+
+    #[test]
+    fn acme_http01_args_single_domain_keeps_original_shape() {
+        let domains: Vec<String> = vec!["only.example.com".into()];
+        let args = acme_http01_args(&domains, "u@e.com", "/w");
+        assert_eq!(args.iter().filter(|a| **a == "-d").count(), 1);
+        assert_eq!(args, vec![
+            "certonly", "--webroot", "-w", "/w", "-d", "only.example.com",
+            "--non-interactive", "--agree-tos", "-m", "u@e.com", "--keep-until-expiring", "--quiet",
+        ]);
+    }
 
     #[test]
     fn available_never_executes() {
