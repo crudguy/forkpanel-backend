@@ -292,23 +292,67 @@ pub async fn remove(
     Ok(ok(serde_json::json!({ "removed": id })))
 }
 
-/// 执行历史（最近 N 次）
+/// 面板手动执行一个 cron 任务时用的幂等键（`cron.run` 端点提交任务处）。
+///
+/// 执行历史**按这个 key 精确过滤**，不用 label 或命令文本匹配：label 是给人看的
+/// 文案，任务改名、改文案都会让历史断档；幂等键由 `cron.run:{id}` 唯一确定。
+pub(crate) fn cron_run_key(id: &str) -> String {
+    format!("cron.run:{id}")
+}
+
+/// 执行历史最多返回多少条（与契约 `CronRun` 端点说明一致）。
+pub(crate) const CRON_RUN_HISTORY_LIMIT: usize = 100;
+
+/// 读某个任务最近 N 次**由面板发起**的执行记录。
+///
+/// ⚠ 系统 crontab 的自动执行不经过面板，没有 `task_runs` 行——如实返回空，
+/// 绝不伪造「自动执行历史」。UI 的空态必须把这条边界讲清楚。
+/// 字段逐项对齐契约 `CronRun`；`id` 是任务中心的任务 id，供前端跳输出。
+pub(crate) fn cron_runs_from(
+    conn: &rusqlite::Connection, id: &str, limit: usize,
+) -> Result<Vec<serde_json::Value>> {
+    let key = cron_run_key(id);
+    let mut st = conn.prepare(
+        "SELECT id, started_at, finished_at, exit_code, output_path, state \
+         FROM task_runs WHERE task_id = ?1 ORDER BY id DESC LIMIT ?2",
+    ).map_err(|e| PanelError::Database(e.to_string()))?;
+    let rows = st.query_map(rusqlite::params![key, limit as i64], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, Option<i64>>(1)?,
+            r.get::<_, Option<i64>>(2)?,
+            r.get::<_, Option<i32>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, String>(5)?,
+        ))
+    }).map_err(|e| PanelError::Database(e.to_string()))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (task_id, started, finished, exit_code, output_path, state) =
+            row.map_err(|e| PanelError::Database(e.to_string()))?;
+        out.push(serde_json::json!({
+            "id": task_id.to_string(),
+            "started_at": started,
+            "finished_at": finished,
+            "exit_code": exit_code,
+            "output_path": output_path,
+            "state": state,
+        }));
+    }
+    Ok(out)
+}
+
+/// 执行历史（最近 100 次，仅面板手动触发）。
 pub async fn runs(
     State(state): State<Shared>, Auth(s): Auth, AxPath(id): AxPath<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::CRON_VIEW)?;
-    let runs = state.os.scheduler().runs(&id, 50).await?;
-    let dtos: Vec<_> = runs.into_iter().map(|r| serde_json::json!({
-        "started": r.started_unix,
-        "finished": r.finished_unix,
-        "exit_code": r.exit_code,
-        "output": truncate(&r.output_excerpt, 2000),
-    })).collect();
-    Ok(ok(dtos))
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.len() > n { format!("{}…", &s[..n]) } else { s.to_string() }
+    let id_key = id.clone();
+    let runs = state.pool.with(move |conn| {
+        cron_runs_from(conn, &id_key, CRON_RUN_HISTORY_LIMIT)
+    }).await?;
+    Ok(ok(runs))
 }
 
 // ─────────────── 文档式定时任务端点 ───────────────
@@ -441,7 +485,7 @@ pub async fn run(
     };
     let (tid, created) = state.tasks.submit(
         panel_task::TaskRequest {
-            idempotency_key: format!("cron.run:{id}"),
+            idempotency_key: cron_run_key(&id),
             kind: panel_task::TaskKind::Internal,
             label: format!("执行计划任务 {id}"),
             // 任务自己定义的超时可能极短（如 1s），给个下限保证输出能收上来
@@ -825,10 +869,56 @@ mod tests {
         assert!(check_timeout(Some(i64::MAX)).is_err());
     }
 
+    /// 执行历史必须来自真实的 `task_runs`，且只认本任务的幂等键。
+    /// 负向对照：改 WHERE 的键、去掉 ORDER BY、或把 limit 写死成全量，本条即转红。
     #[test]
-    fn output_excerpt_truncated() {
-        assert!(truncate(&"x".repeat(5000), 2000).len() < 2100);
-        assert_eq!(truncate("hi", 2000), "hi");
+    fn cron_runs_read_only_this_jobs_real_task_records() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        panel_db::migrate::apply(&mut conn).unwrap();
+        let key = cron_run_key("backup-db");
+        // 三条本任务 + 一条别的任务：别的任务绝不能混进来
+        for (ts, state, ec) in [(100, "ok", 0), (200, "failed", 3), (300, "ok", 0)] {
+            conn.execute(
+                "INSERT INTO task_runs(task_id, kind, state, progress, started_at, finished_at, exit_code, output_path) \
+                 VALUES(?1, 'internal', ?2, 100, ?3, ?4, ?5, ?6)",
+                rusqlite::params![key, state, ts, ts + 5, ec, format!("/tmp/panel-task-{ts}.log")],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO task_runs(task_id, kind, state, progress, started_at) \
+             VALUES('cron.run:other-job', 'internal', 'ok', 100, 400)", [],
+        ).unwrap();
+
+        let rows = cron_runs_from(&conn, "backup-db", 100).unwrap();
+        assert_eq!(rows.len(), 3, "只能拿到本任务的三次执行：{rows:?}");
+        // 按 id DESC = 最近一次在前
+        assert_eq!(rows[0]["started_at"], serde_json::json!(300));
+        assert_eq!(rows[1]["started_at"], serde_json::json!(200));
+        assert_eq!(rows[2]["started_at"], serde_json::json!(100));
+        assert_eq!(rows[0]["state"], serde_json::json!("ok"));
+        assert_eq!(rows[1]["exit_code"], serde_json::json!(3));
+        assert!(rows[0]["id"].as_str().unwrap().parse::<i64>().unwrap() > 0);
+        // 契约字段恰好六个：id / started_at / finished_at / exit_code / output_path / state
+        let keys: Vec<&String> = rows[0].as_object().unwrap().keys().collect();
+        assert_eq!(keys.len(), 6, "契约字段数漂移：{keys:?}");
+
+        // limit 必须真的生效（契约写最近 100 条），不是取全量再在前端截
+        assert_eq!(cron_runs_from(&conn, "backup-db", 2).unwrap().len(), 2);
+        // 没跑过的任务是空历史，不能伪造一条
+        assert!(cron_runs_from(&conn, "never-ran", 100).unwrap().is_empty());
+    }
+
+    /// 防「纯函数测了但 handler 没接」：handler 必须读 task_runs，
+    /// 不得退回恒空的 OS adapter `runs()`。
+    #[test]
+    fn cron_runs_handler_uses_real_task_records() {
+        let prod = panel_testutil::production_source(include_str!("cron.rs"));
+        assert!(prod.contains("FROM task_runs WHERE task_id = ?1"),
+            "执行历史必须读真实 task_runs");
+        assert!(!prod.contains("scheduler().runs("),
+            "不得退回恒空的 OS adapter runs()");
+        assert_eq!(prod.matches("format!(\"cron.run:{id}\")").count(), 1,
+            "手动执行的幂等键必须恰好一处");
     }
 
     /// 二轮审计 P0-8：被超时强杀的脚本**绝不能**记成成功。
