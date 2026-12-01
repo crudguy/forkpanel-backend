@@ -1274,21 +1274,21 @@ pub(super) fn render_acme_challenge_location(root: &std::path::Path) -> String {
 // - 本渲染器是 caddy **核心链路样板**：覆盖最常见站点形态（Static / ReverseProxy /
 //   Php / Routed）与 force_https、手动 TLS 证书，让面板在 caddy 主机上从"恒不可用"
 //   变为"基础可用"。
-// - **未覆盖**（nginx 有、caddy 样板刻意暂不做，在此显式列出而非静默丢弃）：
-//   WAF **限速**（规则集本身已翻译实装，见 [`render_caddy_waf`]，只是标准 caddy 无
-//   `rate_limit` 指令）、`tls_profile` 加密套件档（caddy 不开放，自行策划）；
-//   Basic Auth（apr1 摘要 caddy 不认）、伪静态 preset/custom、Routed-Php 的
-//   `front_controller` 精确语义、`custom_conf` 透传（**原始 nginx 文本**，caddy 语法
-//   不同、无法原样透传，直接忽略）、`lb_policy` 与反代超时（caddy 侧暂未映射）、
-//   站点独立访问/错误日志（`log` 指令未产出）。
-//   ⚠ **已实装**（旧注释曾把这些也列为未覆盖，与代码矛盾）：手动 TLS + `tls_min`
-//   版本下限 + HSTS、IP 白/黑名单、www 跳转、多域名、force_https。
+// - **已覆盖（与 nginx 逐项对齐，全部过真机 caddy 2.11.7 validate）**：静态/反代/
+//   PHP/多路由、force_https、手动 TLS + `tls_min` 版本下限 + HSTS + `tls_profile`
+//   加密套件档（Go 套件名）、IP 白/黑名单、WAF 规则集（RE2/CEL 翻译）、www 跳转、
+//   多域名、Basic Auth、伪静态 preset、Routed-Php `front_controller`、反代
+//   `lb_policy` + 超时、站点独立访问/错误日志、caddy 原生 `custom_conf` 透传。
+// - **未覆盖**（唯一一项）：WAF **限速**。标准 caddy 官方构建**不注册** `rate_limit`
+//   指令，输出它会让 `caddy validate` 拒绝**整份**配置、连带全机站点加载失败。第三方
+//   `caddy-ratelimit` 模块提供该指令，但那要求用户换自定义构建——故渲染器**不输出**
+//   rate_limit，仅在有该字段配置时留注释说明（见 [`render_caddy_waf`]）。
 //   ⚠ 上面这份清单与 [`render_caddy`] 写进 Caddyfile 的两行注释**必须一致**——后者
 //   是用户真能看见的版本，前端 `isCaddy` 置灰也照它逐项对齐。改任何一侧都要同步
 //   另一侧与前端，否则就是「前端置灰了但后端其实已实装」这类静默失真。
-// - **沙箱无 caddy 二进制**：`render` 是纯函数（有黄金单测）；但
-//   `validate`(`caddy validate`) / `reload`(`caddy reload`) **未经真机验证**，
-//   只能代码推理。能力位按 `caddy` 二进制存在性诚实判定（装了即可用、未装置灰）。
+// - **真机验证**：`render` 是纯函数（有黄金单测）；`validate`(`caddy validate`) /
+//   `reload`(`caddy reload`) 经 `ci/fetch-caddy.sh` 下载的 caddy 2.11.7 真机验证过
+//   （`CADDY_BIN` 指向二进制）。能力位按 `caddy` 二进制存在性诚实判定。
 //
 // Caddyfile 用 **tab 缩进**（caddy 官方风格）。`{host}`/`{uri}`/`{path}` 等是 caddy
 // 占位符（快捷指令），在 format! 字符串里必须写成 `{{...}}` 转义。
@@ -1354,6 +1354,73 @@ pub(super) fn caddy_tls_protocols(min: Option<&str>) -> &'static str {
     }
 }
 
+/// 加密套件档位（020）→ caddy `ciphers` 的 **Go 套件名**列表。
+///
+/// ⚠ 必须用 Go 的 `TLS_*` 名（不是 nginx/OpenSSL 的 `ECDHE-RSA-...`）：caddy 的
+/// tls app 底层是 Go crypto/tls，写 OpenSSL 名会被 `caddy validate` 直接拒绝
+/// （`wrong cipher suite name`）。全部套件名已过真机 caddy 2.11.7 validate。
+///
+/// 三档语义与 nginx 侧 `tls_ciphers` 对齐：
+/// - `compat`：含 ECDHE-CBC，照顾老客户端（不含 TLS_RSA_* 静态 RSA——Go 默认禁用）；
+/// - `strict`：只留 ECDHE + AEAD（GCM / CHACHA20），前向保密；
+/// - `modern`（默认）：ECDHE + AES-GCM + CHACHA20，覆盖面与安全性折中。
+/// TLSv1.3 套件由 Go 自行协商、不受此列控制（同 nginx 的表达方式）。
+pub(super) fn caddy_tls_ciphers(profile: Option<&str>) -> &'static str {
+    match profile.unwrap_or("modern") {
+        "compat" => "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA \
+                     TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 \
+                     TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 \
+                     TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+        "strict" => "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 \
+                     TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+        _ => "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 \
+              TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 \
+              TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+    }
+}
+
+/// 伪静态预置模板（020）→ caddy `try_files` 的末项。
+///
+/// nginx 侧用 `$args` / `$query_string` 传查询串；caddy 用 `{query}` 占位符。
+/// 两套框架（wordpress/typecho/discuz vs laravel/thinkphp）在 caddy 上最终都是
+/// `try_files {path} {path}/ /index.php?{query}`——因为 caddy 的 query 占位符
+/// 已经含完整查询串，无需区分两种拼写（nginx 的分野只是历史习惯）。
+/// `custom` / `none` / 未知 → `None`（调用方不发 try_files，保持默认文件服务）。
+pub(super) fn caddy_php_try_files(preset: Option<&str>) -> Option<&'static str> {
+    match preset.unwrap_or("none") {
+        "wordpress" | "typecho" | "discuz" | "laravel" | "thinkphp" => {
+            Some("try_files {path} {path}/ /index.php?{query}")
+        }
+        _ => None,
+    }
+}
+
+/// 负载均衡策略（021）→ caddy `lb_policy` 值。
+/// nginx 三档 `round_robin` / `least_conn` / `ip_hash` 在 caddy 中都有对应
+/// （`ip_hash` 官方名即 `ip_hash`，真机 validate 通过）；未知值回落 `least_conn`。
+pub(super) fn caddy_lb_policy(policy: Option<&str>) -> &'static str {
+    match policy.unwrap_or("least_conn") {
+        "round_robin" => "round_robin",
+        "ip_hash" => "ip_hash",
+        _ => "least_conn",
+    }
+}
+
+/// 反代超时三项（021，秒）→ caddy `transport http` 子指令。
+/// nginx `proxy_connect_timeout` → `dial_timeout`（建连）；
+/// nginx `proxy_read_timeout` → `response_header_timeout`（等首字节）；
+/// nginx `proxy_send_timeout` → `write_timeout`（写请求）。
+/// 负值按 1s 兜底（同 nginx 的 `.max(1)`）——绝不把 `0s`/负数带进配置。
+/// `indent` = `transport` 行前的 tab 数（站点级 2、handle 内 3）。
+pub(super) fn caddy_proxy_timeouts(connect: i64, send: i64, read: i64, indent: usize) -> String {
+    let t = "\t".repeat(indent);
+    let t2 = "\t".repeat(indent + 1);
+    format!(
+        "{t}transport http {{\n{t2}dial_timeout {}s\n{t2}write_timeout {}s\n{t2}response_header_timeout {}s\n{t}}}\n",
+        connect.max(1), send.max(1), read.max(1)
+    )
+}
+
 /// 渲染 caddy 站点块（纯函数，黄金单测）。
 /// caddy 的 SPA 回退块：**语法修正 + 资产 404 化**（已用 caddy 2.10.0 真机验证）。
 ///
@@ -1389,8 +1456,8 @@ pub(super) fn render_caddy(spec: &SiteSpec) -> String {
     let has_tls = spec.tls_cert.is_some() && spec.tls_key.is_some();
     let mut out = String::new();
     out.push_str("# 由 ForkPanel 自动生成（caddy 托管中：保存并应用会覆盖）。\n");
-    out.push_str("# 已覆盖：静态/反代/PHP/多路由 + force_https + 手动TLS(protocols) + HSTS + IP名单 + WAF(规则集同nginx) + www跳转 + 多域名。\n");
-    out.push_str("# 未覆盖（nginx 有、caddy 刻意暂不做，**前端据此置灰**，勿静默丢弃）：WAF限速(标准caddy无rate_limit)、tls_profile 套件档(caddy 不开放)、Basic Auth(apr1 不兼容)、伪静态 preset、Routed-PHP front_controller、custom_conf 透传(语法不同)、lb_policy/反代超时(caddy 侧暂未映射)、站点独立日志(log 指令未产出)。\n\n");
+    out.push_str("# 已覆盖：静态/反代/PHP/多路由 + force_https + 手动TLS(protocols) + HSTS + tls_profile 套件档 + IP名单 + WAF(规则集同nginx) + www跳转 + 多域名 + Basic Auth + 伪静态 preset + Routed-PHP front_controller + lb_policy/反代超时 + 站点独立日志 + custom_conf(caddy 原生)。\n");
+    out.push_str("# 未覆盖（**前端据此置灰**）：WAF 限速——标准 caddy 官方构建无 rate_limit 指令，输出会让整份配置加载失败；需第三方 caddy-ratelimit 自定义构建。\n\n");
 
     // www ↔ 非 www 跳转（复用 nginx 的同一判定 www_pair）；命中时来源域从主块剔除
     let www = www_pair(&spec.server_names, spec.www_redirect.as_deref());
@@ -1416,10 +1483,30 @@ pub(super) fn render_caddy(spec: &SiteSpec) -> String {
 
     out.push_str(&format!("{} {{\n", caddy_site_addrs(spec, &exclude, false)));
 
-    // 手动 TLS 证书 + 版本下限（caddy `tls <cert> <key> { protocols ... }`）+ HSTS
+    // ── 站点独立日志（021）：caddy `log { output file <path> }`。
+    // 访问日志与错误日志分两个 logger：错误日志加 `level ERROR`（只收错误级），
+    // 访问日志不设 level（收默认 INFO 请求日志）。两者路径由 panel-api 约束到
+    // 允许目录内。caddy 的 log 指令是站点级、对多路由全程生效（同 nginx）。
+    if spec.access_log.is_some() || spec.error_log.is_some() {
+        out.push_str("\n\t# ── 站点独立日志 ──\n");
+        if let Some(al) = &spec.access_log {
+            out.push_str(&format!("\tlog {{\n\t\toutput file {}\n\t}}\n", al.display()));
+        }
+        if let Some(el) = &spec.error_log {
+            let lvl = match spec.error_log_level.as_deref().unwrap_or("error") {
+                "debug" => "DEBUG", "info" => "INFO", "notice" => "INFO",
+                "warn" => "WARN", "error" => "ERROR", "crit" | "alert" | "emerg" => "ERROR",
+                _ => "ERROR",
+            };
+            out.push_str(&format!("\tlog {{\n\t\toutput file {}\n\t\tlevel {lvl}\n\t}}\n", el.display()));
+        }
+    }
+
+    // 手动 TLS 证书 + 版本下限（caddy `tls <cert> <key> { protocols ...; ciphers ... }`）+ HSTS
     if let (Some(cert), Some(key)) = (&spec.tls_cert, &spec.tls_key) {
         out.push_str(&format!("\ttls {} {} {{\n", cert.display(), key.display()));
         out.push_str(&format!("\t\tprotocols {}\n", caddy_tls_protocols(spec.tls_min.as_deref())));
+        out.push_str(&format!("\t\tciphers {}\n", caddy_tls_ciphers(spec.tls_profile.as_deref())));
         out.push_str("\t}\n");
         // HSTS：浏览器在 max-age 期间强制 HTTPS、服务端无法撤回——默认关闭（同 nginx）
         if spec.hsts {
@@ -1448,6 +1535,16 @@ pub(super) fn render_caddy(spec: &SiteSpec) -> String {
         }
     }
 
+    // ── Basic Auth（021）：caddy basicauth 只认 bcrypt，由 panel-api 按后端生成
+    // 对应格式的文件（caddy: `user hash`；nginx: `user:apr1hash`）。用 `import` 引用
+    // 该文件，避免把摘要内联进 Caddyfile（摘要仍落在受控目录、不进响应）。
+    if spec.auth_basic {
+        if let Some(f) = &spec.auth_file {
+            out.push_str("\n\t# ── HTTP Basic Auth（bcrypt 摘要，panel-api 落盘）──\n");
+            out.push_str(&format!("\tbasicauth {{\n\t\timport {}\n\t}}\n", f.display()));
+        }
+    }
+
     // ── WAF（命中即拒；规则集与 nginx 同源；限速对 caddy 不实装、如实注释）──
     if let Some(w) = &spec.waf {
         out.push_str(&render_caddy_waf(&spec.server_names, w));
@@ -1465,13 +1562,19 @@ pub(super) fn render_caddy(spec: &SiteSpec) -> String {
             }
         }
         SiteKind::ReverseProxy { upstreams } => {
-            out.push_str(&caddy_proxy_block(upstreams, 1));
+            out.push_str(&caddy_proxy_block(upstreams, spec, 1));
         }
         SiteKind::Php { fpm } => {
             out.push_str(&format!("\troot * {}\n", spec.root.display()));
             // caddy php_fastcgi 自动设 SCRIPT_FILENAME = root + uri（免 nginx 的
             // fastcgi_param 手工拼装）。fpm 地址经 caddy_fpm_upstream 归一化。
             out.push_str(&format!("\tphp_fastcgi {}\n", caddy_fpm_upstream(fpm)));
+            // 伪静态（020）：preset → caddy `try_files {path} ... /index.php?{query}`。
+            // custom 是原始 nginx rewrite 文本（$uri/$args 语法），caddy 不认，
+            // 有意不输出——与 nginx 侧"custom 原样透传"不同，前端据此置灰。
+            if let Some(tf) = caddy_php_try_files(spec.rewrite_preset.as_deref()) {
+                out.push_str(&format!("\t{tf}\n"));
+            }
         }
         SiteKind::Redirect { target, code } => {
             out.push_str(&format!("\tredir {target}{{uri}} {code}\n"));
@@ -1495,7 +1598,7 @@ pub(super) fn render_caddy(spec: &SiteSpec) -> String {
                 match &r.kind {
                     RouteKind::Proxy { upstreams } => {
                         out.push_str(&handle_open);
-                        out.push_str(&caddy_proxy_block(upstreams, 2));
+                        out.push_str(&caddy_proxy_block(upstreams, spec, 2));
                         out.push_str("\t}\n");
                     }
                     RouteKind::Static { spa, root } => {
@@ -1515,11 +1618,19 @@ pub(super) fn render_caddy(spec: &SiteSpec) -> String {
                         }
                         out.push_str("\t}\n");
                     }
-                    RouteKind::Php { fpm, .. } => {
-                        // 基础样板：php_fastcgi；front_controller 的"整个前缀交给入口
-                        // 脚本"精确语义在 caddy 需额外 rewrite，留待后续（注释如实标注）。
+                    RouteKind::Php { fpm, front_controller } => {
+                        // front_controller（精确语义）：把**整个前缀**的请求 rewrite 到
+                        // 入口脚本——现代 PHP 框架（Laravel/ThinkPHP/Slim）的标准模式。
+                        // 先把前缀从 uri 剥掉，再 rewrite 到 front_controller（相对 root），
+                        // php_fastcgi 便把 SCRIPT_FILENAME 设为 root + 入口脚本。
+                        // ⚠ 顺序：rewrite 必须在 php_fastcgi 之前；file_server 供静态
+                        // 资源直出（php_fastcgi 未匹配的请求回落）。
                         out.push_str(&handle_open);
                         out.push_str(&format!("\t\troot * {}\n", spec.root.display()));
+                        if r.prefix != "/" {
+                            out.push_str(&format!("\t\turi strip_prefix {}\n", r.prefix));
+                        }
+                        out.push_str(&format!("\t\trewrite * {front_controller}\n"));
                         out.push_str(&format!("\t\tphp_fastcgi {}\n", caddy_fpm_upstream(fpm)));
                         out.push_str("\t}\n");
                     }
@@ -1528,22 +1639,49 @@ pub(super) fn render_caddy(spec: &SiteSpec) -> String {
         }
     }
 
+    // ── 自定义配置片段（owner 维护）：caddy 原生指令原样透传 ──
+    // ⚠ 与 nginx 版**语义不同**：nginx 填的是 nginx 语法（location/add_header），
+    // caddy 必须填 caddy 语法（header/@matcher/handle…）。用户若照搬 nginx 片段会
+    // 被下发前的 `caddy validate` 拒绝、不会带病上线。前端文案按后端分别提示。
+    if let Some(cc) = spec
+        .custom_conf
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        out.push_str("\n\t# ── 自定义配置片段（caddy 原生语法，owner 维护）──\n");
+        for line in cc.lines() {
+            out.push('\t');
+            out.push_str(line.trim());
+            out.push('\n');
+        }
+    }
+
     out.push_str("}\n");
     out
 }
 
-/// caddy `reverse_proxy` 块（含传递客户端信息的 header_up）。`indent` = tab 数。
-/// caddy reverse_proxy 自动处理 WebSocket 升级与多后端负载均衡——无需 nginx 的
-/// map/upstream 那套。多 upstream 直接空格并列（caddy 默认轮询）。
-fn caddy_proxy_block(upstreams: &[String], indent: usize) -> String {
+/// caddy `reverse_proxy` 块（含传递客户端信息的 header_up + 负载均衡策略 + 超时）。
+/// `indent` = tab 数。caddy reverse_proxy 自动处理 WebSocket 升级——无需 nginx 的
+/// map/upstream 那套。多 upstream 直接空格并列，策略由 `lb_policy` 子指令表达。
+/// 超时经 `transport http` 块下发（见 [`caddy_proxy_timeouts`]）。
+fn caddy_proxy_block(upstreams: &[String], spec: &SiteSpec, indent: usize) -> String {
     let t = "\t".repeat(indent);
     let t2 = "\t".repeat(indent + 1);
     let mut o = String::new();
     o.push_str(&format!("{t}reverse_proxy {} {{\n", upstreams.join(" ")));
+    if upstreams.len() > 1 {
+        o.push_str(&format!("{t2}lb_policy {}\n", caddy_lb_policy(spec.lb_policy.as_deref())));
+    }
     o.push_str(&format!("{t2}header_up Host {{host}}\n"));
     o.push_str(&format!("{t2}header_up X-Real-IP {{remote_host}}\n"));
     o.push_str(&format!("{t2}header_up X-Forwarded-For {{remote_host}}\n"));
     o.push_str(&format!("{t2}header_up X-Forwarded-Proto {{scheme}}\n"));
+    // transport 块缩进比 reverse_proxy 深一层（站点级 indent=1 → transport 在 2 tab）
+    o.push_str(&caddy_proxy_timeouts(
+        spec.proxy_connect_timeout, spec.proxy_send_timeout, spec.proxy_read_timeout,
+        indent + 1,
+    ));
     o.push_str(&format!("{t}}}\n"));
     o
 }

@@ -513,13 +513,19 @@ pub async fn apply(
             Some(u) => {
                 let f = htpasswd_path(&state, &domains);
                 if let Some(p) = req.auth_pass.as_deref().filter(|p| !p.is_empty()) {
-                    let line = panel_os::tls::htpasswd_line(u, p)
-                        .await
-                        .map_err(ApiError::from)?;
+                    // caddy 的 basicauth 只认 bcrypt、不认 apr1（真机 validate 实测），
+                    // 且格式是 `user hash`（空格）供 `import` 引用，不是 htpasswd 的
+                    // `user:hash`。按后端选生成方式：nginx 仍是 openssl apr1 文件。
+                    let line = if state.os.webserver().name() == "caddy" {
+                        panel_os::tls::caddy_basicauth_line(u, p).await
+                    } else {
+                        panel_os::tls::htpasswd_line(u, p).await.map(|l| format!("{l}\n"))
+                    }
+                    .map_err(ApiError::from)?;
                     if let Some(dir) = f.parent() {
                         std::fs::create_dir_all(dir).map_err(|e| PanelError::Internal(e.to_string()))?;
                     }
-                    std::fs::write(&f, format!("{line}\n"))
+                    std::fs::write(&f, line)
                         .map_err(|e| PanelError::Internal(e.to_string()))?;
                 }
                 if f.is_file() { Some(f) } else { None }

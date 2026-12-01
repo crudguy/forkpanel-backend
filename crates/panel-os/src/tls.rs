@@ -59,6 +59,34 @@ pub async fn htpasswd_line(user: &str, pass: &str) -> Result<String> {
     }
 }
 
+/// 生成 **caddy** `basicauth` 的口令片段行（`user $2a$<bcrypt>`，供 Caddyfile
+/// `basicauth { import <file> }` 引用）。
+///
+/// 为什么不能复用 [`htpasswd_line`] 的 apr1：caddy 的 `http_basic` provider 只认
+/// bcrypt / argon2，不认 nginx 的 apr1 摘要（真机 `caddy validate` 报
+/// `illegal base64 data`）。故 caddy 主机（必然有 caddy 二进制）用
+/// `caddy hash-password` 生成 bcrypt；nginx 主机保持 openssl apr1，两边互不影响。
+/// 口令只在提交瞬间出现，不落库、不入日志、不进响应（同 [`htpasswd_line`]）。
+pub async fn caddy_basicauth_line(user: &str, pass: &str) -> Result<String> {
+    let r = crate::cmd::run(
+        Bin::Caddy,
+        &["hash-password", "--plaintext", pass, "--algorithm", "bcrypt"],
+        CmdOpt { timeout: Duration::from_secs(15), ..Default::default() },
+    )
+    .await;
+    match r {
+        Ok(o) if o.code == Some(0) => {
+            let h = o.stdout.trim().to_string();
+            if !h.starts_with("$2") {
+                return Err(PanelError::Command { bin: "caddy".into(), detail: "hash-password 未返回 bcrypt 摘要".into() });
+            }
+            Ok(format!("\t\t{user} {h}\n"))
+        }
+        Ok(o) => Err(PanelError::Command { bin: "caddy".into(), detail: panel_core::sanitize::stderr(&o.stderr) }),
+        Err(e) => Err(e),
+    }
+}
+
 /// 拼 http-01 webroot 签发的 certbot argv。
 ///
 /// 抽成纯函数以便真跑断言：N 个域名必须产出 N 组 `-d <domain>`，且**主域名

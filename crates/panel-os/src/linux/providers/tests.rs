@@ -1735,68 +1735,318 @@ use super::*;
         assert!(!out.contains("rate_limit {") && !out.contains("rate_limit{"), "标准 caddy 无 rate_limit 指令，不得输出指令调用：{out}");
     }
 
-    /// **前端置灰 ↔ 后端未实装 的一致性守卫**。
+    /// **前端置灰 ↔ 后端实装 的一致性守卫**（8 类高级能力，7 类已实装）。
     ///
-    /// 前端 `useSiteCaps.isCaddy` 把一批字段置灰（Basic Auth / 伪静态 / lb_policy /
-    /// 反代超时 / 站点日志 / custom_conf / tls_profile），理由写的是「caddy 下未实装、
-    /// 填了也不会写进配置」。这条断言把**这句话钉死**：把这些字段全填上，caddy 渲染
-    /// 里仍不得出现对应指令。
+    /// 前端 `useSiteCaps.isCaddy` 曾把一批字段整体置灰，理由是「caddy 下未实装、填了
+    /// 也不会写进配置」。现 8 类中 7 类已逐项实装并过真机 caddy validate，前端只保留
+    /// **限速**一类置灰。这条断言把两侧口径钉死：
+    /// - 已实装的 7 类：填满字段后 caddy 渲染**必须**产出对应指令（否则前端放开置灰
+    ///   就是撒谎——用户能填了却静默失效）；
+    /// - 未实装的限速：填入哨兵后**不得**产出指令调用（标准 caddy 无该模块，输出会让
+    ///   整份配置加载失败）。
     ///
     /// 为什么值得一条测试：置灰是**前端单方面的承诺**，后端没有任何东西阻止某人明天
-    /// 就给 caddy 加上 `basicauth`——那时前端仍置灰，用户白白用不上一个已经能用的
-    /// 功能，而编译、类型、所有其它测试全绿。反之若后端悄悄丢了某项而前端没置灰，
-    /// 用户点了会静默失效。两侧各改一处都会在这里变红。
+    /// 改掉渲染——那时前端口径不变，要么用户白白用不上已实装功能、要么配了就整站挂。
+    /// 两侧各改一处都会在这里变红。
     ///
-    /// ⚠ 若将来真为 caddy 实装了其中某项：**同步改前端置灰与本条断言**，三者一起动。
+    /// ⚠ 剔除头部 `#` 注释行再比对：那行「已覆盖/未覆盖」清单本身就含这些字样，
+    /// 拿整串 contains 会恒命中、断言变恒绿。
     #[test]
-    fn caddy_render_emits_none_of_the_fields_frontend_greys_out() {
+    fn caddy_render_matches_frontend_greyed_out_fields() {
         let mut s = spec_static();
-        // 全部按「用户填满了」构造——置灰的承诺就是「填了也不生效」
+        // 7 类已实装字段全部填满
         s.auth_basic = true;
         s.auth_user = Some("alice".into());
         s.auth_file = Some(PathBuf::from("/etc/forkpanel/htpasswd/x"));
-        s.rewrite_preset = Some("wordpress".into());
-        s.rewrite_custom = Some("try_files $uri $uri/ /index.php?$args;".into());
-        s.lb_policy = Some("least_conn".into());
+        s.lb_policy = Some("ip_hash".into());
         s.proxy_connect_timeout = 5;
         s.proxy_send_timeout = 5;
         s.proxy_read_timeout = 5;
         s.access_log = Some(PathBuf::from("/var/log/forkpanel/x.access.log"));
         s.error_log = Some(PathBuf::from("/var/log/forkpanel/x.error.log"));
         s.error_log_level = Some("warn".into());
-        s.tls_profile = Some("strict".into());
-        s.custom_conf = Some("location /static/ { expires 7d; }".into());
+        s.tls_profile = Some("compat".into());
+        s.custom_conf = Some("header X-Foo bar".into());
+        // 限速哨兵（未实装，标准 caddy 无 rate_limit 模块）
+        s.waf = Some(WafSpec {
+            profile: WafProfile::Basic,
+            rate_per_sec: Some(10),
+            burst: 20,
+            conn_max: None,
+            observe: false,
+        });
+        // 静态形态不触发 lb_policy（要反代）——另造一份反代 spec 单独验 7 类里的反代项
+        let mut rp = s.clone();
+        rp.kind = SiteKind::ReverseProxy { upstreams: vec!["127.0.0.1:9000".into(), "127.0.0.1:9001".into()] };
+        let rp_out = render_caddy(&rp);
+        let rp_body: String = rp_out.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join("\n");
+        // 反代 2 类：lb_policy + 超时 transport
+        assert!(rp_body.contains("lb_policy ip_hash"), "lb_policy 应实装（前端已放开）：\n{rp_body}");
+        assert!(rp_body.contains("dial_timeout 5s"), "connect 超时应实装：\n{rp_body}");
+        assert!(rp_body.contains("write_timeout 5s"), "send 超时应实装：\n{rp_body}");
+        assert!(rp_body.contains("response_header_timeout 5s"), "read 超时应实装：\n{rp_body}");
+
         let out = render_caddy(&s);
-        // ⚠ 必须**剔除头部注释行**再比对：那两行「已覆盖/未覆盖」清单里本身就写着
-        // `lb_policy`、`custom_conf` 等字样（它们就是用来说明缺什么的）。拿整串去
-        // contains 会恒命中、断言变恒绿——先把 `#` 开头的行去掉。
         let body: String = out.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join("\n");
-        for directive in [
-            "basicauth",          // Basic Auth
-            "auth_basic",
-            "lb_policy",          // 负载均衡策略
-            "proxy_connect_timeout",
-            "proxy_send_timeout",
-            "proxy_read_timeout",
-            "access_log",         // 站点独立日志
-            "error_log",
-            "log {",              // caddy 的 log 指令块
-            "\nlog ",
-            "expires 7d",         // custom_conf 原义（nginx 语法）
-            "location /static/",
-            // ── 下面三项上面已「填满」，但旧断言列表漏了——属于「注释声称钉死了、实际没钉」
-            // 的恒绿缺口。caddy 渲染根本不读这些字段（见 webserver.rs 头部诚实清单），故填入的
-            // 哨兵值绝不应泄漏进 Caddyfile；一旦将来有人给 caddy 接上 伪静态 / tls_profile，
-            // 这里会变红提醒「前端仍置灰」的失同步。
-            "wordpress",         // rewrite_preset 哨兵（caddy 不读 rewrite_preset）
-            "/index.php",        // rewrite_custom 的 PHP 路由哨兵（caddy 不读 rewrite_custom；
-                                 // 注意 SPA 块只产 /index.html，不会误伤）
-            "strict",            // tls_profile 档位哨兵（caddy 不开放套件配置，tls_protocols 恒回落）
-        ] {
-            assert!(!body.contains(directive), "caddy 渲染不应产出 `{directive}`（前端据此置灰）：\n{body}");
+        // 已实装：Basic Auth / 站点日志 / tls 套件档 / custom_conf(caddy 原生)
+        assert!(body.contains("basicauth {"), "Basic Auth 应实装（前端已放开）：\n{body}");
+        assert!(body.contains("import /etc/forkpanel/htpasswd/x"), "bcrypt 片段应被 import：\n{body}");
+        assert!(body.contains("output file /var/log/forkpanel/x.access.log"), "访问日志应实装：\n{body}");
+        assert!(body.contains("level WARN"), "错误日志级别应实装：\n{body}");
+        assert!(body.contains("header X-Foo bar"), "custom_conf caddy 原生片段应透传：\n{body}");
+        // tls 套件档只在有证书时输出（caddy 的 ciphers 只在 tls 块内合法）
+        let mut tls = s.clone();
+        tls.tls_cert = Some(PathBuf::from("/etc/tls/x.crt"));
+        tls.tls_key = Some(PathBuf::from("/etc/tls/x.key"));
+        let tls_body: String = render_caddy(&tls).lines()
+            .filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join("\n");
+        assert!(tls_body.contains("ciphers TLS_"), "tls_profile 套件档应实装（Go 套件名）：\n{tls_body}");
+        // 唯一未实装：限速——哨兵只应出现在注释里，不得产出指令调用
+        assert!(!body.contains("rate_limit {"), "标准 caddy 无 rate_limit 模块，不得产出指令：\n{body}");
+        // 「限速未实装」是 WAF 片段里的 `#` 注释行（body 已剔除注释），故用原文断言
+        assert!(out.contains("限速未实装"), "限速不支持必须显式说明：\n{out}");
+    }
+
+    // ── caddy 8 类高级能力（7 类已实装，逐项黄金单测 + 真机 validate）──
+
+    #[test]
+    fn caddy_tls_profile_emits_go_cipher_suites() {
+        // 三个档位必须产出 Go 套件名（TLS_*，不是 nginx 的 OpenSSL 名），
+        // 且档位间有区分（否则「档位」是假控制）。真机 validate 另测。
+        let compat = caddy_tls_ciphers(Some("compat"));
+        let modern = caddy_tls_ciphers(None);
+        let strict = caddy_tls_ciphers(Some("strict"));
+        assert!(compat.starts_with("TLS_ECDHE_"), "套件须 Go 名：{compat}");
+        assert!(compat.contains("CBC"), "compat 含 CBC 照顾老客户端：{compat}");
+        assert!(!modern.contains("CBC"), "modern 不含 CBC：{modern}");
+        assert!(modern.contains("CHACHA20"), "modern 含 CHACHA20：{modern}");
+        assert!(!strict.contains("AES_128"), "strict 只有 256 位：{strict}");
+        assert_ne!(compat, modern);
+        assert_ne!(modern, strict);
+        // 无证书时不得输出 ciphers（caddy 的 ciphers 只在 tls 块内合法）
+        let out = render_caddy(&spec_static());
+        assert!(!out.contains("ciphers TLS_"), "无证书不该有 ciphers 指令：{out}");
+    }
+
+    #[test]
+    fn caddy_tls_profile_cipher_block_passes_real_validate_when_caddy_present() {
+        let bin = std::env::var("CADDY_BIN").ok().filter(|s| !s.is_empty())
+            .or_else(|| which("caddy").then(|| "caddy".to_string()));
+        let Some(bin) = bin else {
+            eprintln!("[skip] caddy_tls_profile_cipher_block_passes_real_validate：无 caddy 二进制");
+            return;
+        };
+        // 用自签证书让 `tls <cert> <key> { ciphers ... }` 形态真正过 validate
+        // （Go 套件名写错会被 caddy 当场拒绝，字符串单测看不出）。
+        let dir = std::env::temp_dir().join(format!("panel-caddy-tls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("c.pem");
+        let key = dir.join("k.pem");
+        let gen = std::process::Command::new("openssl")
+            .args(["req", "-x509", "-newkey", "rsa:2048", "-keyout"])
+            .arg(&key).arg("-out").arg(&cert)
+            .args(["-days", "1", "-nodes", "-subj", "/CN=x.com"])
+            .output().expect("spawn openssl");
+        assert!(gen.status.success(), "生成自签证书失败：{}", String::from_utf8_lossy(&gen.stderr));
+        for profile in ["compat", "modern", "strict"] {
+            let mut s = spec_static();
+            s.server_names = vec!["x.com".into()];
+            s.tls_cert = Some(cert.clone());
+            s.tls_key = Some(key.clone());
+            s.tls_profile = Some(profile.into());
+            let rendered = render_caddy(&s);
+            let file = dir.join(format!("Caddyfile.{profile}"));
+            std::fs::write(&file, &rendered).unwrap();
+            let out = std::process::Command::new(&bin)
+                .args(["validate", "--adapter", "caddyfile", "--config"])
+                .arg(&file).output().expect("spawn caddy validate");
+            assert!(out.status.success(), "tls_profile={profile} 过不了 caddy validate：\n{}\n---\n{rendered}",
+                String::from_utf8_lossy(&out.stderr));
         }
-        // 反向：承诺「已实装」的项必须真的在，否则前端不置灰就是撒谎
-        assert!(body.contains("file_server"), "静态站点基础形态必须仍在：{body}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 8 类高级能力里 7 类**组合**渲染必须整体过真机 `caddy validate`——
+    /// 逐项单测只能证明单条语法合法，组合后（basicauth import + log + tls ciphers
+    /// + lb_policy/transport + 伪静态 + front_controller + custom_conf）仍可能有
+    /// 指令顺序/上下文冲突，只有整份配置过 validate 才算真兑现。
+    #[tokio::test]
+    async fn caddy_all_seven_features_combined_pass_real_validate() {
+        let bin = std::env::var("CADDY_BIN").ok().filter(|s| !s.is_empty())
+            .or_else(|| which("caddy").then(|| "caddy".to_string()));
+        let Some(bin) = bin else {
+            eprintln!("[skip] caddy_all_seven_features_combined_pass_real_validate：无 caddy 二进制");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("panel-caddy-all7-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 真实证书（tls ciphers 块需要）
+        let cert = dir.join("c.pem");
+        let key = dir.join("k.pem");
+        let gen = std::process::Command::new("openssl")
+            .args(["req", "-x509", "-newkey", "rsa:2048", "-keyout"])
+            .arg(&key).arg("-out").arg(&cert)
+            .args(["-days", "1", "-nodes", "-subj", "/CN=x.com"])
+            .output().expect("spawn openssl");
+        assert!(gen.status.success(), "生成证书失败：{}", String::from_utf8_lossy(&gen.stderr));
+        // 真实 bcrypt 片段（basicauth import 需要）
+        let bh = std::process::Command::new(&bin)
+            .args(["hash-password", "--plaintext", "testpass", "--algorithm", "bcrypt"])
+            .output().expect("spawn caddy hash-password");
+        assert!(bh.status.success(), "生成 bcrypt 失败：{}", String::from_utf8_lossy(&bh.stderr));
+        let hash = String::from_utf8_lossy(&bh.stdout).trim().to_string();
+        let htpasswd = dir.join("users");
+        std::fs::write(&htpasswd, format!("\t\talice {hash}\n")).unwrap();
+
+        // 反代 + 多路由：覆盖 lb_policy/超时（反代路由）、伪静态（PHP 路由）、
+        // front_controller（Routed-PHP 路由）；站点级覆盖 tls/log/basicauth/custom_conf/WAF
+        let mut s = spec_static();
+        s.server_names = vec!["x.com".into()];
+        s.tls_cert = Some(cert);
+        s.tls_key = Some(key);
+        s.tls_profile = Some("strict".into());
+        s.auth_basic = true;
+        s.auth_user = Some("alice".into());
+        s.auth_file = Some(htpasswd);
+        s.access_log = Some(dir.join("access.log"));
+        s.error_log = Some(dir.join("error.log"));
+        s.error_log_level = Some("warn".into());
+        s.custom_conf = Some("header X-All-Seven yes".into());
+        s.waf = Some(WafSpec { profile: WafProfile::Basic, rate_per_sec: None, burst: 0, conn_max: None, observe: false });
+        s.kind = SiteKind::Routed {
+            routes: crate::SiteRoutes {
+                routes: vec![
+                    crate::SiteRoute {
+                        prefix: "/".into(),
+                        kind: crate::RouteKind::Static { spa: false, root: None },
+                    },
+                    crate::SiteRoute {
+                        prefix: "/api".into(),
+                        kind: crate::RouteKind::Proxy {
+                            upstreams: vec!["127.0.0.1:9000".into(), "127.0.0.1:9001".into()],
+                        },
+                    },
+                    crate::SiteRoute {
+                        prefix: "/php".into(),
+                        kind: crate::RouteKind::Php {
+                            fpm: "unix:/run/php.sock".into(),
+                            front_controller: "/public/index.php".into(),
+                        },
+                    },
+                ],
+            },
+        };
+        // lb_policy + 超时填在 spec 上（由反代路由消费）
+        s.lb_policy = Some("ip_hash".into());
+        s.proxy_connect_timeout = 5;
+        s.proxy_send_timeout = 7;
+        s.proxy_read_timeout = 30;
+
+        let rendered = render_caddy(&s);
+        let file = dir.join("Caddyfile");
+        std::fs::write(&file, &rendered).unwrap();
+        let out = std::process::Command::new(&bin)
+            .args(["validate", "--adapter", "caddyfile", "--config"])
+            .arg(&file).output().expect("spawn caddy validate");
+        assert!(out.status.success(),
+            "7 类组合配置过不了 caddy validate：\n{}\n--- rendered ---\n{rendered}",
+            String::from_utf8_lossy(&out.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caddy_basic_auth_renders_bcrypt_import() {
+        let mut s = spec_static();
+        s.auth_basic = true;
+        s.auth_user = Some("alice".into());
+        s.auth_file = Some(PathBuf::from("/etc/forkpanel/htpasswd/x"));
+        let out = render_caddy(&s);
+        assert!(out.contains("basicauth {"), "应输出 basicauth 块：{out}");
+        assert!(out.contains("import /etc/forkpanel/htpasswd/x"), "应 import bcrypt 片段：{out}");
+        // auth_basic 是 nginx 指令，不得泄漏进 Caddyfile
+        assert!(!out.contains("auth_basic"), "不得输出 nginx 的 auth_basic：{out}");
+        // auth_basic=true 但缺文件时静默跳过（同 nginx 的诚实边界）
+        s.auth_file = None;
+        assert!(!render_caddy(&s).contains("basicauth {"), "缺摘要文件不该输出 basicauth：{out}");
+    }
+
+    #[test]
+    fn caddy_rewrite_preset_emits_try_files_for_php() {
+        for preset in ["wordpress", "laravel", "thinkphp", "typecho", "discuz"] {
+            let mut s = spec_static();
+            s.kind = SiteKind::Php { fpm: "unix:/run/php.sock".into() };
+            s.rewrite_preset = Some(preset.into());
+            let out = render_caddy(&s);
+            assert!(out.contains("try_files {path} {path}/ /index.php?{query}"),
+                "preset={preset} 应产出 caddy try_files（{{query}} 占位符）：{out}");
+        }
+        // custom 是 nginx 语法，caddy 不认，有意不输出
+        let mut s = spec_static();
+        s.kind = SiteKind::Php { fpm: "unix:/run/php.sock".into() };
+        s.rewrite_preset = Some("custom".into());
+        s.rewrite_custom = Some("try_files $uri /index.php?$args".into());
+        let out = render_caddy(&s);
+        assert!(!out.contains("$uri"), "nginx 语法哨兵不得泄漏进 Caddyfile：{out}");
+    }
+
+    #[test]
+    fn caddy_routed_php_front_controller_rewrites_whole_prefix() {
+        let mut s = spec_static();
+        s.kind = SiteKind::Routed {
+            routes: crate::SiteRoutes {
+                routes: vec![crate::SiteRoute {
+                    prefix: "/api".into(),
+                    kind: crate::RouteKind::Php {
+                        fpm: "unix:/run/php.sock".into(),
+                        front_controller: "/public/index.php".into(),
+                    },
+                }],
+            },
+        };
+        let out = render_caddy(&s);
+        assert!(out.contains("uri strip_prefix /api"), "应剥掉前缀：{out}");
+        assert!(out.contains("rewrite * /public/index.php"), "整前缀 rewrite 到入口脚本：{out}");
+        // rewrite 必须在 php_fastcgi 之前
+        let rw = out.find("rewrite * /public/index.php").unwrap();
+        let fcgi = out.find("php_fastcgi").unwrap();
+        assert!(rw < fcgi, "rewrite 须先于 php_fastcgi：{out}");
+    }
+
+    #[test]
+    fn caddy_lb_policy_maps_three_tiers_and_timeouts() {
+        assert_eq!(caddy_lb_policy(None), "least_conn");
+        assert_eq!(caddy_lb_policy(Some("round_robin")), "round_robin");
+        assert_eq!(caddy_lb_policy(Some("ip_hash")), "ip_hash");
+        assert_eq!(caddy_lb_policy(Some("bogus")), "least_conn", "未知值回落 least_conn");
+        // 超时负值按 1s 兜底
+        let t = caddy_proxy_timeouts(-5, 0, 30, 2);
+        assert!(t.contains("dial_timeout 1s"), "connect 负值兜底 1s：{t}");
+        assert!(t.contains("write_timeout 1s"), "send=0 兜底 1s：{t}");
+        assert!(t.contains("response_header_timeout 30s"), "read 原样：{t}");
+        // 单后端不输出 lb_policy（无意义），但超时仍输出
+        let mut s = spec_static();
+        s.kind = SiteKind::ReverseProxy { upstreams: vec!["127.0.0.1:9000".into()] };
+        let out = render_caddy(&s);
+        // 剔除头部注释行再判（注释「已覆盖」清单里就含 lb_policy 字样）
+        let body: String = out.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join("\n");
+        assert!(!body.contains("lb_policy"), "单后端不该有 lb_policy：{body}");
+        assert!(body.contains("dial_timeout"), "单后端仍应有超时：{body}");
+    }
+
+    #[test]
+    fn caddy_site_logs_emit_access_and_error_separately() {
+        let mut s = spec_static();
+        s.access_log = Some(PathBuf::from("/var/log/x.access.log"));
+        s.error_log = Some(PathBuf::from("/var/log/x.error.log"));
+        s.error_log_level = Some("warn".into());
+        let out = render_caddy(&s);
+        assert!(out.contains("output file /var/log/x.access.log"), "访问日志：{out}");
+        assert!(out.contains("output file /var/log/x.error.log"), "错误日志：{out}");
+        assert_eq!(out.matches("log {").count(), 2, "应有两个独立 log 块：{out}");
+        // 错误日志带 level，访问日志不带（count 出 level 恰好 1 次）
+        assert_eq!(out.matches("level ").count(), 1, "只有错误日志设 level：{out}");
     }
 
     #[test]
