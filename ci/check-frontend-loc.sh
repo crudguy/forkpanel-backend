@@ -54,9 +54,15 @@ list_files() {
   find "$FE_SRC" -type f \( -name '*.vue' -o -name '*.ts' \) -not -path '*/node_modules/*'
 }
 
+# ⚠ 用 here-string 而不是 `done < <(list_files)`：进程替换需要 /dev/fd，本机（沙箱
+#   里）没有 /dev/fd 时循环**一次都不迭代**，而下面的 cnt 走的是另一条命令替换，
+#   于是照打「PASS：309 个文件均在限额内」——行数其实一个都没看（实测 xtrace 里
+#   `wc -l` 调用 0 次）。这里改成 here-string，并在结尾断言「实际检查数 == 总数」。
 over=()
+scanned=0
 while IFS= read -r f; do
   [ -z "$f" ] && continue
+  scanned=$((scanned+1))
   rel="${f#"$FE_SRC"/}"
   skip=0
   for e in "${EXEMPT[@]}"; do [ "$rel" = "$e" ] && skip=1 && break; done
@@ -69,7 +75,7 @@ while IFS= read -r f; do
   if [ "$n" -gt "$max" ]; then
     over+=("$rel|$n|$max")
   fi
-done < <(list_files)
+done <<< "$(list_files)"
 
 if [ "${#over[@]}" -gt 0 ]; then
   echo "✗ 前端单文件行数超限（.vue ≤ $VUE_MAX，.ts ≤ $TS_MAX）："
@@ -84,6 +90,12 @@ if [ "${#over[@]}" -gt 0 ]; then
 fi
 
 cnt=$(list_files | grep -c .)
+# 活性自检：逐个 wc 过的文件数必须等于总数（理由见上面 here-string 处的注释）。
+# 缺了这个断言，循环空转时仍会打出带真实计数的 PASS——比没有门禁更危险。
+if [ "$scanned" -ne "$cnt" ]; then
+  echo "✗ $(basename "$0")：只检查了 $scanned / $cnt 个文件（循环未完整执行），门禁不能当作通过" >&2
+  exit 1
+fi
 if [ "$cnt" -eq 0 ]; then
   # ⚠ 报告 §3.9 P1 点名的就是这里（原 :89）：注释写着「门禁无法得出结论时绝不能
   #   算通过」，CI 分支却 `exit 0` —— 注释改了、退出码没改，等于恒绿。

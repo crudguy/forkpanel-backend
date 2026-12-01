@@ -55,24 +55,39 @@ ASSETS=$(grep -oE '/assets/[A-Za-z0-9_.-]+\.(js|css)' "$BE_DIST/index.html" | so
 # 「断言目标错了」类恒绿陷阱。
 # 只查 index.html 直接引用的（入口/vendor/css）；路由懒加载 chunk 由 import()
 # 动态拉取，无法从静态 HTML 推全，故不做全量清单比对。
+#
+# ⚠ 用 here-string 而不是 `done < <(...)`：进程替换要 /dev/fd，本机（沙箱里）没有
+#   /dev/fd 时循环**一次都不迭代**，于是下面两个 `-eq 0` 判据恒成立、脚本照打
+#   PASS，而 asset 既没查存在也没比内容——恒绿到没有任何痕迹（实测 xtrace 里
+#   `cmp -s` 调用次数为 0）。两个循环都改成 here-string，并各自断言「实际遍历数
+#   == 应有数」，任何原因导致少遍历都判红。
 missing=0
+seen=0
 while IFS= read -r a; do
   [ -n "$a" ] || continue
+  seen=$((seen+1))
   rel="${a#/}"
   if [ ! -f "$BE_DIST/$rel" ]; then
     echo "  ❌ 内嵌 index.html 引用 $a，但 web/dist 里没有这个文件" >&2
     missing=1
   fi
-done < <(echo "$ASSETS")
+done <<< "$ASSETS"
+
+expected=$(printf '%s\n' "$ASSETS" | grep -c .)
+# 活性自检：遍历数必须与列表长度一致（防循环空转 ⇒ 判据恒成立的另一种恒绿）
+[ "$seen" -eq "$expected" ] || fail "只遍历了 $seen / $expected 个 asset（循环未完整执行），门禁不能当作通过"
 
 [ $missing -eq 0 ] || fail "内嵌 index.html 引用了不存在的 asset。很可能是只换了 index.html 没同步 asset，或漏了 cp：请按 ①pnpm build → ②rm -rf web/dist/* → ③cp -a 前端dist/ → ④touch crates/panel-cli/src/embed.rs → ⑤cargo build 重做。"
 
 # ── 2) 内容一致：内嵌 index.html 引用的文件必须与源码 dist 逐字节相同 ──
 # 抓「文件名对上了但内容是旧的」——cp 了 index.html 却没更新 asset，或 embed 时
 # cargo 复用了缓存的旧 folder。
+INCLUDED=$(grep -oE '/assets/[A-Za-z0-9_.-]+\.(js|css)' "$BE_DIST/index.html" | sort -u)
 diffcnt=0
+checked=0
 while IFS= read -r a; do
   [ -n "$a" ] || continue
+  checked=$((checked+1))
   rel="${a#/}"
   if [ ! -f "$FE_DIST/$rel" ]; then
     echo "  ❌ $rel 在源码 dist 中不存在（内嵌的是来历不明的文件）" >&2
@@ -81,7 +96,10 @@ while IFS= read -r a; do
     echo "  ❌ $rel 内容不一致（内嵌的是旧版本）" >&2
     diffcnt=1
   fi
-done < <(grep -oE '/assets/[A-Za-z0-9_.-]+\.(js|css)' "$BE_DIST/index.html" | sort -u)
+done <<< "$INCLUDED"
+
+expected2=$(printf '%s\n' "$INCLUDED" | grep -c .)
+[ "$checked" -eq "$expected2" ] || fail "逐字节比对了 $checked / $expected2 个 asset（循环未完整执行），门禁不能当作通过"
 
 [ $diffcnt -eq 0 ] || fail "内嵌目录里躺着旧文件。同上，按五步重做 embed。"
 
