@@ -210,6 +210,7 @@ components:
         init:    { type: string, example: systemd }
         distro:  { type: [string, "null"], example: "debian:12" }
         kernel:  { type: [string, "null"], example: "6.1.0" }
+        tz:      { type: object, description: 本机时区，只用于顶栏提示「服务器时区」，不参与时间换算, properties: { name: { type: [string, "null"], example: "Asia/Shanghai", description: 本机 IANA 时区名；读不到为 null }, offset_sec: { type: integer, example: 28800, description: 当前 UTC 偏移秒数（东八区 = 28800，DST 期间为当时偏移） } } }
     CapabilitiesResponse:
       type: object
       properties:

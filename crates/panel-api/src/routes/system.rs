@@ -31,8 +31,23 @@ pub async fn version() -> Json<serde_json::Value> {
 pub async fn capabilities(State(state): State<Shared>, _: Auth) -> Json<serde_json::Value> {
     // `limits`：高危操作的并发上限（P2-5）。前端读它而不是自己硬编码一份——
     // 两端各写一个 4，改一端忘另一端就是「面板说能开、实际 503」。
+    //
+    // `platform.tz`：本机时区名 + 当前 UTC 偏移，只给前端顶栏在 UTC 模式下提示
+    // 「服务器时区」（省得心算 +8）。序列化后再插字段，不为一条展示信息去改 core
+    // 的 PlatformInfo——那会牵动 mock 与所有构造点。偏移复用 cron 求值用的同一个
+    // libc 实现（`local_utc_offset_secs_at`），避免两套时区来源给出不同答案。
+    let mut platform = serde_json::to_value(state.os.platform()).unwrap_or(serde_json::Value::Null);
+    if let Some(obj) = platform.as_object_mut() {
+        obj.insert(
+            "tz".to_string(),
+            serde_json::json!({
+                "name": panel_os::linux::local_tz_name(),
+                "offset_sec": panel_os::local_utc_offset_secs_at(crate::now_unix()),
+            }),
+        );
+    }
     ok(serde_json::json!({
-        "platform": state.os.platform(),
+        "platform": platform,
         "features": state.capabilities,
         "limits": {
             "terminal_max_sessions": crate::routes::terminal::TERMINAL_MAX_SESSIONS,

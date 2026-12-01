@@ -214,6 +214,30 @@ pub fn check_data_dir_fs(path: &std::path::Path) -> Result<(String, bool)> {
 }
 pub use files::{LinuxFileProvider, is_sensitive_path};
 
+/// 本机时区名（IANA，如 `Asia/Shanghai`）；读不到返回 `None`。
+///
+/// 只用于**展示**（前端顶栏的「服务器时区」提示），不参与任何时间换算——
+/// 换算一律用 [`scheduler::local_utc_offset_secs_at`] 的 libc 结果。两处各算一套
+/// 就会在最要命的地方打架：偏移显示 +08:00 而 cron 预览按别的时区算。
+///
+/// 两条来源按可靠性排序：`/etc/localtime` 通常是指向 zoneinfo 的符号链接
+/// （容器只挂这一个文件时仍可解析）；`/etc/timezone` 是 Debian/Ubuntu 的纯文本
+/// 记录，部分发行版没有。都读不到就给 None，前端退化为只显示偏移。
+pub fn local_tz_name() -> Option<String> {
+    if let Ok(p) = std::fs::read_link("/etc/localtime") {
+        let s = p.to_string_lossy();
+        if let Some(i) = s.find("/zoneinfo/") {
+            let name = s[i + "/zoneinfo/".len()..].trim();
+            if !name.is_empty() && !name.contains('\n') {
+                return Some(name.to_string());
+            }
+        }
+    }
+    let raw = std::fs::read_to_string("/etc/timezone").ok()?;
+    let name = raw.lines().next().unwrap_or("").trim();
+    if name.is_empty() { None } else { Some(name.to_string()) }
+}
+
 #[cfg(test)]
 mod distro_tests {
     use super::parse_distro;
@@ -250,5 +274,26 @@ mod distro_tests {
         let prod = panel_testutil::production_source(include_str!("mod.rs"));
         assert_eq!(prod.matches("parse_distro(&s)").count(), 1,
             "detect_platform 必须且只能调用一次 parse_distro");
+    }
+
+    /// 时区名只用于展示，但「读回来一个垃圾串」会让顶栏显示成乱码。
+    /// 判据：要么 None，要么是 IANA 形状（`Area/City`，`UTC` 例外），且不含换行。
+    #[test]
+    fn tz_name_is_none_or_iana_shaped() {
+        if let Some(n) = super::local_tz_name() {
+            assert!(!n.contains('\n'), "时区名不该含换行：{n:?}");
+            assert!(!n.trim().is_empty(), "时区名不该是空白");
+            assert!(n == "UTC" || n.contains('/'), "不像 IANA 时区名：{n:?}");
+        }
+    }
+
+    /// 本机（Debian 系）必有 localtime 或 timezone 之一：两者都在却读不出名字，
+    /// 说明解析逻辑坏了，而不是「这台机器没时区」。
+    #[test]
+    fn tz_name_resolves_when_source_files_exist() {
+        let has_src = std::path::Path::new("/etc/localtime").exists()
+            || std::path::Path::new("/etc/timezone").exists();
+        if !has_src { eprintln!("[skip] 本机无 /etc/localtime 与 /etc/timezone"); return; }
+        assert!(super::local_tz_name().is_some(), "时区来源文件存在却解析不出名字");
     }
 }
