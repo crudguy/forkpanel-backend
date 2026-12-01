@@ -56,6 +56,10 @@ pub use crud::*;
 mod apply;
 pub use apply::*;
 
+// ─── 变更预演（dry-run：只读、不落盘、不写库） ───
+mod dry_run;
+pub use dry_run::*;
+
 // ─── 站点配置查看/编辑/版本回滚（拆至 sites/conf.rs；pub use 重导出端点） ───
 mod conf;
 pub use conf::*;

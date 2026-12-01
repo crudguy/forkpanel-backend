@@ -939,13 +939,23 @@ pub(super) fn site_root_rel(base: &Path, input: &str, name: &str) -> String {
     }
 }
 
+/// 只算路径、不创建目录——dry-run 专用（真实 apply 走 `resolve_site_root`）。
+///
+/// 两者必须共用同一段「base + site_root_rel + resolve_within_for_create」计算，
+/// 否则预演报的路径与真实落盘路径会漂移。副作用（create_dir_all / chmod）单独留在
+/// `resolve_site_root`，这样 dry-run 才能做到零写盘。
+pub(super) fn plan_site_root(state: &Shared, input: &str, name: &str) -> Result<SafePath> {
+    let base = state.os.paths().site_root();
+    let rel = site_root_rel(&base, input, name);
+    panel_os::paths::resolve_within_for_create(&base, &rel)
+        .map_err(|_| PanelError::PathEscape(rel.to_string()))
+}
+
 pub(super) fn resolve_site_root(state: &Shared, input: &str, name: &str) -> Result<SafePath> {
     let base = state.os.paths().site_root();
     // 自愈：托管根目录缺失时先创建（首次部署或目录被清理）
     let _ = std::fs::create_dir_all(&base);
-    let rel = site_root_rel(&base, input, name);
-    let resolved = panel_os::paths::resolve_within_for_create(&base, &rel)
-        .map_err(|_| PanelError::PathEscape(rel.to_string()))?;
+    let resolved = plan_site_root(state, input, name)?;
     // 自愈：确保站点根目录存在且对 Web 服务器可读（0o755）。
     // 不再依赖 umask 隐式保证——否则 root:root + 严 umask 下 www-data 会 403。
     // create / apply 两路都经此函数，权限保障单一事实源。

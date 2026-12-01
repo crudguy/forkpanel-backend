@@ -126,7 +126,13 @@ pub async fn read_only_guard(
     req: Request,
     next: Next,
 ) -> Response {
-    if state.read_only && matches!(*req.method(), Method::POST | Method::PUT | Method::PATCH | Method::DELETE) {
+    let dry_run = req.uri().path() == "/api/v1/sites/apply/dry-run";
+    if state.read_only
+        && matches!(*req.method(), Method::POST | Method::PUT | Method::PATCH | Method::DELETE)
+        && !dry_run
+    {
+        // 变更预演是只读语义：不落盘、不写库、不跑 nginx -t。
+        // 只读实例上恰恰最需要它——否则用户看不到「真执行会改什么」。
         return ApiError::read_only().into_response();
     }
     next.run(req).await

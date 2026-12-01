@@ -288,5 +288,31 @@ else
   fi
 fi
 
+# ── [J] 后端真实路由必须已在契约中声明（反向断言：后端 ⊆ 契约）──
+# 背景：[I] 只查「前端 ⊆ 契约」，但后端新加一条路由而前端/契约都没跟随时，
+#   A（前端→后端）与 I（前端→契约）**同时恒绿**：没人调用就没人报错。
+#   结果：按契约生成的第三方客户端永远看不到这条能力，审计口径也残缺。
+# 判据：BACKEND_ALL（含 {param} 的全部字面量路由）⊆ CONTRACT（[I] 已抽取）。
+#   ⚠ 不再用人工 `comm`——手工比对很容易只看差集的一半，且两边空集时假报一致。
+echo
+echo "== [J] 后端路由必须已在契约中声明（反向断言） =="
+BACKEND_ALL=$(grep -rhoE '"/api/v1/[a-zA-Z0-9_{}/_-]+"' crates/panel-api/src/ 2>/dev/null \
+  | tr -d '"' | sort -u)
+BACKEND_ALL_N=$(printf '%s\n' "$BACKEND_ALL" | grep -c .)
+if [ "$BACKEND_ALL_N" -lt 100 ]; then
+  fail "后端路由提取异常：仅 ${BACKEND_ALL_N} 条（应 ≥100）——字面量写法/目录变了，判据前提不成立"
+else
+  BACKEND_CONTRACT_MISS=""
+  for p in $BACKEND_ALL; do
+    grep -qxF -- "$p" <<< "$CONTRACT" || BACKEND_CONTRACT_MISS="$BACKEND_CONTRACT_MISS $p"
+  done
+  if [ -n "$BACKEND_CONTRACT_MISS" ]; then
+    fail "后端真实路由在契约中缺失：$BACKEND_CONTRACT_MISS"
+    echo "      修法：补进 docs/api/openapi.yaml（并同步前端副本），或删掉未接线的后端路由"
+  else
+    pass "全部 ${BACKEND_ALL_N} 条后端路由均已在契约声明"
+  fi
+fi
+
 echo
 if [ "$FAIL" -eq 0 ]; then echo "PASS：前后端契约一致"; exit 0; else echo "FAIL：契约不一致"; exit 1; fi

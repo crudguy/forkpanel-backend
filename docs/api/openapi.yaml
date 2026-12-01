@@ -881,6 +881,38 @@ components:
         log_access:     { type: boolean, description: "独立访问日志开关；省略 = 保留现值" }
         log_error:      { type: boolean, description: "独立错误日志开关；省略 = 保留现值" }
         log_error_level: { type: string, enum: [debug, info, notice, warn, error, crit, alert, emerg], description: "错误日志级别；省略 = 保留现值" }
+    SiteApplyDryRun:
+      type: object
+      description: |
+        变更预演结果。与 apply 共用 SiteApply 请求体，但**只算影响面**：不落盘、不写库、
+        不跑 nginx -t / caddy validate。`validated=false`、`config_diff=false` 是诚实边界，
+        不是失败——表示本次预演刻意没有做语法校验、也不返回配置全文 diff。
+      properties:
+        name: { type: string }
+        target: { type: string, description: "真实 apply 会原子替换的配置文件路径（与 render 同源计算）" }
+        domains_before: { type: array, items: { type: string } }
+        domains_after: { type: array, items: { type: string } }
+        root_before: { type: string }
+        root_after: { type: string }
+        kind_before: { type: string }
+        kind_after: { type: string }
+        waf_before: { type: object, nullable: true, description: "库里的 WAF 摘要；未启用为 null" }
+        waf_after: { type: object, nullable: true, description: "本次将落库的 WAF 摘要；未启用为 null" }
+        actions:
+          type: object
+          properties:
+            write_conf: { type: boolean, description: "是否真正写/替换配置文件" }
+            delete_stale: { type: array, items: { type: string }, description: "域名变更后将成为孤儿、真实 apply 会删除的旧配置路径" }
+            backup_manual: { type: boolean, description: "手改配置是否会在覆盖前备份到 conf-backups/" }
+            reload_planned: { type: boolean, description: "计划 reload；预演本身不会执行，成功与否无法预测" }
+            htpasswd_write: { type: boolean, description: "本次是否携带口令（真实 apply 会覆盖摘要文件）" }
+            dir_create: { type: array, items: { type: string }, description: "真实 apply 会确保存在的目录；预演不创建" }
+            db_upsert: { type: boolean, description: "真实 apply 必然 upsert sites 表；预演不写" }
+            version_archive: { type: boolean, description: "真实 apply 落盘成功且落库成功后会进版本链" }
+        warnings: { type: array, items: { type: string }, description: "无法在零副作用前提下确定的事项，必须原样展示" }
+        validated: { type: boolean, enum: [false], description: "恒 false：预演不跑配置语法校验" }
+        config_diff: { type: boolean, enum: [false], description: "恒 false：预演只返回影响面，不返回配置全文 diff" }
+        manual_skip: { type: boolean, description: "手动维护站点且未显式 regen：真实 apply 会跳过渲染/下发" }
     Cert:
       type: object
       properties:
@@ -1393,24 +1425,47 @@ components:
     # ───────────── 计划任务 ─────────────
     CronJob:
       type: object
+      description: 任务列表/详情返回的任务对象。字段与后端 JobDto 逐一对齐。
       properties:
         id: { type: string }
         name: { type: string }
         expr: { type: string, example: "0 3 * * *" }
         kind: { type: string, enum: [script, backup, cert_renew, internal] }
+        command: { type: string, description: "任务命令" }
+        user: { type: string, description: "执行用户" }
         enabled: { type: boolean }
         timeout_sec: { type: integer }
-        next_runs: { type: array, items: { type: integer }, description: "下次 N 次执行时间戳（服务端计算）" }
+        last_run_at: { type: [integer, "null"] }
         last_status: { type: [string, "null"], enum: [ok, failed, running, null] }
+        max_overlap: { type: integer, description: "并发上限：1=互斥（防重入），0=不限制；>1 后端诚实拒绝" }
+        webhook_url: { type: [string, "null"], description: "完成/开始回调地址，null = 不发" }
+        webhook_events: { type: array, items: { type: string, enum: [start, success, failure] }, description: "触发事件子集" }
+        next: { type: array, items: { type: integer }, description: "下次 N 次执行时间戳（服务端计算）" }
     CronJobCreate:
-      required: [name, expr, kind]
+      required: [name, expr, command]
       type: object
       properties:
         name: { type: string }
         expr: { type: string }
-        kind: { type: string, enum: [script, backup, cert_renew, internal] }
-        payload: { type: object }
-        timeout_sec: { type: integer, default: 1800 }
+        command: { type: string }
+        user: { type: string, default: root }
+        enabled: { type: boolean, default: true }
+        timeout_sec: { type: integer, default: 1800, description: "1~604800" }
+        max_overlap: { type: integer, enum: [0, 1], default: 1, description: "并发上限；>1 后端诚实拒绝" }
+        webhook_url: { type: [string, "null"], description: "留空 = 不回调" }
+        webhook_events: { type: array, items: { type: string, enum: [start, success, failure] }, description: "触发事件子集" }
+    CronJobPatch:
+      type: object
+      description: PATCH /cron/jobs/{id} 的可选字段；缺席 = 保留原值。
+      properties:
+        expr: { type: string }
+        command: { type: string }
+        user: { type: string }
+        enabled: { type: boolean }
+        timeout_sec: { type: integer }
+        max_overlap: { type: integer, enum: [0, 1], description: "并发上限；>1 后端诚实拒绝" }
+        webhook_url: { type: string, description: "空串 = 不回调" }
+        webhook_events: { type: array, items: { type: string, enum: [start, success, failure] } }
     CronRun:
       type: object
       description: 面板手动触发的一次执行；系统 crontab 自动执行不经过面板，不产生记录
@@ -2624,6 +2679,22 @@ paths:
         '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/Envelope' } } } }
         '40002': { description: 配置校验失败（已回滚，旧配置原封不动） }
         '429': { description: '触发限流（写/重活 10 次/60 秒，只读重活 30 次/60 秒）；按 retry_after 秒后重试' }
+  /api/v1/sites/apply/dry-run:
+    post:
+      operationId: post_sites_apply_dry_run
+      tags: [sites]
+      summary: 变更预演（零副作用，只展示影响面）
+      description: |
+        与 /sites/apply 共用请求体。预演只读取当前站点行与配置路径，返回「将写哪个文件、
+        域名/类型/WAF 怎么变、将触发哪些动作、哪些无法预知」。不创建目录、不写摘要文件、
+        不备份、不落盘、不 reload、不写库、不跑 nginx -t；只读模式下同样可用。
+        `validated` 与 `config_diff` 恒为 false，避免把影响面预览误读成「语法已校验」。
+      security: [cookieAuth, csrfHeader]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/SiteApply' } } } }
+      responses:
+        '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/Envelope', properties: { data: { $ref: '#/components/schemas/SiteApplyDryRun' } } } } } }
+        '400': { description: 请求形状非法（域名 / 反代 / PHP / 重定向 / WAF 数值越界） }
+        '501': { description: webserver.manage 不支持 }
   /api/v1/sites/{id}:
     get:
       operationId: get_sites_id
@@ -4478,16 +4549,16 @@ paths:
       operationId: get_cron_jobs_id
       tags: [cron]
       summary: 计划任务详情
-      parameters: [{ name: id, in: path, required: true, schema: { type: string }, description: "容器名称或 ID；表按名称索引（ID 随重建变化，名称通常保留），不强制 Docker 可达" }]
-      responses: { '200': { description: ok } }
+      parameters: [{ name: id, in: path, required: true, schema: { type: string }, description: "任务 id" }]
+      responses: { '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/Envelope', properties: { data: { $ref: '#/components/schemas/CronJob' } } } } } } }
     patch:
       operationId: patch_cron_jobs_id
       tags: [cron]
-      summary: 修改计划任务（表达式/命令/启用状态）
+      summary: 修改计划任务（表达式 / 命令 / 用户 / 启用 / 超时 / 并发 / Webhook）
       security: [cookieAuth, csrfHeader]
-      parameters: [{ name: id, in: path, required: true, schema: { type: string }, description: "容器名称或 ID；表按名称索引（ID 随重建变化，名称通常保留），不强制 Docker 可达" }]
-      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { enabled: { type: boolean }, expr: { type: string }, timeout_sec: { type: integer } } } } } }
-      responses: { '204': { description: ok } }
+      parameters: [{ name: id, in: path, required: true, schema: { type: string }, description: "任务 id" }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/CronJobPatch' } } } }
+      responses: { '204': { description: ok }, '10001': { description: "max_overlap > 1（未实装，诚实拒绝）" } }
     delete:
       operationId: delete_cron_jobs_id
       tags: [cron]
