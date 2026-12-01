@@ -72,6 +72,10 @@ pub struct AppState {
     pub db: Arc<panel_db::WriterActor>,
     pub pool: Arc<ReadPool>,
     pub tasks: Arc<panel_task::TaskRunner>,
+    /// 逻辑 CPU 数（启动期探测一次）。负载 `load1` 是**绝对数**、没有分母，
+    /// 前端要把它画成占比就必须知道核数；放这里而不是每次请求读 procfs，
+    /// 与 `capabilities` 同一纪律（启动期算一次）。
+    pub cpu_cores: u32,
     /// 指标环形缓冲（内存）。SSE 与实时接口都读它，避免"每客户端一份采集"。
     pub metrics: Arc<std::sync::Mutex<panel_db::aggregator::Aggregator>>,
     pub tier: Tier,
@@ -183,11 +187,15 @@ impl AppState {
                write_public_ip: WritePublicIpFn,
                alert: Option<Arc<crate::alert::AlertSink>>) -> Self {
         let capabilities = os.capabilities();
+        // 同上：探测一次即可。host_profile() 读 /proc/meminfo + sysconf，放在
+        // 每 2 秒的 realtime 关键路径上没有必要。
+        let cpu_cores = os.host_profile().1;
         // 会话持久化：把写者交给 SessionCache（`sessions` 表 001 已定义、此前无人使用）。
         // 先 clone——下方 struct 字面量会把 db move 进字段。
         let sessions_db = db.clone();
         Self {
-            os, db, pool, tasks, metrics, tier, capabilities, session_idle, session_absolute,
+            os, db, pool, tasks, metrics, tier, capabilities, cpu_cores,
+            session_idle, session_absolute,
             audit_retention_days, audit_max_rows, localhost_only, daily_backup, db_synchronous,
             backup_keep, allow_web_upgrade,
             public_ip: tokio::sync::RwLock::new(public_ip), write_public_ip,

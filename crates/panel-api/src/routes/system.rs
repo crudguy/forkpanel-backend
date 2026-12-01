@@ -73,6 +73,8 @@ pub struct OverviewResp {
     /// 出站速率（排除回环接口），字节/秒
     pub net_out_bps: u64,
     pub tier: &'static str,
+    /// 逻辑 CPU 数：`load1` 是绝对数，前端要把它画成占比就需要这个分母
+    pub cpu_cores: u32,
     /// 采样是否已被降频（低配保护，UI 需提示）
     pub degraded: bool,
     /// 公网出口 IP（`panel init` 探测一次写入独立状态文件；未探测到为 null）。仅展示。
@@ -107,6 +109,7 @@ pub async fn overview(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<J
             panel_core::Tier::Small => "small",
             panel_core::Tier::Standard => "standard",
         },
+        cpu_cores: state.cpu_cores,
         degraded: matches!(state.tier, panel_core::Tier::Nano),
         public_ip: state.public_ip.read().await.clone(),
     }))
@@ -146,6 +149,9 @@ pub async fn realtime(
     };
     Ok(ok(serde_json::json!({
         "interval_ms": state.tier.sampling_interval_ms(),
+        // 顶层给一次，而不是每个样本重复同一个常量：60 个样本里塞 60 份核数
+        // 既是无谓体积，也让「样本=时序点」的形状变脏。
+        "cpu_cores": state.cpu_cores,
         "samples": samples,
     })))
 }

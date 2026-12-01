@@ -289,6 +289,7 @@ components:
       type: object
       properties:
         cpu_pct:       { type: number, example: 12.4 }
+        cpu_cores:     { type: integer, example: 4 }
         mem_used_kib:  { type: integer }
         mem_total_kib: { type: integer }
         swap_used_kib: { type: integer }
@@ -377,6 +378,16 @@ components:
         net_in_bps:  { type: integer }
         net_out_bps: { type: integer }
         load1: { type: number }
+    # /metrics/realtime 的 data：不是裸数组——除样本外还要带采样间隔与核数。
+    # 核数放顶层而非每个样本：一个 60 点窗口里它是同一个常量。
+    RealtimeMetrics:
+      type: object
+      properties:
+        interval_ms: { type: integer }
+        cpu_cores:   { type: integer }
+        samples:
+          type: array
+          items: { $ref: '#/components/schemas/MetricSample' }
     HistoryPoint:
       type: object
       properties:
@@ -2305,7 +2316,7 @@ paths:
           description: ok
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Envelope', properties: { data: { type: array, items: { $ref: '#/components/schemas/MetricSample' } } } }
+              schema: { $ref: '#/components/schemas/Envelope', properties: { data: { $ref: '#/components/schemas/RealtimeMetrics' } } }
 
   /api/v1/metrics/history:
     get:
