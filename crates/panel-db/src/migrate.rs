@@ -70,10 +70,13 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (40, include_str!("../../../migrations/040_quick_commands_drop_label.sql")),
     // 041：证书记录首签挑战方式——dns-01 续期必须重新写 TXT，不能裸跑 certbot renew
     (41, include_str!("../../../migrations/041_cert_dns_challenge.sql")),
+    // 042：用户级界面偏好——跨浏览器/设备同步显示时区；NOT NULL 的 updated_at
+    // 让「这条偏好什么时候改的」可查（不写审计：它是高频、非安全相关的显示设置）
+    (42, include_str!("../../../migrations/042_user_preferences.sql")),
 ];
 
 /// 当前 schema 版本
-pub const LATEST: u32 = 41;
+pub const LATEST: u32 = 42;
 
 pub fn apply(conn: &mut Connection) -> Result<u32> {
     conn.execute_batch(

@@ -41,6 +41,7 @@ tags:
   - { name: tasks,       description: 异步任务中心 }
   - { name: settings,    description: 面板设置 }
   - { name: users,       description: 用户与角色 }
+  - { name: prefs,      description: 用户级界面偏好（跨浏览器 / 设备同步） }
   - { name: audit,       description: 审计日志 }
   - { name: events,      description: SSE 实时频道 }
   - { name: terminal,    description: 内置 Web 终端（WebSocket） }
@@ -553,6 +554,19 @@ components:
         id:    { type: integer, description: 快捷命令 id }
         cmd:   { type: string, description: 单行命令文本（同用户下唯一） }
         desc:  { type: string, description: 说明 }
+
+    # ───────────── 用户级界面偏好（042） ─────────────
+    UserPreferences:
+      type: object
+      description: 用户级界面偏好（042）。只含「怎么显示」，不含功能开关或安全配置。
+      properties:
+        time_mode: { type: [string, 'null'], enum: [local, utc, null], description: 绝对时间的显示时区；null = 该用户从未设置（前端回落到本机并在下次登录时回填一次） }
+
+    UserPreferencesPatch:
+      type: object
+      description: 部分更新：字段缺省 = 不改；未知字段一律 400（防拼错键存成永远没人读的死偏好）
+      properties:
+        time_mode: { type: string, enum: [local, utc], description: 绝对时间的显示时区 }
 
     # ───────────── WAF 策略模板（026） ─────────────
     WafTemplate:
@@ -2196,6 +2210,19 @@ paths:
       summary: 删除用户级终端快捷命令（039，他人或不存在的 id → 404）
       security: [cookieAuth, csrfHeader]
       responses: { '200': { description: ok }, '404': { description: 快捷命令不存在或不属于当前用户 } }
+  /api/v1/user/preferences:
+    get:
+      operationId: get_user_preferences
+      tags: [prefs]
+      summary: 用户级界面偏好（042，按登录用户隔离；time_mode 为 null = 该用户从未设置）
+      responses: { '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/Envelope', properties: { data: { $ref: '#/components/schemas/UserPreferences' } } } } } } }
+    patch:
+      operationId: patch_user_preferences
+      tags: [prefs]
+      summary: 更新用户级界面偏好（042；字段缺省 = 不改，未知字段 → 400；非安全相关，不写审计）
+      security: [cookieAuth, csrfHeader]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/UserPreferencesPatch' } } } }
+      responses: { '200': { description: ok }, '400': { description: 未知字段或取值非法（只接受 local / utc） }, '401': { description: 未登录 } }
   /api/v1/waf/templates:
     get:
       operationId: get_waf_templates

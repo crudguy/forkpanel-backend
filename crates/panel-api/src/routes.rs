@@ -22,6 +22,7 @@ pub mod firewall;
 pub mod logs;
 pub mod notifications;
 pub mod pkg_help;
+pub mod preferences;
 pub mod services;
 pub mod sites;
 pub mod system;
@@ -394,6 +395,14 @@ pub fn build_router(state: Shared) -> Router {
             patch(quick_commands::update).delete(quick_commands::delete),
         );
 
+    // ── 用户级界面偏好（042）：按登录用户隔离，跨浏览器/设备同步显示时区 ──
+    // 读无所谓权限（读的是自己的）；写也只需登录——改的是「自己怎么看」，
+    // 不是服务器状态，与 settings（面板级、跟角色走）严格分开。
+    let prefs_r = Router::new().route(
+        "/api/v1/user/preferences",
+        get(preferences::get_prefs).patch(preferences::patch_prefs),
+    );
+
     // ── WAF 策略模板（026） ──
     let waf_tpl_r = Router::new()
         .route("/api/v1/waf/templates", get(waf_templates::list).post(waf_templates::create))
@@ -485,6 +494,7 @@ pub fn build_router(state: Shared) -> Router {
         .merge(container_r)
         .merge(notes_r)
         .merge(quick_cmd_r)
+        .merge(prefs_r)
         .merge(waf_tpl_r)
         .merge(waf_evt_r)
         .merge(waf_alert_r)
