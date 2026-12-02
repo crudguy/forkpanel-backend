@@ -523,6 +523,10 @@ impl panel_task::TaskBody for PackageTask {
             }
         }
 
+        // 包状态可能已变（成功增删包，失败也可能半装/半卸）⇒ 失效「可升级」缓存，
+        // 否则用户刚装完回到软件页还会看到 60s 的旧徽标。
+        invalidate_upgradable_cache();
+
         match result {
             None => {
                 progress.set(100, &format!("{verb}完成")).await;
@@ -596,37 +600,39 @@ pub async fn packages_list(
     let probe: Vec<String> = ALLOWED_PACKAGES.iter().map(|d| real_pkg_name(manager, d.name)).collect();
     let probe: Vec<&str> = probe.iter().map(|s| s.as_str()).collect();
     let pkgs = state.os.packages().detect_installed(&probe).await?;
-    // hold 全集一次性查（apt-mark showhold 一次输出全部被钉包名），本地与已装包
-    // 求交集——按名逐个查既慢又把「全量集」语义拆散，理由见 PackageProvider::holds。
-    // 失败降级为空集 + eprintln：hold 徽标是锦上添花，不该让整页软件列表挂掉
-    // （与 packages_upgradable 探测失败同口径）；apt-mark 缺失只影响徽标显示。
-    let held_set: std::collections::HashSet<String> = match state.os.packages().holds().await {
-        Ok(v) => v.into_iter().collect(),
-        Err(e) => {
-            eprintln!("[panel] 查询 apt-mark hold 失败（hold 徽标将不显示）：{e}");
-            Default::default()
-        }
-    };
-    // 软件卡片的「服务管理」入口：用 `dpkg -S '*.service'` 直接问"这些包装了哪些 .service"，
+    // 软件卡片的「服务管理」入口：直接问"这些包装了哪些 .service"，
     // 绕过 systemctl list-units 对 enabled-but-dead 单元的遗漏（详见 PackageProvider::service_unit）。
     // 状态取自 systemd（is-active 口径，与 /services 同源），故 dead 的服务也能正确显示入口与状态。
     //
     // 批量口径（Q-02）：原实现是循环里逐包 `service_unit()`（每包一次 `dpkg -L`）+
     // 逐包 `services().status()`（每包一次 `systemctl is-active`）——一次页面刷新
     // 对已装的白名单包各 fork/exec 两遍，既是 N+1 又是重成本命令，串行 await 后
-    // 首屏稳定慢几百毫秒。现改为「一次查全量单元表 + 一次批量问状态」，命令次数
-    // 从 2N 降到 2（见 PackageProvider::service_units / ServiceProvider::statuses）。
+    // 首屏稳定慢几百毫秒。现改为「按包读一次 dpkg 清单 + 一次批量问状态」，
+    // 且与 hold 查询**并行**（两者互不依赖，串行只是白等一份 RTT）。
     let real_names: Vec<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
-    let units: std::collections::HashMap<String, Option<String>> =
-        match state.os.packages().service_units(&real_names).await {
-            Ok(m) => m,
-            Err(e) => {
-                // 降级=「本次不渲染服务入口」：卡片其余字段照常展示，
-                // 与逐条路径「某个包查不到就不渲染」同口径，不让整页挂掉。
-                eprintln!("[panel] ⚠ 批量查询包服务单元失败（本次不渲染服务入口）：{e}");
-                Default::default()
-            }
-        };
+    let (holds_res, units_res) = tokio::join!(
+        state.os.packages().holds(),
+        state.os.packages().service_units(&real_names),
+    );
+    // hold 全集一次性查 + 本地与已装包求交集——按名逐个查既慢又把「全量集」语义拆散，
+    // 理由见 PackageProvider::holds。失败降级为空集 + eprintln：hold 徽标是锦上添花，
+    // 不该让整页软件列表挂掉（与 packages_upgradable 探测失败同口径）。
+    let held_set: std::collections::HashSet<String> = match holds_res {
+        Ok(v) => v.into_iter().collect(),
+        Err(e) => {
+            eprintln!("[panel] 查询 apt-mark hold 失败（hold 徽标将不显示）：{e}");
+            Default::default()
+        }
+    };
+    let units: std::collections::HashMap<String, Option<String>> = match units_res {
+        Ok(m) => m,
+        Err(e) => {
+            // 降级=「本次不渲染服务入口」：卡片其余字段照常展示，
+            // 与逐条路径「某个包查不到就不渲染」同口径，不让整页挂掉。
+            eprintln!("[panel] ⚠ 批量查询包服务单元失败（本次不渲染服务入口）：{e}");
+            Default::default()
+        }
+    };
     // 只有能被 `unit_name` 校验通过的单元才进批量入参：一个非法名会让整次
     // `systemctl is-active` 失败，把**所有**卡片的入口状态拖成 unknown。
     // 校验不通过的那个单元仍会渲染入口，只是状态回落 unknown（与逐条路径一致）。
@@ -735,6 +741,33 @@ async fn ensure_external_repos_once(state: &Shared) {
     }
 }
 
+// ─────────────── 「可升级」探测结果缓存 ───────────────
+
+/// 结果缓存有效期。可升级状态的变化频率是「上游发新版本」，分钟级 TTL 足够新鲜；
+/// 而 `apt-cache policy` 要加载全量软件源索引（本机实测 3.8s/次），软件页每次进入
+/// 都重跑太贵。安装/卸载任务结束时会主动失效，避免刚升完还显示「有新版」。
+const UPGRADABLE_TTL: Duration = Duration::from_secs(60);
+
+struct UpgradableCache {
+    at: std::time::Instant,
+    /// 已渲染好的响应体条目（逻辑名 / label 都已映射完），命中时零转换直接下发。
+    rows: Vec<serde_json::Value>,
+}
+
+fn upgradable_cache() -> &'static std::sync::Mutex<Option<UpgradableCache>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<UpgradableCache>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 让下一次探测重新跑 apt（安装/卸载任务结束时调用）。
+///
+/// 锁用 `lock_recover`：这里是纯缓存，中毒后继续用比让「软件页每次 500」好；
+/// 账本/状态机类锁中毒才必须报错。
+pub(crate) fn invalidate_upgradable_cache() {
+    *panel_core::sync::lock_recover(upgradable_cache()) = None;
+}
+
 /// 探测白名单内**已安装且源里有新版**的包（B1：只读，供 UI 显示「有新版」徽标）。
 ///
 /// 为什么单独成端点：与 packages_list 分开是因为它要对白名单跑一次 `apt-cache policy`
@@ -756,6 +789,16 @@ pub async fn packages_upgradable(
         .map(|c| c.supported).unwrap_or(false) {
         return Err(ApiError::unsupported("package.upgrade"));
     }
+    // 缓存命中直接返回。锁只在同步块内持有，绝不跨 await。
+    let cached = {
+        let g = panel_core::sync::lock_recover(upgradable_cache());
+        g.as_ref()
+            .filter(|c| c.at.elapsed() < UPGRADABLE_TTL)
+            .map(|c| c.rows.clone())
+    };
+    if let Some(items) = cached {
+        return Ok(ok(serde_json::json!({ "items": items })));
+    }
     // 探测前先确保官方源已落地：否则只读探测只能看到发行版源的旧版，「接官方源」等于没接。
     // ensure_repo 进程内只跑一次（见 ensure_external_repos_once），不拖慢后续轮询。
     ensure_external_repos_once(&state).await;
@@ -775,6 +818,10 @@ pub async fn packages_upgradable(
             "major": u.major,          // 跨主版本标记：前端据此弹窗二次确认
         }))
     }).collect();
+    {
+        let mut g = panel_core::sync::lock_recover(upgradable_cache());
+        *g = Some(UpgradableCache { at: std::time::Instant::now(), rows: items.clone() });
+    }
     Ok(ok(serde_json::json!({ "items": items })))
 }
 
@@ -947,3 +994,35 @@ pub async fn package_hold(
     Ok(ok(serde_json::json!({ "name": name, "held": req.held })))
 }
 
+
+#[cfg(test)]
+mod upgradable_cache_wiring {
+    /// 接线守卫：缓存必须有**唯一的失效入口**，且真的接在包任务结束时。
+    ///
+    /// 为什么只能源码级钉：缓存命中路径的收益在真机上是可测的（命中时 2ms），
+    /// 但「忘了失效」不会让任何行为测试变红——用户只是升级完仍看到「有新版」
+    /// 徽标 60 秒，然后以为自己没升成功。判据指向本文件生产段（剔注释 + 剔测试），
+    /// 且用计数而非 contains：定义处与调用处各算一处，写成「全文能搜到」等于恒绿。
+    #[test]
+    fn cache_is_invalidated_when_package_task_finishes() {
+        let prod = panel_testutil::production_source(include_str!("packages.rs"));
+        assert_eq!(
+            prod.matches("fn invalidate_upgradable_cache(").count(),
+            1,
+            "失效入口必须恰好一个定义"
+        );
+        let run_at = prod
+            .find("impl panel_task::TaskBody for PackageTask")
+            .expect("找不到包任务体：判据指向的实现被搬走会恒绿");
+        let tail = &prod[run_at..];
+        assert!(
+            tail.contains("invalidate_upgradable_cache();"),
+            "包任务结束时必须失效「可升级」缓存：否则刚装完/升完的包 60s 内仍显示旧徽标"
+        );
+        // 反向：缓存读写在 handler 里且带了 TTL 判定，避免「缓存永不失效」的写法
+        assert!(
+            prod.contains("c.at.elapsed() < UPGRADABLE_TTL"),
+            "命中路径必须判 TTL，否则缓存永久生效（可升级状态再也不刷新）"
+        );
+    }
+}

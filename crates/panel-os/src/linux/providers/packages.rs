@@ -107,6 +107,120 @@ pub(super) fn service_units_from_dpkg_search(out: &str) -> std::collections::Has
     map
 }
 
+/// apt 的「扩展状态」文件：`apt-mark hold` 在里面给被钉住的包写
+/// `Pin: version <当前版本>` + `Pin-Priority: 1001`（自 apt 0.8 起未变）。
+pub(super) const APT_EXTENDED_STATES: &str = "/var/lib/apt/extended_states";
+
+/// hold 在 extended_states 里的固定 pin 优先级。
+const HOLD_PIN_PRIORITY: &str = "1001";
+
+/// 从 extended_states 文本里解析被 `apt-mark hold` 钉住的包名。
+///
+/// 段落形如（段间空行分隔）：
+/// ```text
+/// Package: nginx
+/// Architecture: amd64
+/// Pin: version 1.26.3-3
+/// Pin-Priority: 1001
+/// ```
+/// 判据必须是**同一段内**既有 `Package:` 又有 `Pin-Priority: 1001`：只看其中一个
+/// 会把普通 `apt_preferences` 的 pin（优先级非 1001）或相邻段的字段串进来。
+/// 同包多架构会有多个段，输出按首次出现去重。
+pub(super) fn holds_from_extended_states(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur: Option<String> = None;
+    let mut held = false;
+    // 收尾用：把当前段按判据落盘，然后重置段状态
+    let flush = |cur: &mut Option<String>, held: &mut bool, out: &mut Vec<String>| {
+        if *held {
+            if let Some(p) = cur.take() {
+                if !out.iter().any(|x| x == &p) {
+                    out.push(p);
+                }
+            }
+        }
+        *cur = None;
+        *held = false;
+    };
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            flush(&mut cur, &mut held, &mut out);
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("Package:") {
+            // 缺空行的畸形文件：把上一段按已收集到的状态落盘，再开新段
+            flush(&mut cur, &mut held, &mut out);
+            cur = Some(rest.trim().to_string());
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("Pin-Priority:") {
+            if rest.trim() == HOLD_PIN_PRIORITY {
+                held = true;
+            }
+        }
+    }
+    flush(&mut cur, &mut held, &mut out);
+    out
+}
+
+/// dpkg 存放「每个包安装了哪些文件」的目录。`dpkg -L <pkg>` 读的就是这里的
+/// `<pkg>.list`，所以按包直读清单与跑那条命令**同源**，只是省掉 fork/exec。
+const DPKG_INFO_DIR: &str = "/var/lib/dpkg/info";
+
+/// 包名是否可安全用于拼 `dpkg/info` 下的路径。
+///
+/// 面板以 root 运行，而 `service_units` 是 trait 方法、入参来自探测结果而非类型约束：
+/// 含 `/` 或 `..` 的名字会把「读已装文件清单」变成「读任意文件」。dpkg 的包名字符集
+/// 是 `[a-z0-9][a-z0-9+.-]*`，这里按此收窄，越界一律当作「查不到」。
+pub(super) fn safe_pkg_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// 读某包在 dpkg 数据库里的文件清单（内容与 `dpkg -L <pkg>` 的 stdout 逐行等价）。
+///
+/// 多架构包（`Multi-Arch: same`）在 info 目录里是 `<pkg>:<arch>.list`，故普通名未命中时
+/// 再按 `<pkg>:` 前缀扫一次目录并把各架构清单拼起来——排序后才拼，结果才不随目录序漂移。
+/// 返回 `None` = 「数据库里没有该包的可读清单」（未装 / 名字非法），调用方据此不渲染入口。
+pub(super) fn read_dpkg_lists(dir: &std::path::Path, name: &str) -> Option<String> {
+    if !safe_pkg_name(name) {
+        return None;
+    }
+    let plain = dir.join(format!("{name}.list"));
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    if plain.is_file() {
+        files.push(plain);
+    } else {
+        let prefix = format!("{name}:");
+        let rd = std::fs::read_dir(dir).ok()?;
+        for e in rd.flatten() {
+            let fname = e.file_name();
+            let s = fname.to_string_lossy();
+            if s.starts_with(&prefix) && s.ends_with(".list") {
+                files.push(e.path());
+            }
+        }
+        files.sort();
+    }
+    if files.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for f in files {
+        out.push_str(&std::fs::read_to_string(f).ok()?);
+        out.push('\n');
+    }
+    Some(out)
+}
+
 /// dpkg Status-Abbrev 是否表示「文件在盘上」——**当前状态位（第二位）== 'i'**。
 ///
 /// 三位 = `<期望动作><当前状态><错误标记>`。期望动作在 `apt-mark hold` 后会从
@@ -256,6 +370,29 @@ impl PackageProvider for LinuxPackages {
         };
         match self.manager {
             Some("apt") => {
+                // 首选直读 dpkg 自己的文件清单（`dpkg -L` 的同一份数据）：一次软件页
+                // 刷新原本要为「服务入口」跑一次全库反查（`dpkg -S '*.service'`），
+                // 而白名单只有二十来个包——按包读 `.list` 是几次小文件 IO，零子进程。
+                // 目录不存在（非 dpkg 布局的精简镜像）时退回原全局反查，行为不退化。
+                let dir = std::path::Path::new(DPKG_INFO_DIR);
+                if dir.is_dir() {
+                    // 读 `.list` 是内容级 IO（每个包一个文件、多架构还要扫目录）：
+                    // 统一进 blocking 池，不在 async worker 上直接读盘。
+                    let dir = dir.to_path_buf();
+                    let names_owned: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
+                    return crate::fs::blocking(move || {
+                        names_owned
+                            .into_iter()
+                            .map(|n| {
+                                let unit = read_dpkg_lists(&dir, &n)
+                                    .as_deref()
+                                    .and_then(|out| service_unit_from_dpkg_list(out, &n));
+                                (n, unit)
+                            })
+                            .collect()
+                    })
+                    .await;
+                }
                 let out = crate::cmd::run(
                     Bin::Dpkg, &["-S", "*.service"],
                     CmdOpt { timeout: Duration::from_secs(10), ..Default::default() },
@@ -443,10 +580,14 @@ impl PackageProvider for LinuxPackages {
     async fn holds(&self) -> Result<Vec<String>> {
         // 非 apt 一律空集：语义是「此系统无 hold 概念」，不是错误。
         if self.manager != Some("apt") { return Ok(Vec::new()); }
-        // showhold 一次输出全部被钉包名（每行一个）；无任何 hold 时退出码 0、
-        // 输出为空。用 run_checked：apt-mark 缺失（极少数精简镜像）应如实报错，
-        // 而不是把「查询失败」伪装成「没有 hold」——后者会让 UI 隐藏入口，
-        // 用户以为自己的包没被钉，实则状态未知。
+        // 首选直读 apt 的扩展状态文件：`apt-mark showhold` 的数据源就是它，但那条
+        // 命令要先加载整个 pkgCache（本机实测 3s 量级，是软件页最贵的一步之一）。
+        // 文件不可读（极精简镜像 / 权限异常）时退回命令——保留原语义：apt-mark
+        // 缺失应如实报错，不能把「查不到」伪装成「没有 hold」。
+        // 内容级 IO ⇒ 进 blocking 池（该文件在装了上千个包的机器上可达数百 KB）。
+        if let Ok(Ok(text)) = crate::fs::blocking(|| std::fs::read_to_string(APT_EXTENDED_STATES)).await {
+            return Ok(holds_from_extended_states(&text));
+        }
         let out = crate::cmd::run_checked(
             Bin::AptMark, &["showhold"],
             CmdOpt { timeout: Duration::from_secs(15), ..Default::default() },

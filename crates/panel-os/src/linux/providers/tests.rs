@@ -2672,3 +2672,165 @@ diversion by nginx to: /usr/lib/systemd/system/nginx.service.distrib
             sample.len()
         );
     }
+
+
+    // ── 软件页首屏优化：直读 apt/dpkg 数据文件（替代 fork/exec） ──
+    //
+    // 背景：软件页一次刷新原本要串行跑 apt-mark showhold 与 dpkg -S '*.service'，
+    // 两条都是秒级（前者要建整个 pkgCache，后者扫全库）。改为读它们的**数据源**
+    // （/var/lib/apt/extended_states、/var/lib/dpkg/info/<pkg>.list）后必须保证
+    // 语义逐字不变——解析器认不出真实格式 = hold 徽标 / 服务入口静默消失。
+
+    /// 真实格式（apt 3.x / Debian 13）：`apt-mark hold` 在被钉包段里写
+    /// `Pin: version <已装版本>` + `Pin-Priority: 1001`；普通自动安装段只有
+    /// `Auto-Installed: 1`——两者的区别正是 hold 判据。
+    const EXTENDED_STATES_FIXTURE: &str = "\
+Package: cron
+Architecture: amd64
+Auto-Installed: 1
+
+Package: nginx
+Architecture: amd64
+Pin: version 1.26.3-3
+Pin-Priority: 1001
+
+Package: redis-server
+Architecture: amd64
+Pin: version 6:8.0.2-1
+Pin-Priority: 1001
+
+Package: vim
+Architecture: amd64
+Auto-Installed: 1
+";
+
+    #[test]
+    fn holds_are_parsed_from_real_extended_states_shape() {
+        let holds = holds_from_extended_states(EXTENDED_STATES_FIXTURE);
+        // 活性自检：夹具若没被解析出东西，「不含 cron」之类断言会对空集恒真
+        assert!(!holds.is_empty(), "夹具未生效：一个 hold 都没解析出来");
+        assert_eq!(holds, vec!["nginx".to_string(), "redis-server".to_string()]);
+        assert!(!holds.contains(&"cron".to_string()), "自动安装段被误判成 hold");
+        assert!(!holds.contains(&"vim".to_string()), "无 pin 段被误判成 hold");
+    }
+
+    /// 普通 apt pin（优先级非 1001）不是 hold——否则「配过 preferences」的机器上
+    /// 满屏都会出现钉住徽标，用户一解除就发现本来就没钉。
+    #[test]
+    fn non_hold_pin_priority_is_not_a_hold() {
+        let text = "\
+Package: nginx
+Architecture: amd64
+Pin: version 1.26.3-3
+Pin-Priority: 990
+
+Architecture: amd64
+Pin-Priority: 1001
+
+Package: vim
+Architecture: amd64
+Auto-Installed: 1
+";
+        let holds = holds_from_extended_states(text);
+        // 第二段是「1001 但缺 Package 的畸形段」：不得让上一段的包名被带进来
+        assert!(
+            holds.is_empty(),
+            "非 1001 的 pin / 缺 Package 的段被认成 hold，实得 {holds:?}"
+        );
+    }
+
+    /// 同一包多架构会有多个段：输出必须去重，且保持首次出现顺序。
+    #[test]
+    fn multi_arch_holds_are_deduplicated() {
+        let text = "\
+Package: libfoo
+Architecture: amd64
+Pin: version 1.0
+Pin-Priority: 1001
+
+Package: libfoo
+Architecture: i386
+Pin: version 1.0
+Pin-Priority: 1001
+";
+        assert_eq!(holds_from_extended_states(text), vec!["libfoo".to_string()]);
+    }
+
+    /// 畸形输入（缺空行 / 空文件 / 只有键没值）不得 panic，且不得凭空造出 hold。
+    #[test]
+    fn malformed_extended_states_never_invents_holds() {
+        assert!(holds_from_extended_states("").is_empty());
+        assert!(holds_from_extended_states("Pin-Priority: 1001\n").is_empty(),
+                "没有 Package 的孤立优先级不能变成一个 hold 条目");
+        // 缺段间空行：两段连着写时仍按 Package 行切段，后者无 pin ⇒ 只有前者是 hold
+        let text = "Package: a\nPin-Priority: 1001\nPackage: b\nAuto-Installed: 1\n";
+        assert_eq!(holds_from_extended_states(text), vec!["a".to_string()]);
+    }
+
+    /// 拼 `dpkg/info` 路径前必须挡住路径穿越：面板以 root 跑，这条宽松一寸
+    /// 就等于「任意文件读取」。
+    #[test]
+    fn pkg_name_guard_blocks_path_traversal() {
+        for bad in ["", ".", "..", "../etc/passwd", "a/b", "foo:amd64", "foo bar"] {
+            assert!(!safe_pkg_name(bad), "{bad:?} 不该通过包名校验");
+        }
+        for ok in ["nginx", "redis-server", "libc6", "g++", "php8.4-fpm"] {
+            assert!(safe_pkg_name(ok), "{ok:?} 是合法包名，被误拒");
+        }
+    }
+
+    /// `.list` 直读的行为契约：普通名命中、多架构前缀命中、未装返回 None、
+    /// 非法名返回 None（且不发生任何文件访问）。
+    #[test]
+    fn dpkg_lists_are_read_by_package_name() {
+        let dir = std::env::temp_dir().join(format!("panel-pkg-lists-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        std::fs::write(dir.join("nginx.list"),
+            "/usr/lib/systemd/system/nginx-debug.service\n/usr/lib/systemd/system/nginx.service\n/usr/sbin/nginx\n")
+            .expect("写 nginx.list");
+        // 多架构：普通名不存在，只有 `pkg:arch.list`
+        std::fs::write(dir.join("libfoo:amd64.list"),
+            "/usr/lib/systemd/system/libfoo.service\n").expect("写 libfoo:amd64.list");
+
+        let nginx = read_dpkg_lists(&dir, "nginx").expect("普通名必须命中");
+        assert_eq!(service_unit_from_dpkg_list(&nginx, "nginx").as_deref(), Some("nginx.service"),
+                   "debug 变体不该被选成主单元");
+
+        let libfoo = read_dpkg_lists(&dir, "libfoo").expect("多架构名必须按前缀命中");
+        assert_eq!(service_unit_from_dpkg_list(&libfoo, "libfoo").as_deref(), Some("libfoo.service"));
+
+        assert!(read_dpkg_lists(&dir, "not-installed-at-all").is_none(), "未装包必须返回 None");
+        assert!(read_dpkg_lists(&dir, "../etc/passwd").is_none(), "路径穿越必须被挡住");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **真机 oracle**：本机若真有被 hold 的包，直读解析结果必须与
+    /// `apt-mark showhold` 完全一致。没有 hold 的机器跳过并留痕（跳过≠通过）。
+    #[tokio::test]
+    async fn holds_match_apt_mark_on_real_database() {
+        let prov = LinuxPackages::detect();
+        if prov.manager() != Some("apt") {
+            eprintln!("[skip] 本机包管理器不是 apt，无 apt-mark oracle 可对照");
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(APT_EXTENDED_STATES) else {
+            eprintln!("[skip] {APT_EXTENDED_STATES} 不可读，无法对照");
+            return;
+        };
+        let parsed = holds_from_extended_states(&text);
+        if parsed.is_empty() {
+            eprintln!("[skip] 本机没有任何被 hold 的包，对照没有比对内容（解析器仍由夹具覆盖）");
+            return;
+        }
+        let out = crate::cmd::run(crate::cmd::Bin::AptMark, &["showhold"],
+            crate::cmd::CmdOpt::default()).await.expect("apt-mark showhold 应可执行");
+        let mut want: Vec<String> = out.stdout.lines().map(str::trim)
+            .filter(|s| !s.is_empty()).map(str::to_string).collect();
+        want.sort();
+        let mut got = parsed.clone();
+        got.sort();
+        assert_eq!(got, want, "直读解析与 apt-mark showhold 不一致：hold 徽标会与真实状态脱节");
+        eprintln!("[oracle] 真实 hold 对照通过：{} 个包", got.len());
+    }
