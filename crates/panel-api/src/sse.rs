@@ -381,7 +381,8 @@ pub async fn service_journal_stream(
         follow: true,
         ..Default::default()
     }).await {
-        Ok(r) => r,
+        // follow 是长连接，没有「读完」这一刻，`timed_out` 恒为 false、这里用不上
+        Ok(r) => r.rx,
         Err(e) => return ApiError::from(e).into_response(),
     };
 

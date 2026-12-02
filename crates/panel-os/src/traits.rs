@@ -195,6 +195,18 @@ impl Default for JournalQuery {
     }
 }
 
+/// 一次性日志读取的结果：行流 + 「是否是被读超时砍断的」。
+///
+/// 为什么要带这个位：`journalctl` 读大 journal（本机 740MB）冷缓存时可能超过读取上限，
+/// 此时进程被 kill、`stdout` 里只有**部分**行甚至 0 行。若只回 `lines`，接口就把
+/// 「读超时了」说成「这个服务没有日志」——用户看到空面板无法与「真的没日志」区分。
+///
+/// follow 模式恒为 `false`（长连接没有「读完」这一刻，永远不会被这个上限砍断）。
+pub struct JournalRead {
+    pub rx: Receiver<String>,
+    pub timed_out: bool,
+}
+
 /// 服务配置的读写目标。
 ///
 /// 为什么有两种：直接改写单元文件（尤其位于 `/lib`、`/usr/lib` 的发行版文件）
@@ -255,7 +267,7 @@ pub trait ServiceProvider: Send + Sync {
     async fn reload(&self, name: &UnitName) -> Result<()>;
     async fn set_enabled(&self, name: &UnitName, enabled: bool) -> Result<()>;
     /// 返回日志行接收端；调用方通过 SSE 转发
-    async fn journal(&self, name: &UnitName, q: JournalQuery) -> Result<Receiver<String>>;
+    async fn journal(&self, name: &UnitName, q: JournalQuery) -> Result<JournalRead>;
     /// 读取服务配置（修改配置功能的数据源）。
     /// 非 systemd 或无可编辑配置时返回 Unsupported。
     /// `target=DropIn` 且文件尚不存在时，返回空 `content` + `exists=false`（待新建），

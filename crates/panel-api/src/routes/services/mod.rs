@@ -300,10 +300,14 @@ pub async fn journal(
         lines: q.lines.unwrap_or(200).min(2000),
         ..Default::default()
     };
-    let mut rx = state.os.services().journal(&unit, jq).await?;
+    // 底层非 follow 模式输出完即关闭通道；`timed_out` 表示这次读取撞上了
+    // 底层读上限、只拿到部分（甚至 0）行——必须原样回传给前端，
+    // 否则「读超时」会被渲染成「这个服务没有日志」。
+    let read = state.os.services().journal(&unit, jq).await?;
+    let mut rx = read.rx;
+    let timed_out = read.timed_out;
 
-    // 一次性收取：底层非 follow 模式输出完即关闭通道。兜底超时 10s，
-    // 超时也已收到的行照常返回（部分日志好过请求悬挂）。
+    // 一次性收取：兜底超时 10s，超时也已收到的行照常返回（部分日志好过请求悬挂）。
     let mut lines: Vec<String> = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(l) = rx.recv().await {
@@ -312,7 +316,11 @@ pub async fn journal(
         }
     }).await;
 
-    Ok(ok(serde_json::json!({ "name": name, "lines": lines })))
+    Ok(ok(serde_json::json!({
+        "name": name,
+        "lines": lines,
+        "timed_out": timed_out,
+    })))
 }
 
 // ─────────────── 服务配置（在线编辑单元文件 / drop-in） ───────────────
@@ -394,6 +402,30 @@ mod tests {
         for n in ["nginx", "php8.2-fpm", "mysql", "redis-server", "docker"] {
             assert!(is_managed(n), "{n} 应被识别为托管服务");
         }
+    }
+
+    /// 守卫：`journal` 必须把底层 `timed_out` 原样带进响应。
+    ///
+    /// 为什么值得钉死：`journalctl` 读大 journal 冷缓存时会撞上 5s 上限被 kill，
+    /// 此时 stdout 可能一行都没有。若端点只回 `lines`，前端无法区分
+    /// 「这个服务确实没有日志」和「读超时了」——空面板看起来像后者其实通常是前者，
+    /// 用户只会以为面板坏了。判据指向**生产源码**（strip 注释，避免注释里提到字段名就假绿）。
+    #[test]
+    fn journal_response_carries_timed_out_flag() {
+        let prod = panel_testutil::production_source(include_str!("mod.rs"));
+        // ① 接住 provider 的标记（只接不转发同样是坑）
+        assert!(
+            prod.contains("let timed_out = read.timed_out;"),
+            "journal 必须先把 JournalRead.timed_out 取出来：{prod}"
+        );
+        // ② 写进响应体，且恰好一处（多处说明还有别的分支在拼响应）
+        assert_eq!(
+            prod.matches("\"timed_out\": timed_out").count(),
+            1,
+            "响应体里必须有且仅有一处 timed_out 字段"
+        );
+        // ③ 字段名要与前端/契约一致（全仓共用下划线口径，别写成 timedOut）
+        assert!(!prod.contains("\"timedOut\""), "字段名必须与 openapi / 前端类型一致");
     }
 
     /// hold 端点按**真实包名**落钉的映射不变量：Debian 上逻辑名 redis 的真名是

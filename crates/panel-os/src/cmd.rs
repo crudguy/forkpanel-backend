@@ -259,7 +259,14 @@ pub struct CmdOutput {
     pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    /// 输出**字节数**触到 `max_output` 上限被砍断。
     pub truncated: bool,
+    /// 进程**超时被我们 kill**（`stdout` 里是部分输出，可能为空）。
+    ///
+    /// 与 `truncated` 是两回事，也不能用 `code.is_none()` 代替：`code` 为 None
+    /// 既可能是超时，也可能是 `wait()` 本身失败。调用方要分辨「真的没有输出」
+    /// 与「还没读完就被砍断」时只能看这个位。
+    pub timed_out: bool,
     pub elapsed: Duration,
 }
 
@@ -390,18 +397,18 @@ pub async fn run(bin: Bin, args: &[&str], opt: CmdOpt) -> Result<CmdOutput> {
 
     let wait_fut = async {
         match timeout(opt.timeout, child.wait()).await {
-            Ok(Ok(st)) => exit_code(&st),
-            Ok(Err(e)) => { tracing::warn!("wait failed: {e}"); None }
+            Ok(Ok(st)) => (exit_code(&st), false),
+            Ok(Err(e)) => { tracing::warn!("wait failed: {e}"); (None, false) }
             Err(_) => {
                 // 超时：kill 整个进程组（setsid 已确保孙进程同组），并回收避免僵尸
                 tracing::warn!("command {:?} timed out after {:?}", bin, opt.timeout);
                 let _ = child.kill().await;
-                None
+                (None, true)
             }
         }
     };
 
-    let (code, (stdout, t_out), (stderr, t_err)) = tokio::join!(
+    let ((code, timed_out), (stdout, t_out), (stderr, t_err)) = tokio::join!(
         wait_fut,
         collect(out, opt.max_output, &opt.on_line),
         collect(err, opt.max_output, &opt.on_line),
@@ -412,6 +419,7 @@ pub async fn run(bin: Bin, args: &[&str], opt: CmdOpt) -> Result<CmdOutput> {
         stdout,
         stderr,
         truncated: t_out || t_err,
+        timed_out,
         elapsed: start.elapsed(),
     })
 }
@@ -619,6 +627,8 @@ pub fn run_sync_with_timeout(bin: Bin, args: &[&str], limit: Duration) -> Result
         stdout,
         stderr,
         truncated: false,
+        // 超时在上面已作为 Err 返回，走到这里的都是正常退出
+        timed_out: false,
         elapsed: start.elapsed(),
     })
 }
@@ -970,6 +980,31 @@ mod tests {
             Bin::Bash, &["-c", "sleep 30"], std::time::Duration::from_millis(300));
         assert!(r.is_err(), "超时必须返回 Err，不能把空 stdout 当成功");
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "超时后不得继续挂住");
+    }
+
+    /// 异步 `run()` 走的是另一条路径：超时不报错，而是回**部分** stdout + `timed_out=true`。
+    /// 这个位是「读超时」与「本来就没有输出」的唯一区分依据——丢了它，
+    /// 服务日志接口就会把超时渲染成「该服务没有日志」。
+    #[tokio::test]
+    async fn run_marks_timed_out_and_keeps_partial_stdout() {
+        let out = run(
+            Bin::Bash,
+            &["-c", "echo partial; sleep 30"],
+            CmdOpt { timeout: std::time::Duration::from_millis(400), ..Default::default() },
+        )
+        .await
+        .expect("超时不返回 Err（异步路径的契约）");
+        assert!(out.timed_out, "被超时 kill 必须置 timed_out");
+        assert_eq!(out.code, None, "被 kill 的进程没有退出码");
+        assert!(out.stdout.contains("partial"), "已产出的部分输出必须保留：{:?}", out.stdout);
+    }
+
+    /// 正常退出的命令 timed_out 必须为 false——否则「超时标记」变成恒真、等于没有。
+    #[tokio::test]
+    async fn run_leaves_timed_out_false_on_normal_exit() {
+        let out = run(Bin::Bash, &["-c", "exit 3"], CmdOpt::default()).await.expect("可执行");
+        assert!(!out.timed_out, "正常（哪怕非 0）退出不得标成超时");
+        assert_eq!(out.code, Some(3));
     }
 
     #[test]

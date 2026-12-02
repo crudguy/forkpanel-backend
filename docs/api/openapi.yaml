@@ -2469,7 +2469,7 @@ paths:
           description: ok
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Envelope', properties: { data: { type: string } } }
+              schema: { $ref: '#/components/schemas/Envelope', properties: { data: { type: object, properties: { name: { type: string }, lines: { type: array, items: { type: string } }, timed_out: { type: boolean, description: '底层读取撞上时间上限、lines 只是部分结果（不是「该服务没有日志」）' } } } } }
         '429': { description: '触发限流（写/重活 10 次/60 秒，只读重活 30 次/60 秒）；按 retry_after 秒后重试' }
 
   /api/v1/services/{unit}/journal/stream:

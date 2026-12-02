@@ -36,7 +36,7 @@ async fn journal_non_follow_returns_and_drains_within_timeout() {
         let mut rx = match got {
             Err(_) => panic!("journal({c}) 超过 10s 未返回——channel 同步灌入死锁回归"),
             Ok(Err(_)) => continue, // unit 不存在 / journalctl 不可用 → 换下一个
-            Ok(Ok(rx)) => rx,
+            Ok(Ok(r)) => r.rx,
         };
 
         // 关键断言 2：Receiver 能抽干（旧实现在上一步就挂死了）。

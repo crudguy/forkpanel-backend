@@ -9,14 +9,15 @@ use crate::{
     cmd::{self, Bin, CmdOpt},
     linux::providers::parse_journal_json,
     traits::{
-        JournalQuery, ServiceConfig, ServiceFilter, ServiceProvider, ServiceState, ServiceUnit,
+        JournalQuery, JournalRead, ServiceConfig, ServiceFilter, ServiceProvider, ServiceState,
+        ServiceUnit,
     },
 };
 use async_trait::async_trait;
 use panel_core::{InitSystem, Result, UnitName};
 use std::collections::HashMap;
 use std::time::Duration;
-use tokio::sync::mpsc::{self, Receiver};
+use tokio::sync::mpsc::{self};
 
 pub struct LinuxServices {
     init: InitSystem,
@@ -147,7 +148,7 @@ impl ServiceProvider for LinuxServices {
         ).await.map(|_| ())
     }
 
-    async fn journal(&self, name: &UnitName, q: JournalQuery) -> Result<Receiver<String>> {
+    async fn journal(&self, name: &UnitName, q: JournalQuery) -> Result<JournalRead> {
         let (tx, rx) = mpsc::channel(64);
         let lines = q.lines.min(2000).to_string();
         let unit = format!("-u{}", name.as_str());
@@ -158,8 +159,17 @@ impl ServiceProvider for LinuxServices {
                 Bin::Journalctl,
                 // `-o json` 取结构化字段，再统一格式化成 `YYYY-MM-DD HH:MM:SS 消息`
                 // （`-o cat` 只有消息、丢时间；`short-iso` 带主机名/单元名前缀太杂）。
-                &[&unit, "-n", &lines, "--no-pager", "-o", "json"],
+                // `--output-fields` 只留格式化真正用到的两列：整条 JSON 默认带
+                // `_PID/_UID/_TRANSPORT/...` 十几个字段，200 行实测 220KB → 96KB，
+                // 管道与解析都省一半（本机 2 核，省的是实打实的 CPU）。
+                &[
+                    &unit, "-n", &lines, "--no-pager", "-o", "json",
+                    "--output-fields=MESSAGE,__REALTIME_TIMESTAMP",
+                ],
                 CmdOpt {
+                    // 大 journal（本机 740MB）冷缓存时单次读取可达数秒；5s 是上限而非预期。
+                    // 被这个上限砍断时只有部分行——用 timed_out 如实告诉调用方，
+                    // 别让「读超时」冒充「这个服务没有日志」。
                     timeout: Duration::from_secs(5),
                     // JSON 每行比裸消息大数倍，2000 行可能 >1MB；放大上限避免
                     // collect 从头累积时把**最新**的日志截掉。
@@ -174,7 +184,7 @@ impl ServiceProvider for LinuxServices {
             let formatted: Vec<String> =
                 out.stdout.lines().filter_map(format_journal_line).collect();
             pump_lines(formatted, tx);
-            return Ok(rx);
+            return Ok(JournalRead { rx, timed_out: out.timed_out });
         }
 
         // follow 模式：走 cmd 唯一出口的流式变体（禁止在此处直接 spawn）。
@@ -189,7 +199,7 @@ impl ServiceProvider for LinuxServices {
                 }
             }
         });
-        return Ok(frx);
+        return Ok(JournalRead { rx: frx, timed_out: false });
     }
 
     async fn config_read(&self, name: &UnitName, target: crate::traits::ConfigTarget) -> Result<ServiceConfig> {

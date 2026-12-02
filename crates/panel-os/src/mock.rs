@@ -167,7 +167,7 @@ impl ServiceProvider for MockServices {
     async fn reload(&self, _name: &UnitName) -> Result<()> { Ok(()) }
     async fn set_enabled(&self, _n: &UnitName, _e: bool) -> Result<()> { Ok(()) }
 
-    async fn journal(&self, _n: &UnitName, q: JournalQuery) -> Result<Receiver<String>> {
+    async fn journal(&self, _n: &UnitName, q: JournalQuery) -> Result<JournalRead> {
         let (tx, rx) = channel(16);
         let n = q.lines.min(50);
         // 与 Linux 实现同纪律：灌入必须离开本函数——否则 >16 行时 send 阻塞而
@@ -177,7 +177,8 @@ impl ServiceProvider for MockServices {
                 if tx.send(format!("mock log line {i}")).await.is_err() { break; }
             }
         });
-        Ok(rx)
+        // mock 不跑子进程，永远没有「读超时」这回事
+        Ok(JournalRead { rx, timed_out: false })
     }
 
     async fn config_read(&self, _n: &UnitName, _t: crate::traits::ConfigTarget) -> Result<ServiceConfig> {
