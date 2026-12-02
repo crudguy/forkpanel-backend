@@ -744,7 +744,7 @@ async fn ensure_external_repos_once(state: &Shared) {
 // ─────────────── 「可升级」探测结果缓存 ───────────────
 
 /// 结果缓存有效期。可升级状态的变化频率是「上游发新版本」，分钟级 TTL 足够新鲜；
-/// 而 `apt-cache policy` 要加载全量软件源索引（本机实测 3.8s/次），软件页每次进入
+/// 而 `apt-cache policy` 要加载全量软件源索引（本机实测 3.6s/次），软件页每次进入
 /// 都重跑太贵。安装/卸载任务结束时会主动失效，避免刚升完还显示「有新版」。
 const UPGRADABLE_TTL: Duration = Duration::from_secs(60);
 
@@ -760,12 +760,111 @@ fn upgradable_cache() -> &'static std::sync::Mutex<Option<UpgradableCache>> {
     CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+/// 缓存新鲜度（三分支各有单测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheState {
+    /// 没有缓存：只能同步探测（唯一会让用户等待的路径，正常只发生在预热未完成时）。
+    Miss,
+    /// 在 TTL 内：直接下发。
+    Fresh,
+    /// 超过 TTL：**先下发旧值**，同时后台刷新（stale-while-revalidate）。
+    /// 过期不等于错，只是可能少了刚发布的新版；让用户为「刷新」再等 3.6s 没有意义。
+    Stale,
+}
+
+/// `age == None` 表示没有缓存。边界取 `<`：恰好等于 TTL 就算过期。
+pub(crate) fn cache_state(age: Option<Duration>) -> CacheState {
+    match age {
+        None => CacheState::Miss,
+        Some(a) if a < UPGRADABLE_TTL => CacheState::Fresh,
+        Some(_) => CacheState::Stale,
+    }
+}
+
+/// 读缓存。锁只在同步块内持有，绝不跨 await。
+fn cache_lookup() -> (CacheState, Option<Vec<serde_json::Value>>) {
+    let g = panel_core::sync::lock_recover(upgradable_cache());
+    match g.as_ref() {
+        None => (CacheState::Miss, None),
+        Some(c) => (cache_state(Some(c.at.elapsed())), Some(c.rows.clone())),
+    }
+}
+
+fn cache_store(items: Vec<serde_json::Value>) {
+    let mut g = panel_core::sync::lock_recover(upgradable_cache());
+    *g = Some(UpgradableCache { at: std::time::Instant::now(), rows: items });
+}
+
 /// 让下一次探测重新跑 apt（安装/卸载任务结束时调用）。
 ///
 /// 锁用 `lock_recover`：这里是纯缓存，中毒后继续用比让「软件页每次 500」好；
 /// 账本/状态机类锁中毒才必须报错。
 pub(crate) fn invalidate_upgradable_cache() {
     *panel_core::sync::lock_recover(upgradable_cache()) = None;
+}
+
+/// 后台刷新的「单飞」闸：同一时刻只允许一个刷新在跑。
+///
+/// 用信号量而不是 `AtomicBool`：任务 panic / 被取消时许可随 guard 释放，
+/// 不会出现「标志一直是 true ⇒ 从此再也不刷新」的静默停摆。
+fn refresh_slot() -> &'static tokio::sync::Semaphore {
+    static SLOT: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| tokio::sync::Semaphore::new(1))
+}
+
+/// 起一个后台刷新（已有刷新在跑就直接返回，不排队——旧值够用）。
+fn spawn_background_refresh(state: Shared) {
+    let Ok(permit) = refresh_slot().try_acquire() else { return };
+    tokio::spawn(async move {
+        let _permit = permit;
+        let items = probe_upgradable(&state).await;
+        cache_store(items);
+    });
+}
+
+/// 探测本体（不含权限 / 限流 / 缓存）：handler 与启动预热共用这一份，
+/// 避免「预热走一条判据、handler 走另一条」两处各写一遍必然漂移。
+async fn probe_upgradable(state: &Shared) -> Vec<serde_json::Value> {
+    // 探测前先确保官方源已落地：否则只读探测只能看到发行版源的旧版，「接官方源」等于没接。
+    // ensure_repo 进程内只跑一次（见 ensure_external_repos_once），且已配置的源走
+    // 「keyring + sources 一致则跳过」的幂等快路径，不重复触碰网络。
+    ensure_external_repos_once(state).await;
+    let mgr = state.os.packages().manager();
+    // 只问白名单这二十来个包（按真包名探测，php-fpm ↔ php8.4-fpm 这类别名由
+    // real_pkg_name 统一处理），再映射回逻辑名对外——与 install/remove 的约定一致。
+    let reals: Vec<String> = ALLOWED_PACKAGES.iter().map(|p| real_pkg_name(mgr, p.name)).collect();
+    let refs: Vec<&str> = reals.iter().map(|s| s.as_str()).collect();
+    let up = state.os.packages().upgradable(&refs).await.unwrap_or_default();
+    ALLOWED_PACKAGES
+        .iter()
+        .filter_map(|p| {
+            let real = real_pkg_name(mgr, p.name);
+            up.iter().find(|u| u.name == real).map(|u| serde_json::json!({
+                "name": p.name,            // 逻辑名（前端按它匹配已安装卡片）
+                "label": p.label,
+                "current": u.current,
+                "candidate": u.candidate,
+                "major": u.major,          // 跨主版本标记：前端据此弹窗二次确认
+            }))
+        })
+        .collect()
+}
+
+/// 进程启动后预热一次（serve 启动链调用）。
+///
+/// `apt-cache policy` 首次要 3.6s（加载全量源索引），不该让第一个打开软件页的人等。
+/// 失败无副作用：探测本身已约定「失败降级为空列表」。
+pub async fn prewarm_upgradable(state: Shared) {
+    // 无 apt / 无升级能力：白跑一次没必要
+    if !state.capabilities.get(cap_keys::PACKAGE_UPGRADE)
+        .map(|c| c.supported).unwrap_or(false) {
+        return;
+    }
+    if matches!(cache_lookup().0, CacheState::Fresh) {
+        return;
+    }
+    let items = probe_upgradable(&state).await;
+    cache_store(items);
 }
 
 /// 探测白名单内**已安装且源里有新版**的包（B1：只读，供 UI 显示「有新版」徽标）。
@@ -789,39 +888,21 @@ pub async fn packages_upgradable(
         .map(|c| c.supported).unwrap_or(false) {
         return Err(ApiError::unsupported("package.upgrade"));
     }
-    // 缓存命中直接返回。锁只在同步块内持有，绝不跨 await。
-    let cached = {
-        let g = panel_core::sync::lock_recover(upgradable_cache());
-        g.as_ref()
-            .filter(|c| c.at.elapsed() < UPGRADABLE_TTL)
-            .map(|c| c.rows.clone())
-    };
-    if let Some(items) = cached {
-        return Ok(ok(serde_json::json!({ "items": items })));
+    let (fresh, rows) = cache_lookup();
+    match fresh {
+        CacheState::Fresh => {
+            return Ok(ok(serde_json::json!({ "items": rows.unwrap_or_default() })));
+        }
+        CacheState::Stale => {
+            // 先给旧值、后台刷新：本期请求不再等 apt。下一个请求就是新数据。
+            spawn_background_refresh(state.clone());
+            return Ok(ok(serde_json::json!({ "items": rows.unwrap_or_default() })));
+        }
+        // 无缓存（预热还没跑完 / 刚失效）：只能同步探测
+        CacheState::Miss => {}
     }
-    // 探测前先确保官方源已落地：否则只读探测只能看到发行版源的旧版，「接官方源」等于没接。
-    // ensure_repo 进程内只跑一次（见 ensure_external_repos_once），不拖慢后续轮询。
-    ensure_external_repos_once(&state).await;
-    let mgr = state.os.packages().manager();
-    // 只问白名单这二十来个包（按真包名探测，php-fpm ↔ php8.4-fpm 这类别名由
-    // real_pkg_name 统一处理），再映射回逻辑名对外——与 install/remove 的约定一致。
-    let reals: Vec<String> = ALLOWED_PACKAGES.iter().map(|p| real_pkg_name(mgr, p.name)).collect();
-    let refs: Vec<&str> = reals.iter().map(|s| s.as_str()).collect();
-    let up = state.os.packages().upgradable(&refs).await.unwrap_or_default();
-    let items: Vec<serde_json::Value> = ALLOWED_PACKAGES.iter().filter_map(|p| {
-        let real = real_pkg_name(mgr, p.name);
-        up.iter().find(|u| u.name == real).map(|u| serde_json::json!({
-            "name": p.name,            // 逻辑名（前端按它匹配已安装卡片）
-            "label": p.label,
-            "current": u.current,
-            "candidate": u.candidate,
-            "major": u.major,          // 跨主版本标记：前端据此弹窗二次确认
-        }))
-    }).collect();
-    {
-        let mut g = panel_core::sync::lock_recover(upgradable_cache());
-        *g = Some(UpgradableCache { at: std::time::Instant::now(), rows: items.clone() });
-    }
+    let items = probe_upgradable(&state).await;
+    cache_store(items.clone());
     Ok(ok(serde_json::json!({ "items": items })))
 }
 
@@ -997,12 +1078,49 @@ pub async fn package_hold(
 
 #[cfg(test)]
 mod upgradable_cache_wiring {
+    use super::*;
+
     /// 接线守卫：缓存必须有**唯一的失效入口**，且真的接在包任务结束时。
     ///
     /// 为什么只能源码级钉：缓存命中路径的收益在真机上是可测的（命中时 2ms），
     /// 但「忘了失效」不会让任何行为测试变红——用户只是升级完仍看到「有新版」
     /// 徽标 60 秒，然后以为自己没升成功。判据指向本文件生产段（剔注释 + 剔测试），
     /// 且用计数而非 contains：定义处与调用处各算一处，写成「全文能搜到」等于恒绿。
+    /// 新鲜度判定的三分支与边界。边界必须「等于 TTL 即过期」（`<` 而非 `<=`）：
+    /// 写成 `<=` 会让过期那一刻仍判 Fresh，后台刷新永不触发，
+    /// 徽标永久停在上一次探测结果上（且没有任何报错）。
+    #[test]
+    fn cache_state_covers_three_branches_and_the_boundary() {
+        assert_eq!(cache_state(None), CacheState::Miss, "无缓存必须是 Miss");
+        assert_eq!(cache_state(Some(Duration::ZERO)), CacheState::Fresh);
+        assert_eq!(
+            cache_state(Some(UPGRADABLE_TTL - Duration::from_millis(1))),
+            CacheState::Fresh
+        );
+        assert_eq!(cache_state(Some(UPGRADABLE_TTL)), CacheState::Stale, "恰好到期即过期");
+        assert_eq!(cache_state(Some(UPGRADABLE_TTL * 2)), CacheState::Stale);
+    }
+
+    /// 探测本体只能有一处：handler 与启动预热必须共用同一份判据，
+    /// 否则「预热算出来的清单」与「接口算出来的清单」会各自演化而无人发现。
+    #[test]
+    fn probe_has_single_definition_shared_by_handler_and_prewarm() {
+        let prod = panel_testutil::production_source(include_str!("packages.rs"));
+        assert_eq!(
+            prod.matches("async fn probe_upgradable(").count(),
+            1,
+            "探测本体必须恰好一处定义（handler 与预热共用）"
+        );
+        let prewarm_at = prod
+            .find("pub async fn prewarm_upgradable(")
+            .expect("预热入口不见了：serve 的接线守卫会恒绿");
+        let tail = &prod[prewarm_at..];
+        assert!(
+            tail.contains("probe_upgradable(&state)"),
+            "预热必须调探测本体，而不是自己再拼一份 apt 调用"
+        );
+    }
+
     #[test]
     fn cache_is_invalidated_when_package_task_finishes() {
         let prod = panel_testutil::production_source(include_str!("packages.rs"));
@@ -1019,10 +1137,17 @@ mod upgradable_cache_wiring {
             tail.contains("invalidate_upgradable_cache();"),
             "包任务结束时必须失效「可升级」缓存：否则刚装完/升完的包 60s 内仍显示旧徽标"
         );
-        // 反向：缓存读写在 handler 里且带了 TTL 判定，避免「缓存永不失效」的写法
-        assert!(
-            prod.contains("c.at.elapsed() < UPGRADABLE_TTL"),
-            "命中路径必须判 TTL，否则缓存永久生效（可升级状态再也不刷新）"
+        // 反向：过期判定必须只有一份（定义 + cache_state 内的比较），且时间差只在
+        // cache_lookup 里算一次。写两处比较必然漂移——一处改 60s、另一处还 300s。
+        assert_eq!(
+            prod.matches("UPGRADABLE_TTL").count(),
+            2,
+            "TTL 常量只许出现在定义处与 cache_state 的比较里；别处再写一份过期判据会悄悄失效"
+        );
+        assert_eq!(
+            prod.matches(".at.elapsed()").count(),
+            1,
+            "缓存年龄只许在 cache_lookup 里算一次，别在 handler 里另算一份"
         );
     }
 }

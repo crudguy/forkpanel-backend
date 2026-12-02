@@ -11,6 +11,8 @@
 
 mod packages;
 pub(crate) use packages::*;
+// 启动预热由 panel-cli 的 serve 链调用（跨 crate）⇒ 单独 pub 导出，其余保持 crate 内。
+pub use packages::prewarm_upgradable;
 
 use crate::{
     auth::perm,

@@ -350,6 +350,18 @@ pub(crate) fn run(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
             .map_err(|e| PanelError::Internal(format!("bind {addr}: {e}")))?;
         // 接线 ConnectInfo：引导令牌端点据此判定请求是否来自回环地址，
         // 拒绝非 localhost 取令牌（远程攻击者即使能访问端口也拿不到）。
+        // 「可升级」缓存预热：`apt-cache policy` 首次要 3.6s（加载全量软件源索引），
+        // 放到启动后台跑，避免第一个打开软件页的人干等徽标。失败无副作用
+        // （探测本身约定「失败降级为空列表」），且无 apt 的机器会自行跳过。
+        //
+        // 延迟 5s 再跑：apt-cache 要啃 CPU 几秒，不该和「刚重启后第一次登录」
+        // （argon2 本身也要 1~2s）抢资源。晚 5s 不影响目的——用户重启面板后
+        // 通常也是先落地首页，再点到软件页。
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            panel_api::routes::services::prewarm_upgradable(state.clone()).await;
+        });
+
         let serve_result = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .with_graceful_shutdown(shutdown_signal())
             .await

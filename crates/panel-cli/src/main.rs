@@ -1246,6 +1246,25 @@ mod wiring_guard_tests {
         );
     }
 
+    /// 预热必须真的接在 serve 启动链上：只写 `prewarm_upgradable` 不调用，
+    /// 首次打开软件页仍旧干等 3.6s，而任何行为测试都不会因此变红。
+    /// 判据同时钉「唯一挂点」——双挂会让启动时跑两遍 `apt-cache policy`。
+    #[test]
+    fn upgradable_prewarm_is_wired_into_serve() {
+        let src = panel_testutil::production_source(include_str!("cmd/serve.rs"));
+        assert_eq!(
+            src.matches("prewarm_upgradable").count(),
+            1,
+            "预热必须恰好一个挂点"
+        );
+        let at = src.find("prewarm_upgradable").expect("serve 必须预热可升级缓存");
+        let serve_at = src.find("axum::serve(").expect("serve 链必须进入 axum::serve");
+        assert!(
+            at < serve_at,
+            "预热必须在 axum::serve 之前 spawn：放在之后永远不会执行"
+        );
+    }
+
     /// ⭐ 全局 IP 限流的挂点守卫：唯一、在 fallback 之后、在 request_log 内层。
     /// 行为测试（真 Router + ConnectInfo）证明逻辑正确，但挂在 build_router 内
     /// 会漏掉 404 / SPA miss，挂到日志层之外会让 429 不留痕——两者都不会让
