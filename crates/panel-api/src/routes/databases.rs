@@ -372,6 +372,158 @@ pub async fn delete(
     Ok(ok(serde_json::json!({ "ok": true })))
 }
 
+// ─────────────── 连通性自检 ───────────────
+
+/// 测试连通性请求。
+///
+/// 两种用法（同一个端点，语义都是「用这些参数去连一次」）：
+/// - 已存连接：只给 `id`（口令从库里解密，前端拿不到密文也无法回显）；
+///   编辑弹窗里改了口令/主机则一并覆盖。
+/// - 尚未保存的新连接：不给 `id`，字段即表单值。
+///
+/// **字段为空串等同未填**：表单里清空主机应落回默认值，而不是拿空串去连。
+#[derive(Debug, Deserialize)]
+pub struct TestConnReq {
+    #[serde(default)]
+    pub id: Option<i64>,
+    pub engine: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub user: Option<String>,
+    /// 为空 = 沿用已存口令；新连接则为「无口令」
+    pub password: Option<String>,
+    pub default_db: Option<String>,
+}
+
+/// 把请求字段叠加到基准 target 上（**纯函数**，可单测）。
+///
+/// 刻意拆出来：这里最容易犯的错是「测试用的地址」与「保存下来的地址」不是同一套
+/// 合成规则——用户在测试框里填了主机测通、保存后又变回旧主机。合并规则只有这一份。
+///
+/// 错误用 `(字段名, 原因)` 返回，与 `ApiError::bad_request` 的 detail 契约同形，
+/// 前端能精确落到对应输入框。
+fn merge_test_target(
+    base: Option<panel_os::DbTarget>,
+    req: &TestConnReq,
+    provided_pw: Option<&str>,
+) -> std::result::Result<panel_os::DbTarget, (&'static str, String)> {
+    // 引擎：显式给了就用（编辑时可能切换引擎），否则必须能从已存连接继承
+    let engine = match req.engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k) => panel_os::DbEngine::from_key(k)
+            .ok_or_else(|| ("engine", format!("unsupported: {k}")))?,
+        None => base
+            .as_ref()
+            .map(|b| b.engine)
+            .ok_or_else(|| ("engine", "engine 必填".to_string()))?,
+    };
+    let pick = |v: &Option<String>| {
+        v.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    };
+    let (bhost, bport, buser, bpw, bdb) = base
+        .as_ref()
+        .map(|b| {
+            (
+                b.host.clone(),
+                b.port,
+                b.user.clone(),
+                b.password.clone(),
+                b.database.clone(),
+            )
+        })
+        .unwrap_or((None, None, None, None, None));
+    Ok(panel_os::DbTarget {
+        engine,
+        host: pick(&req.host).or(bhost),
+        port: req.port.or(bport),
+        user: pick(&req.user).or(buser),
+        password: match provided_pw {
+            Some(p) => Some(p.to_string()),
+            None => bpw,
+        },
+        database: pick(&req.default_db).or(bdb),
+    })
+}
+
+/// 测试连通性：真的连一次目标库。
+///
+/// # 为什么这是独立端点而不是「点备份看报错」
+/// `client_ready` 只说明本机装了客户端，**不代表连接可达**（这句边界连 UI 上都
+/// 写着）。用户建好连接后没有任何低成本的验证手段，只能拿备份/浏览去试错，
+/// 而失败原因混在任务日志里。这里用一条最小语句把「连得上、认证过」当场答清楚。
+///
+/// # 返回值语义
+/// **连接失败是检测结果，不是接口错误**：一律 200 + `{ok:false, error}`。
+/// 用 5xx 表达「连不上」会让前端把用户可预期的配置问题当成系统故障（还会红条
+/// 遮住页面），且无法重复点。只有参数非法/无权限才用 4xx。
+pub async fn test_connection(
+    State(state): State<Shared>,
+    Auth(s): Auth,
+    PanelJson(req): PanelJson<TestConnReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    crate::auth::require(&s, perm::DB_MANAGE)?;
+    ensure_dbms(&state)?;
+    // 这个端点会按用户给的 host/port 发起一次真实外部连接——可被当成内网端口
+    // 探测器反复重放。与浏览同级限流兜住频率（不新增配额表项）。
+    crate::ratelimit::check_read(&state, &s.username, "db.test")?;
+
+    let base = match req.id {
+        Some(id) => Some(load_target(&state, id, None).await?),
+        None => None,
+    };
+    let provided_pw = req
+        .password
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let t = merge_test_target(base, &req, provided_pw)
+        .map_err(|(field, reason)| ApiError::bad_request(field, reason))?;
+
+    // 与 create/update **同源**的业务校验：否则「测试通过但保存被拒」或反之
+    validate_connection_create(t.engine.as_str(), &t.user)?;
+    if matches!(t.engine, panel_os::DbEngine::Sqlite) {
+        let db = t.database.as_deref().ok_or_else(|| {
+            ApiError::bad_request("default_db", "SQLite 连接需填写 .db 文件路径")
+        })?;
+        validate_sqlite_path(&state, db)?;
+    } else if let Some(db) = &t.database {
+        if !panel_core::rules::is_valid_db_name(db) {
+            return Err(ApiError::bad_request("default_db", "invalid database name"));
+        }
+    }
+
+    let engine_key = t.engine.as_str();
+    let started = std::time::Instant::now();
+    let res = state.os.databases().ping(&t).await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    // 审计只记「哪个引擎、哪个目标、成没成」，绝不记口令
+    let host_s = t.host.as_deref().unwrap_or("-");
+    let port_s = t.port.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
+    let target_id = req.id.map(|i| i.to_string()).unwrap_or_else(|| "new".into());
+    let target_desc = format!("engine={engine_key} host={host_s} port={port_s} target={target_id}");
+    match res {
+        Ok(()) => {
+            audit(&state, &s, "db.test", &target_desc, "ok").await;
+            Ok(ok(serde_json::json!({
+                "ok": true,
+                "engine": engine_key,
+                "latency_ms": latency_ms,
+            })))
+        }
+        Err(e) => {
+            // 外部命令的 stderr 过统一脱敏 + 限长：1200 字足够说清"认证失败/端口拒绝"
+            let msg = panel_core::sanitize::external_output(&e.to_string(), &[], 1200);
+            audit(&state, &s, "db.test", &target_desc, "fail").await;
+            Ok(ok(serde_json::json!({
+                "ok": false,
+                "engine": engine_key,
+                "latency_ms": latency_ms,
+                "error": msg,
+            })))
+        }
+    }
+}
+
 /// 读连接当前行（更新用：缺省保留 + 口令保留 + 改名查重排除自身）。
 struct CurConn {
     name: String,
@@ -1657,6 +1809,103 @@ mod tests {
         assert!(validate_read_only_sql(&"SELECT ".repeat(2000)).is_err());
     }
 
+    // ─────────────── 连通性自检：合并语义 ───────────────
+    //
+    // 这一组守的是「测的地址」与「存下来的地址」必须同一套合成规则。
+    // 写错的后果不是报错，是用户在测试框里填新主机测通了、保存后却连的是旧主机
+    // ——静默不一致，比"没这个功能"更坏。
+
+    fn base_target() -> panel_os::DbTarget {
+        panel_os::DbTarget {
+            engine: panel_os::DbEngine::Postgres,
+            host: Some("10.0.0.5".into()),
+            port: Some(5432),
+            user: Some("app".into()),
+            password: Some("stored-secret".into()),
+            database: Some("appdb".into()),
+        }
+    }
+
+    fn req() -> TestConnReq {
+        TestConnReq {
+            id: Some(1), engine: None, host: None, port: None,
+            user: None, password: None, default_db: None,
+        }
+    }
+
+    /// 口令留空 = 沿用已存口令（列表不回显密文，前端只能留空）。
+    #[test]
+    fn test_merge_keeps_stored_password_when_blank() {
+        let t = merge_test_target(Some(base_target()), &req(), None).unwrap();
+        assert_eq!(t.password.as_deref(), Some("stored-secret"),
+            "口令留空必须沿用库里解出的那个，不能变成「无口令」");
+        assert_eq!(t.host.as_deref(), Some("10.0.0.5"), "其余字段也应原样继承");
+        assert_eq!(t.port, Some(5432));
+        assert_eq!(t.database.as_deref(), Some("appdb"));
+    }
+
+    /// 填了新口令就测新口令——否则编辑弹窗改完口令仍测旧值，永远测不出问题。
+    #[test]
+    fn test_merge_overrides_when_password_provided() {
+        let t = merge_test_target(Some(base_target()), &req(), Some("new-secret")).unwrap();
+        assert_eq!(t.password.as_deref(), Some("new-secret"));
+    }
+
+    /// 非空字段全部覆盖（编辑弹窗改主机/端口/账号/库都必须按新值测）。
+    #[test]
+    fn test_merge_overrides_every_non_empty_field() {
+        let r = TestConnReq {
+            id: Some(1), engine: Some("mysql".into()), host: Some("db2.internal".into()),
+            port: Some(3307), user: Some("root".into()), password: Some("pw".into()),
+            default_db: Some("shop".into()),
+        };
+        let t = merge_test_target(Some(base_target()), &r, Some("pw")).unwrap();
+        assert_eq!(t.engine, panel_os::DbEngine::MySql);
+        assert_eq!(t.host.as_deref(), Some("db2.internal"));
+        assert_eq!(t.port, Some(3307));
+        assert_eq!(t.user.as_deref(), Some("root"));
+        assert_eq!(t.database.as_deref(), Some("shop"));
+    }
+
+    /// 空串/纯空白视同未填：表单里清空主机应落回已存值，而不是拿空 host 去连
+    /// （空 host 会被客户端解释成"本机 unix socket"，测出来的结果与保存值无关）。
+    #[test]
+    fn test_merge_treats_blank_strings_as_unset() {
+        let r = TestConnReq {
+            id: Some(1), engine: Some("  ".into()), host: Some("".into()), port: None,
+            user: Some("   ".into()), password: Some("  ".into()), default_db: Some("".into()),
+        };
+        let t = merge_test_target(Some(base_target()), &r, None).unwrap();
+        assert_eq!(t.engine, panel_os::DbEngine::Postgres, "空白引擎名应回落到已存引擎");
+        assert_eq!(t.host.as_deref(), Some("10.0.0.5"));
+        assert_eq!(t.user.as_deref(), Some("app"));
+        assert_eq!(t.password.as_deref(), Some("stored-secret"));
+        assert_eq!(t.database.as_deref(), Some("appdb"));
+    }
+
+    /// 新建（无 id）必须给引擎；错误要落到 `engine` 字段，前端才能定位到那个下拉框。
+    #[test]
+    fn test_merge_requires_engine_without_base() {
+        let r = TestConnReq {
+            id: None, engine: None, host: None, port: None,
+            user: None, password: None, default_db: None,
+        };
+        let (field, _) = merge_test_target(None, &r, None).unwrap_err();
+        assert_eq!(field, "engine");
+    }
+
+    /// 未知引擎不能被兜底成 SQLite（历史脏数据只允许出现在「读已存行」的路径）。
+    #[test]
+    fn test_merge_rejects_unknown_engine() {
+        let r = TestConnReq {
+            id: None, engine: Some("db2".into()), host: None, port: None,
+            user: None, password: None, default_db: None,
+        };
+        let (field, reason) = merge_test_target(None, &r, None).unwrap_err();
+        assert_eq!(field, "engine");
+        assert!(reason.contains("db2"), "错误里要带上用户填的引擎名：{reason}");
+    }
+
     #[test]
     fn db_name_validation() {
         assert!(panel_core::rules::is_valid_db_name("myapp"));
@@ -1874,5 +2123,95 @@ mod capability_gate_tests {
         let res = list(State(state), Auth(sess(&[perm::DB_VIEW]))).await;
         assert!(res.is_ok(), "能力位 yes 时 list 应正常服务: {:?}",
             res.err().map(|e| e.message));
+    }
+
+    fn test_req(engine: Option<&str>) -> TestConnReq {
+        TestConnReq {
+            id: None,
+            engine: engine.map(str::to_string),
+            host: None, port: None, user: None, password: None, default_db: None,
+        }
+    }
+
+    /// 连通性自检同样受页级能力门约束。少了这道门就是「前端整页置灰、后端照常
+    /// 发起连接」——置灰沦为前端单方面承诺（P1-22 同类）。
+    #[tokio::test]
+    async fn test_connection_returns_501_when_dbms_unsupported() {
+        let state = state_with(panel_core::Capability::no("no_engine"));
+        let err = test_connection(
+            State(state),
+            Auth(sess(&[perm::DB_MANAGE])),
+            PanelJson(test_req(Some("sqlite"))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::NOT_IMPLEMENTED,
+            "必须是 501，不能落进 provider 的 400/500");
+        assert_eq!(err.code, 10009);
+    }
+
+    /// 参数错误必须 4xx + 字段名，**不能**混进 `200 + ok:false`：
+    /// 200/ok:false 的语义是「连不上」（用户可改配置重试），而「没选引擎」是
+    /// 请求本身不成立，前端要把它当表单错误就地标红。
+    #[tokio::test]
+    async fn test_connection_rejects_missing_engine_with_400() {
+        let state = state_with(panel_core::Capability::yes("sqlite"));
+        let err = test_connection(
+            State(state),
+            Auth(sess(&[perm::DB_MANAGE])),
+            PanelJson(test_req(None)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            err.detail.as_ref().and_then(|d| d.get("field")).and_then(|f| f.as_str()),
+            Some("engine"),
+            "detail.field 必须是 engine，前端据此把错误落到引擎下拉框"
+        );
+    }
+
+    /// 需要 db.manage：只读账号不该能拿面板去试探内网端口/爆破口令。
+    #[tokio::test]
+    async fn test_connection_requires_db_manage_permission() {
+        let state = state_with(panel_core::Capability::yes("sqlite"));
+        let err = test_connection(
+            State(state),
+            Auth(sess(&[perm::DB_VIEW])),
+            PanelJson(test_req(Some("sqlite"))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, 10003, "必须是权限拒绝，而不是走到 ping");
+    }
+
+    /// 成功路径：provider 说通了 → 200 + `{ok:true, latency_ms}`。
+    ///
+    /// 这条守的是响应形状：前端只读 `data.ok` / `data.latency_ms` / `data.error`，
+    /// 若把成功也塞进 `ok:false` 或漏字段，按钮会永远显示「失败」而 tsc 无所谓
+    /// （泛型 `serde_json::Value`）。
+    #[tokio::test]
+    async fn test_connection_reports_ok_with_latency() {
+        let dir = std::env::temp_dir().join(format!("panel-db-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("probe.db");
+        std::fs::write(&f, b"").unwrap();
+
+        let state = state_with(panel_core::Capability::yes("sqlite"));
+        let req = TestConnReq {
+            id: None, engine: Some("sqlite".into()), host: None, port: None,
+            user: None, password: None,
+            default_db: Some(f.to_string_lossy().to_string()),
+        };
+        let Json(v) = test_connection(State(state), Auth(sess(&[perm::DB_MANAGE])), PanelJson(req))
+            .await
+            .expect("mock provider 下自检应返回 200");
+        // `ok()` 包的是完整 envelope（{code,message,data}）——前端取的是 data
+        let d = &v["data"];
+        assert_eq!(d["ok"], true, "成功必须 ok:true，实际 {v}");
+        assert_eq!(d["engine"], "sqlite");
+        assert!(d["latency_ms"].is_u64(), "必须带 latency_ms（前端展示耗时）：{v}");
+        assert!(d.get("error").is_none(), "成功时不该带 error 字段：{v}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

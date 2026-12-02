@@ -44,7 +44,10 @@ CRATES = ROOT / "crates"
 TOTAL_PIN = 84
 # 2026-12-02 校正：实测 45 处（与上面新增构造点同一批接线），此前钉在 44 会让
 # 门禁恒红。
-SANITIZE_PIN = 45
+# 2026-12-02 连通性自检：`test_connection` 把 ping 失败原因回显给前端前过
+# `sanitize::external_output`（+1 → 46）。这条**必须**接线：psql/mysql 的 stderr
+# 原样回显会带出主机名与连接串细节。
+SANITIZE_PIN = 46
 
 HEAD = re.compile(r"(?:PanelError::)?(Command|ConfigInvalid)\s*\{")
 FIELD = re.compile(r"\bdetail\s*:")

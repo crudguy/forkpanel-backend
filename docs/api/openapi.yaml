@@ -1127,6 +1127,27 @@ components:
         username: { type: string, description: "mysql/postgres 必填（连主机账号）；sqlite 为本地文件、可空" }
         password: { type: string, description: "明文传输，后端用主密钥加密存储" }
         default_db: { type: string }
+    # 连通性自检：{id 或表单参数} → 真的连一次目标库。
+    # 允许「不给 id」是刻意的：保存前就该能验证，否则用户只能先落库一个坏连接再改。
+    DbTestRequest:
+      type: object
+      properties:
+        id: { type: integer, description: "已存连接 id；给了则口令从库里解密，请求里的非空字段覆盖已存值" }
+        engine: { type: string, enum: [sqlite, mysql, mariadb, postgres, mongodb, redis, mssql, oracle, clickhouse], description: "不给 id 时必填" }
+        host: { type: string }
+        port: { type: integer }
+        user: { type: string }
+        password: { type: string, description: "为空 = 沿用已存口令（不带 id 时为无口令）" }
+        default_db: { type: string, description: "sqlite 为 .db 文件路径" }
+    # 连接失败是**检测结果**，不是接口错误：HTTP 一律 200，成败由 ok 表达。
+    DbTestResult:
+      type: object
+      required: [ok, engine, latency_ms]
+      properties:
+        ok: { type: boolean, description: "是否连通（认证通过 + 最小语句执行成功）" }
+        engine: { type: string }
+        latency_ms: { type: integer, description: "本次自检耗时（毫秒），含建连与认证" }
+        error: { type: string, description: "ok=false 时的失败原因（已脱敏并限长）；ok=true 时缺省" }
     DbTable:
       type: object
       properties:
@@ -3451,6 +3472,33 @@ paths:
       summary: 删除数据库连接（写需 db.manage；仅删面板登记，不动真实库/文件）
       security: [cookieAuth, csrfHeader]
       responses: { '200': { description: ok }, '404': { description: 连接不存在 } }
+  /api/v1/db/test-connection:
+    post:
+      operationId: post_db_test_connection
+      tags: [db]
+      summary: 测试数据库连接连通性（真的连一次；连不上也是 200 + ok=false）
+      description: |
+        用一条最小语句（SELECT 1 / PING）验证「连得上、认证过」。`client_ready` 只说明
+        本机装了客户端，不代表连接可达；这个端点才是连接本身的答案。
+
+        带 id 时复用该连接已存的口令（列表接口不外泄密文，前端无法回显），请求里的
+        非空字段覆盖已存值（编辑弹窗改了口令/主机就测新值）；不带 id 时按请求参数测
+        一个尚未保存的连接（新增表单边填边测）。
+
+        连接失败是**检测结果**而非接口错误：一律 200，由 `data.ok` / `data.error` 表达，
+        以便用户改完参数立刻重测。
+      security: [cookieAuth, csrfHeader]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/DbTestRequest' } } } }
+      responses:
+        '200':
+          description: 检测结果（ok 为 false 时 error 说明原因）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Envelope', properties: { data: { $ref: '#/components/schemas/DbTestResult' } } }
+        '400': { description: 参数非法（引擎不可识别 / 远端引擎缺账号 / sqlite 路径不存在或不可用） }
+        '404': { description: id 指定的连接不存在 }
+        '429': { description: 触发限流 }
+        '501': { description: 平台无可用数据库引擎，或缺少该引擎所需客户端 }
   /api/v1/db/{conn}/databases:
     get:
       operationId: get_db_conn_databases

@@ -182,6 +182,28 @@ for bad in "DROP TABLE e2e_items" "CREATE TABLE x(a)" "DELETE FROM e2e_items" "U
   chk_ne "query 拒绝写/多语句：${bad:0:22}" "$(post /db/$ID_A/query "$qp" | jcode)"
 done
 
+say "=== 4.5 连通性自检（真连一次；连不上是结果，不是接口错误）==="
+# 已存连接：口令我方拿不到（列表只回 has_password），必须由后端解密后才连得通。
+# 这条同时验证「带 id 的自检走的是库里的凭据」——前端无法伪造口令。
+r=$(post /db/test-connection "$(python3 -c 'import json,sys;print(json.dumps({"id":int(sys.argv[1])}))' "$ID_A")")
+chk "自检（已存连接）code=0" "$(echo "$r" | jcode)" "0"
+chk "自检 ok=true / sqlite / latency_ms≥0" "$(echo "$r" | python3 -c 'import sys,json
+d=json.load(sys.stdin)["data"]
+ok = d.get("ok") is True and d.get("engine")=="sqlite" and isinstance(d.get("latency_ms"), int) and d["latency_ms"]>=0 and "error" not in d
+print("ok" if ok else "bad:%r"%(d,))')" "ok"
+
+# 未保存的表单：不带 id，按请求参数连（新增弹窗就靠这个在落库前验证）。
+r=$(post /db/test-connection "$(python3 -c 'import json,sys;print(json.dumps({"engine":"sqlite","default_db":sys.argv[1]}))' "$DBFILE")")
+chk "自检（无 id 的表单参数）ok=true" "$(echo "$r" | python3 -c 'import sys,json;print("yes" if json.load(sys.stdin)["data"].get("ok") is True else "no")')" "yes"
+
+# 参数非法 → 4xx（不是 200+ok:false）：前者是表单错误，后者是"连不上"
+r=$(post /db/test-connection '{"engine":"sqlite","default_db":"/tmp/forkpanel-e2e-nope-404.db"}')
+chk "自检：文件不存在 → 10001" "$(echo "$r" | jcode)" "10001"
+chk "自检：错误落在 database 字段" "$(echo "$r" | python3 -c 'import sys,json;print((json.load(sys.stdin).get("detail") or {}).get("field"))')" "database"
+r=$(post /db/test-connection '{}')
+chk "自检：缺引擎 → 10001" "$(echo "$r" | jcode)" "10001"
+chk "自检：缺引擎错误落在 engine 字段" "$(echo "$r" | python3 -c 'import sys,json;print((json.load(sys.stdin).get("detail") or {}).get("field"))')" "engine"
+
 say "=== 5. 连接生命周期（改名 / 改名撞车 409 / 备注 / 删除）==="
 r=$(patch_cmd /db/connections/$ID_A "$(python3 -c 'import json,sys;print(json.dumps({"name":sys.argv[1]}))' "${NAME_A}_renamed")")
 chk "PATCH 改名 code=0" "$(echo "$r" | jcode)" "0"

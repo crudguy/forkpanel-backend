@@ -240,6 +240,10 @@ pub fn build_router(state: Shared) -> Router {
         .route("/api/v1/db/engines", get(databases::engines))
         .route("/api/v1/db/connections", get(databases::list).post(databases::create))
         .route("/api/v1/db/connections/{id}", patch(databases::update).delete(databases::delete))
+        // 连通性自检（静态段，先于 `{conn}/…` 匹配）。带 id = 测已存连接（口令从库里
+        // 解密）；不带 = 测表单里尚未保存的参数。失败也是 200 + `{ok:false}`——
+        // 「连不上」是检测结果，不是接口故障。
+        .route("/api/v1/db/test-connection", post(databases::test_connection))
         .route("/api/v1/db/{conn}/databases", get(databases::databases_of))
         // 「库」的下一级（PG → schema；MySQL/SQLite → 空）。**必须先于** `{db}/tables` 之外
         // 单独存在：它与「库下有哪些表」是两个不同的问题，混成一个端点就会重演
@@ -724,7 +728,7 @@ mod tests {
             (include_str!("routes/processes.rs"), ".get(cap_keys::PROCESS_LIST)", 1, "processes::list（P1-22 修复）"),
             (include_str!("routes/processes.rs"), ".get(cap_keys::PROCESS_SIGNAL)", 1, "processes::kill（P2-5 修复）"),
             (include_str!("routes/databases.rs"), ".get(cap_keys::DBMS_MANAGE)", 1, "ensure_dbms helper 内一道"),
-            (include_str!("routes/databases.rs"), "ensure_dbms(&state)?", 14, "14 个 handler 的接线（P1-22 同类实例）"),
+            (include_str!("routes/databases.rs"), "ensure_dbms(&state)?", 15, "15 个 handler 的接线（含连通性自检）"),
             (include_str!("routes/sites/crud.rs"), ".get(cap_keys::WEBSERVER_MANAGE)", 3, "create / update 翻转 / delete"),
             (include_str!("routes/sites/apply.rs"), ".get(cap_keys::WEBSERVER_MANAGE)", 2, "apply / reload"),
             (include_str!("routes/sites/conf.rs"), ".get(cap_keys::WEBSERVER_MANAGE)", 3, "conf::*"),

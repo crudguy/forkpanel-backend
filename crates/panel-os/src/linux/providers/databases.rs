@@ -653,6 +653,62 @@ impl DatabaseProvider for LinuxDatabases {
         crate::traits::db_console_open(e, self.supports(e))
     }
 
+    /// 连通性自检：每个引擎一条**最小**语句。
+    ///
+    /// 刻意不复用 `databases()`：PG/MySQL 要扫系统表、MSSQL 要查 `sys.databases`，
+    /// 既慢又可能因权限不足误报「连不上」——用户此刻只想确认网络与口令。
+    ///
+    /// 客户端缺失时直接 Unsupported（前端已置灰，后端也不假装能测）：否则错误会
+    /// 变成一句 `Command { bin: "psql" }`，让用户误以为「库挂了」而不是「没装工具」。
+    async fn ping(&self, t: &DbTarget) -> Result<()> {
+        if !self.supports(t.engine) {
+            return Err(panel_core::PanelError::Unsupported(
+                "dbms.ping: 本机缺少该引擎所需的客户端工具",
+            ));
+        }
+        match t.engine {
+            DbEngine::Sqlite => {
+                let t = t.clone();
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    // open_sqlite 固定只读打开：测连通性不该顺手拿到写权限
+                    let conn = LinuxDatabases::open_sqlite(&t)?;
+                    conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+                        .map_err(db_err)?;
+                    Ok(())
+                })
+                .await
+                .map_err(join_err)?
+            }
+            DbEngine::Postgres
+            | DbEngine::MySql
+            | DbEngine::MariaDb
+            | DbEngine::MsSql
+            | DbEngine::ClickHouse => {
+                LinuxDatabases::sql_query(t, "SELECT 1").await.map(|_| ())
+            }
+            // Oracle 没有不带 FROM 的 SELECT
+            DbEngine::Oracle => {
+                LinuxDatabases::sql_query(t, "SELECT 1 FROM DUAL").await.map(|_| ())
+            }
+            DbEngine::MongoDb => {
+                LinuxDatabases::mongo_eval(t, "db.runCommand({ ping: 1 })").await.map(|_| ())
+            }
+            DbEngine::Redis => {
+                // redis-cli 认证失败/连不上时退出码非 0（已被 redis_cmd 拦下），
+                // 走到这里仍要确认真的回了 PONG——否则「命令能跑」会被当成「连接可用」，
+                // 正是 client_ready 与连接可达混淆的那类错误。
+                let out = LinuxDatabases::redis_cmd(t, &["PING"]).await?;
+                if out.iter().any(|l| l.trim().eq_ignore_ascii_case("PONG")) {
+                    Ok(())
+                } else {
+                    Err(panel_core::PanelError::Database(
+                        "redis PING 未返回 PONG".into(),
+                    ))
+                }
+            }
+        }
+    }
+
     async fn databases(&self, t: &DbTarget) -> Result<Vec<String>> {
         match t.engine {
             DbEngine::Sqlite => {}

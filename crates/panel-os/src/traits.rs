@@ -1680,6 +1680,19 @@ pub trait DatabaseProvider: Send + Sync {
     /// 把「引擎 × 客户端在位」的判定矩阵收在一处。
     fn readonly_sql(&self, e: DbEngine) -> bool { let _ = e; false }
     async fn databases(&self, t: &DbTarget) -> Result<Vec<String>>;
+    /// 连通性自检：用一次**真实**的最小交互回答「连得上、认证过」。
+    ///
+    /// ⚠️ 与 [`Self::supports`] 回答的不是同一个问题：`supports` 说「本机装没装
+    /// 客户端」（环境常量，不碰网络），这个说「这条连接此刻通不通」（每次实测）。
+    /// 面板此前只有前者，UI 只能诚实地标注「客户端就绪 ≠ 连接可用」；有了这个，
+    /// 用户才能在建好连接后当场确认口令/网络/权限有没有问题，而不是等到备份失败。
+    ///
+    /// 默认实现复用 [`Self::databases`]：它本来就要真连一次，语义上等价。
+    /// 具体 provider 应覆写成该引擎最轻量的语句（`SELECT 1` / `PING`），
+    /// 避免为了测连通性顺带扫一遍系统表。
+    async fn ping(&self, t: &DbTarget) -> Result<()> {
+        self.databases(t).await.map(|_| ())
+    }
     /// 「库」的下一级对象（MySQL 没有这一层 → 空；PG → schema；SQLite → main/temp/…）。
     ///
     /// 为什么需要它：此前 `databases()` 返回的名字在三引擎里**不是同一种东西**
