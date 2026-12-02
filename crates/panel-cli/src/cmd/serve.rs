@@ -265,6 +265,10 @@ pub(crate) fn run(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
         };
         let app = app
             .fallback(embed::static_handler)
+            // 响应压缩：内嵌前端产物约 1.7MB 且此前完全未压缩，远程首屏要原样传完。
+            // 必须挂在 `.fallback()` 之后（否则 SPA 入口 / 静态资源绕过它），
+            // 且排除 SSE（长连接事件流压缩会缓冲推送），判据见 panel_api::compress。
+            .layer(panel_api::compress::layer())
             // 安全响应头：必须挂在 build_router **之外**且 `.fallback()` 之后 ——
             // build_router 内的 layer 不包裹之后新增的 /healthz 与替换后的 SPA fallback，
             // 曾导致登录页、静态资源、404、healthz 全部无 X-Frame-Options / CSP。

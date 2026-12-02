@@ -20,8 +20,11 @@ tokio      = { workspace = true }
 async-trait = { workspace = true }
 tower      = { version = "0.5", features = ["limit", "util"] }
 # panic 兜底：CatchPanicLayer 把 handler panic 转成结构化 500（见 src/panic_guard.rs）。
-# 只开 catch-panic 特性、且 tower-http 本就在依赖树里（axum 传递）⇒ 零新增 crate。
-tower-http = { version = "0.6", default-features = false, features = ["catch-panic"] }
+# 响应压缩：compression-gzip 会引入 flate2（纯 Rust miniz_oxide 后端），见 src/compress.rs。
+tower-http = { version = "0.6", default-features = false, features = ["catch-panic", "compression-gzip"] }
+# 压缩判据要写 `B: http_body::Body` 约束（tower-http 的 Predicate 签名如此）；
+# 该 crate 本就在 axum 依赖树里（1.x），只是未直接暴露。
+http-body = "1"
 async-stream = "0.3"
 futures-util = "0.3"
 serde      = { workspace = true }

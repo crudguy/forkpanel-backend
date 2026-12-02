@@ -39,6 +39,7 @@
 // 由 ci/check-blocking-calls.sh 钉住。见该文件的模块文档。
 mod blocking;
 pub mod auth;
+pub mod compress;
 pub mod ratelimit;
 pub mod extract;
 pub mod error;
