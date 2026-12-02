@@ -1364,6 +1364,7 @@ pub(super) fn caddy_tls_protocols(min: Option<&str>) -> &'static str {
 /// - `compat`：含 ECDHE-CBC，照顾老客户端（不含 TLS_RSA_* 静态 RSA——Go 默认禁用）；
 /// - `strict`：只留 ECDHE + AEAD（GCM / CHACHA20），前向保密；
 /// - `modern`（默认）：ECDHE + AES-GCM + CHACHA20，覆盖面与安全性折中。
+///
 /// TLSv1.3 套件由 Go 自行协商、不受此列控制（同 nginx 的表达方式）。
 pub(super) fn caddy_tls_ciphers(profile: Option<&str>) -> &'static str {
     match profile.unwrap_or("modern") {

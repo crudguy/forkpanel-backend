@@ -41,7 +41,7 @@ pub async fn capabilities(State(state): State<Shared>, _: Auth) -> Json<serde_js
         obj.insert(
             "tz".to_string(),
             serde_json::json!({
-                "name": panel_os::linux::local_tz_name(),
+                "name": panel_os::local_tz_name(),
                 "offset_sec": panel_os::local_utc_offset_secs_at(crate::now_unix()),
             }),
         );

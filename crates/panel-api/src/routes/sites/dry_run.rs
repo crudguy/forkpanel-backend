@@ -151,8 +151,6 @@ pub async fn dry_run(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     /// 源码守卫：dry-run 必须保持零副作用。
     /// 判据指向本文件真实生产代码（剔注释与 #[cfg(test)] 后），
     /// 一处写盘/写库/外部命令被加进来就转红。

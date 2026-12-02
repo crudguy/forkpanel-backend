@@ -28,6 +28,9 @@ pub use fs::{
     port_in_use, prune_keep_newest, read_password, set_mode, write_private, ElfArch, PortInUse,
 };
 pub use linux::fail2ban::is_safe_jail_name;
+// 时区名与偏移必须成对从跨平台入口拿：业务层写 `panel_os::linux::local_tz_name()`
+// 会被 ci/check-layering.sh [4c] 判为平台直连（绑定 Linux、非 Linux 目标编译不过）。
+pub use linux::local_tz_name;
 pub use linux::scheduler::local_utc_offset_secs_at;
 pub use paths::{layout_with_overrides, resolve_within, PathLayout, PathOverrides};
 pub use traits::*;

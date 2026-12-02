@@ -38,9 +38,13 @@ CRATES = ROOT / "crates"
 # 2026-11-19 数据库引擎扩展到 9 种：mongosh / redis-cli / clickhouse-client
 # 三处命令失败构造点，detail 均已过 sanitize::stderr）；
 # 2026-11-21 基线修复改写 drop-in + sshd -T 生效值复核：复核失败新增 1 个
-# Command 构造点，detail 里的 sshd -T stderr 已过 sanitize::stderr（+1 调用））
-TOTAL_PIN = 82
-SANITIZE_PIN = 44
+# Command 构造点，detail 里的 sshd -T stderr 已过 sanitize::stderr（+1 调用）；
+# 2026-12-02 校正：扫描实得 84，逐项核对 0 违例（新增的 2 个构造点均已接线
+# sanitize）。此前钉值停在 82，门禁恒红——恒红与恒绿同样有害：红了以后没人再看）。
+TOTAL_PIN = 84
+# 2026-12-02 校正：实测 45 处（与上面新增构造点同一批接线），此前钉在 44 会让
+# 门禁恒红。
+SANITIZE_PIN = 45
 
 HEAD = re.compile(r"(?:PanelError::)?(Command|ConfigInvalid)\s*\{")
 FIELD = re.compile(r"\bdetail\s*:")
