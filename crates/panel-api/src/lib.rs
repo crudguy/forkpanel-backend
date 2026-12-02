@@ -187,9 +187,10 @@ impl AppState {
                write_public_ip: WritePublicIpFn,
                alert: Option<Arc<crate::alert::AlertSink>>) -> Self {
         let capabilities = os.capabilities();
-        // 同上：探测一次即可。host_profile() 读 /proc/meminfo + sysconf，放在
-        // 每 2 秒的 realtime 关键路径上没有必要。
-        let cpu_cores = os.host_profile().1;
+        // 同上：探测一次即可。绝不能复用 host_profile().1：那是尊重 CPUQuota 的
+        // 调度口径（dev 单元 CPUQuota=20% 会把 2 核报成 1），而 load1 是宿主口径，
+        // 用它当分母会把负载放大一倍。启动期取一次宿主在线核数。
+        let cpu_cores = os.online_cpu_count();
         // 会话持久化：把写者交给 SessionCache（`sessions` 表 001 已定义、此前无人使用）。
         // 先 clone——下方 struct 字面量会把 db move 进字段。
         let sessions_db = db.clone();
@@ -353,6 +354,24 @@ pub(crate) mod test_support {
             os, writer, pool, tasks, metrics, tier, None, false, 5,
             std::time::Duration::from_secs(1800), std::time::Duration::from_secs(43_200),
             90, 50_000, true, true, "NORMAL".to_string(), 7, false, None, std::sync::Arc::new(|_: &str| Ok::<(), panel_core::PanelError>(())), None)
+    }
+
+    /// 接线守卫：负载分母只能取宿主在线核数。`host_profile()` 尊重 CPUQuota
+    /// （dev 单元 20% 配额 → 2 核机器报 1 核），拿它当分母会把负载放大一倍。
+    /// production_source 剔注释，上面说明里的字面串不会误伤判据。
+    #[test]
+    fn load_denominator_uses_host_wide_core_count() {
+        let code = production_source(include_str!("lib.rs"));
+        assert_eq!(code.matches("os.online_cpu_count()").count(), 1,
+            "AppState 应恰好一处从 os.online_cpu_count() 取负载分母");
+        assert!(!code.contains("host_profile().1"),
+            "负载分母不得复用 host_profile().1（会被 CPUQuota 压成 1 核）");
+    }
+
+    #[test]
+    fn mock_app_state_exposes_two_cores() {
+        let st = mock_app_state();
+        assert_eq!(st.cpu_cores, 2, "mock 的 2 核语义不能被改掉，否则负载测试失真");
     }
 
     /// 源码守卫取「**生产段**」：剔注释行 + 剔 `#[cfg(test)]` 包裹的块。

@@ -188,6 +188,45 @@ pub fn host_profile() -> (u64, u32) {
     (mem_mb, cpus)
 }
 
+/// 宿主在线逻辑 CPU 数（**不被 cgroup CPUQuota / 进程亲和性压缩**）。
+///
+/// `host_profile()` 用 `available_parallelism()`，它尊重 CPUQuota：dev 单元的
+/// `CPUQuota=20%` 会把 2 核机器报成 1 核，档位探测需要这个语义。但 `/proc/loadavg`
+/// 的 load1 是宿主口径的绝对数，拿压缩后的核数当分母会把负载放大数倍
+/// （实测 3.40 / 1 = 340%，而宿主实际是 3.40 / 2 = 170%）。两条口径必须各自独立。
+pub fn online_cpu_count() -> u32 {
+    if let Ok(s) = std::fs::read_to_string("/sys/devices/system/cpu/online") {
+        let n = parse_cpu_list(&s);
+        if n > 0 { return n; }
+    }
+    if let Ok(s) = std::fs::read_to_string("/proc/cpuinfo") {
+        let n = s.lines().filter(|l| l.starts_with("processor")).count() as u32;
+        if n > 0 { return n; }
+    }
+    std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1)
+}
+
+/// 解析 sysfs 在线 CPU 列表：`"0-3,6,8-9"` → 7。任一段非法则返回 0（触发下一级回退）。
+fn parse_cpu_list(s: &str) -> u32 {
+    let mut total = 0u32;
+    for part in s.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() { continue; }
+        match part.split_once('-') {
+            Some((a, b)) => {
+                let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) else { return 0 };
+                if b < a { return 0; }
+                total = total.saturating_add(b - a + 1);
+            }
+            None => {
+                if part.parse::<u32>().is_err() { return 0; }
+                total = total.saturating_add(1);
+            }
+        }
+    }
+    total
+}
+
 /// 数据目录文件系统检查：网络文件系统上 WAL 不可靠，必须拒绝启动（设计方案 §1.4-7）
 pub fn check_data_dir_fs(path: &std::path::Path) -> Result<(String, bool)> {
     use std::ffi::CString;
@@ -295,5 +334,30 @@ mod distro_tests {
             || std::path::Path::new("/etc/timezone").exists();
         if !has_src { eprintln!("[skip] 本机无 /etc/localtime 与 /etc/timezone"); return; }
         assert!(super::local_tz_name().is_some(), "时区来源文件存在却解析不出名字");
+    }
+
+    #[test]
+    fn parse_cpu_list_counts_ranges_and_singletons() {
+        for (s, want) in [("0", 1), ("0-1", 2), ("0-3,6,8-9", 7), ("  2-4 , 7 \n", 4)] {
+            assert_eq!(super::parse_cpu_list(s), want, "解析 {s:?} 错了");
+        }
+        for bad in ["", "x", "3-1", "0-x", "-1"] {
+            assert_eq!(super::parse_cpu_list(bad), 0, "非法片段 {bad:?} 必须触发回退");
+        }
+    }
+
+    /// 旧实现返回 available_parallelism()：在 CPUQuota=20% 的 systemd 单元里是 1，
+    /// 而 /proc/cpuinfo 是 2 —— 这条断言在旧实现下必红。
+    #[test]
+    fn online_cpu_count_uses_host_wide_count_not_cgroup_quota() {
+        let expected = std::fs::read_to_string("/proc/cpuinfo").ok()
+            .map(|s| s.lines().filter(|l| l.starts_with("processor")).count() as u32)
+            .filter(|n| *n > 0);
+        let Some(expected) = expected else {
+            eprintln!("[skip] 无 /proc/cpuinfo，无法做宿主口径比对");
+            return;
+        };
+        assert_eq!(super::online_cpu_count(), expected,
+            "负载分母必须是宿主在线核数，不能被 CPUQuota 压成 1");
     }
 }

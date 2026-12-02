@@ -43,6 +43,10 @@ pub trait OsAdapter: Send + Sync + 'static {
     /// 宿主规模：`(总内存 MB, CPU 数)`，用于档位探测。
     /// 必须走 trait —— CLI 里直接读 /proc/meminfo 会让平台知识泄漏到业务层。
     fn host_profile(&self) -> (u64, u32);
+    /// 宿主在线逻辑 CPU 数：**不受 cgroup CPUQuota 影响**。
+    /// `load1` 是宿主口径绝对数，画成占比时只能用这个分母；
+    /// 档位探测仍用 `host_profile()`（它尊重配额，是另一套语义）。
+    fn online_cpu_count(&self) -> u32;
 
     fn paths(&self) -> &dyn PathLayout;
     fn metrics(&self) -> &dyn MetricsProvider;
@@ -160,6 +164,8 @@ impl OsAdapter for linux::LinuxOsAdapter {
     fn platform(&self) -> PlatformInfo { self.platform.clone() }
 
     fn host_profile(&self) -> (u64, u32) { linux::host_profile() }
+
+    fn online_cpu_count(&self) -> u32 { linux::online_cpu_count() }
 
     fn files(&self) -> &dyn FileProvider { &*self.files }
 

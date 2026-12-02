@@ -860,6 +860,8 @@ impl crate::OsAdapter for MockOsAdapter {
 
     fn host_profile(&self) -> (u64, u32) { (2048, 2) }
 
+    fn online_cpu_count(&self) -> u32 { 2 }
+
     fn files(&self) -> &dyn FileProvider { &*self.files }
 
     fn capabilities(&self) -> CapabilityMap {
