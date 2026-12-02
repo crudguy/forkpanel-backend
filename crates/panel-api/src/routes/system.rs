@@ -92,6 +92,9 @@ pub async fn overview(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<J
         Some(s) => s,
         None => std::sync::Arc::new(state.os.metrics().snapshot().await?),
     };
+    // 与采样环形缓冲共用同一口径：按 device 去重，排除 bind mount 重复计数
+    // （实测同一块 196 GiB 盘被 9 条 bind mount 累加成 1.75 TiB）。
+    let (disk_total, disk_used) = panel_os::sum_local_disks(&snap.disks);
     Ok(ok(OverviewResp {
         ts: snap.ts_unix,
         uptime_sec: snap.uptime_sec,
@@ -100,8 +103,8 @@ pub async fn overview(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<J
         mem_total_kib: snap.mem.total_kib,
         load1: snap.cpu.load1,
         disks: snap.disks.len(),
-        disk_used_bytes: snap.disks.iter().filter(|d| !d.is_network_fs).map(|d| d.used_bytes).sum(),
-        disk_total_bytes: snap.disks.iter().filter(|d| !d.is_network_fs).map(|d| d.total_bytes).sum(),
+        disk_used_bytes: disk_used,
+        disk_total_bytes: disk_total,
         net_in_bps: snap.nets.iter().filter(|n| n.iface != "lo").map(|n| n.rx_rate_bps).sum(),
         net_out_bps: snap.nets.iter().filter(|n| n.iface != "lo").map(|n| n.tx_rate_bps).sum(),
         tier: match state.tier {
@@ -667,5 +670,21 @@ mod tests {
         assert_eq!(samples_for_seconds(Some(3600), 1000), 3600);
         assert_eq!(samples_for_seconds(Some(99999), 1000), 3600); // 上限保护
         assert_eq!(samples_for_seconds(Some(0), 1000), 1);
+    }
+
+    /// 接线守卫：概览与实时采样必须共用 `sum_local_disks`（按 device 去重）。
+    /// 任一处退回逐条 `.filter(...).sum()` 都会让 bind mount 把一块盘算成九块。
+    #[test]
+    fn disk_totals_use_deduplicating_helper_in_both_producers() {
+        for (name, src) in [
+            ("overview", include_str!("system.rs")),
+            ("sample", include_str!("../../../panel-cli/src/cmd/serve.rs")),
+        ] {
+            let code = crate::test_support::production_source(src);
+            assert_eq!(code.matches("let (disk_total, disk_used) = panel_os::sum_local_disks(&snap.disks)").count(), 1,
+                "{name} 必须且只能有一处按 (total, used) 顺序解构（顺序反了会让容量与已用对调）");
+            assert!(!code.contains("!d.is_network_fs).map(|d| d."),
+                "{name} 不得退回逐条累加（bind mount 会重复计数）");
+        }
     }
 }

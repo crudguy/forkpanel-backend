@@ -423,6 +423,7 @@ async fn register_internal_jobs(
                 // 否则每个调 snapshot() 的请求都会重置 panel-os 的共享采样基准，
                 // 既拿到抖动值、又截短下一次采样窗口（见 AppState::cached_snapshot）。
                 let snap = Arc::new(snap);
+                let (disk_total, disk_used) = panel_os::sum_local_disks(&snap.disks);
                 state_for_sample.record_snapshot(snap.clone()).await;
                 let mut g = metrics.lock().unwrap_or_else(|e| e.into_inner());
                 g.record(panel_db::ring::Sample {
@@ -431,10 +432,11 @@ async fn register_internal_jobs(
                     mem_used_kib: snap.mem.used_kib,
                     mem_total_kib: snap.mem.total_kib,
                     swap_used_kib: snap.mem.swap_used_kib,
-                    // 与 /system/overview 保持同一口径：所有本地盘求和、排除网络文件系统；
-                    // 网络速率排除回环接口 lo。否则概览首屏（求和）与实时跳动（首个盘）会口径跳变。
-                    disk_used_bytes: snap.disks.iter().filter(|d| !d.is_network_fs).map(|d| d.used_bytes).sum(),
-                    disk_total_bytes: snap.disks.iter().filter(|d| !d.is_network_fs).map(|d| d.total_bytes).sum(),
+                    // 与 /system/overview 共用 panel_os::sum_local_disks：按 device 去重，
+                    // 排除 bind mount 重复计数与内存/网络盘。两处各写一遍求和必漂移。
+                    // 网络速率排除回环接口 lo。
+                    disk_used_bytes: disk_used,
+                    disk_total_bytes: disk_total,
                     // SystemSnapshot 字段是 nets（复数）；NetSample 速率字段是 rx/tx_rate_bps
                     net_in_bps: snap.nets.iter().filter(|n| n.iface != "lo").map(|n| n.rx_rate_bps).sum(),
                     net_out_bps: snap.nets.iter().filter(|n| n.iface != "lo").map(|n| n.tx_rate_bps).sum(),

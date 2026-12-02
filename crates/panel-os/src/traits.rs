@@ -55,6 +55,32 @@ pub struct DiskSample {
     pub is_network_fs: bool,
 }
 
+/// 本地物理磁盘汇总 `(总字节, 已用字节)`：概览卡与采样环形缓冲**共用同一口径**。
+///
+/// ⚠ 必须按 `device` 去重：`/proc/mounts` 里 systemd 的 `BindPaths` / 容器挂载会让
+/// 同一块盘出现多条 bind mount（实测 `/dev/sda2` 有 9 条：`/`、`/home`、`/root`、
+/// `/var/www`…），逐条 statvfs 再累加会把 196 GiB 报成 1.75 TiB。
+/// 内存/伪文件系统不计入磁盘容量（占的是内存，内存卡已体现）；网络盘同样排除。
+/// 明细列表仍保留全部挂载点——去重只发生在汇总层，不影响专业快照页。
+pub fn sum_local_disks(disks: &[DiskSample]) -> (u64, u64) {
+    const MEMORY_OR_PSEUDO_FS: &[&str] = &[
+        "tmpfs", "ramfs", "devtmpfs", "hugetlbfs", "efivarfs",
+        "proc", "sysfs", "cgroup", "cgroup2", "pstore", "mqueue",
+        "securityfs", "bpf", "debugfs", "fusectl", "tracefs", "configfs",
+        "devpts", "autofs", "binfmt_misc",
+    ];
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0u64;
+    let mut used = 0u64;
+    for d in disks {
+        if d.is_network_fs || MEMORY_OR_PSEUDO_FS.contains(&d.fs_type.as_str()) { continue; }
+        if !seen.insert(d.device.as_str()) { continue; }
+        total = total.saturating_add(d.total_bytes);
+        used = used.saturating_add(d.used_bytes);
+    }
+    (total, used)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NetSample {
     pub iface: String,
@@ -2336,6 +2362,43 @@ pub trait FileProvider: Send + Sync {
 mod tests {
     use super::*;
     use std::cmp::Ordering::{Equal, Greater, Less};
+
+    fn disk(dev: &str, fs: &str, total_gib: u64, used_gib: u64, net: bool) -> DiskSample {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        DiskSample {
+            mount_point: PathBuf::from("/mnt/fake"),
+            device: dev.into(), fs_type: fs.into(),
+            total_bytes: total_gib * GIB, used_bytes: used_gib * GIB,
+            is_network_fs: net,
+        }
+    }
+
+    /// 夹具取自线上实测：/dev/sda2 被 bind mount 到 9 个路径（/、/home、/root、
+    /// /var/www…），逐条 statvfs 求和会把 196 GiB 报成 1.75 TiB。
+    #[test]
+    fn sum_local_disks_deduplicates_bind_mounts_of_same_device() {
+        let mounts = ["/", "/etc/forkpanel", "/home", "/root", "/var/lib/forkpanel",
+                      "/var/log/forkpanel", "/var/tmp", "/var/www", "/etc/nginx/conf.d"];
+        let mut list: Vec<DiskSample> = mounts.iter().map(|mp| {
+            let mut d = disk("/dev/sda2", "ext4", 196, 141, false);
+            d.mount_point = PathBuf::from(mp);
+            d
+        }).collect();
+        // 内存盘与网络盘都不能算进磁盘容量
+        list.push(disk("tmpfs", "tmpfs", 8, 1, false));
+        list.push(disk("server:/data", "nfs4", 500, 400, true));
+        // 另一块真实物理盘必须计入
+        list.push(disk("/dev/sdb1", "xfs", 100, 30, false));
+
+        let (total, used) = sum_local_disks(&list);
+        assert_eq!(total, 296 * 1024 * 1024 * 1024, "同一 device 只算一次 + 另一块真盘");
+        assert_eq!(used, 171 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn sum_local_disks_empty_is_zero() {
+        assert_eq!(sum_local_disks(&[]), (0, 0));
+    }
 
     /// 期望值全部取自本机 `dpkg --compare-versions` 实测（Debian 版本比较的唯一权威），
     /// 覆盖 `~` / epoch / 前导零 / 缺省 revision / 串尾权重这几条最容易写错的规则。
