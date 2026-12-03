@@ -605,6 +605,16 @@ impl ContainerProvider for MockContainers {
         Ok(())
     }
 
+    async fn exec_cmd(&self, id: &str) -> Result<ContainerExecCmd> {
+        // mock 不真正调 docker：返回一条形态正确的命令，便于前端联调抽屉终端
+        // （前端连 `/containers/{id}/exec` 时由 mock 的 ws 会话直接跑 `sh`）。
+        Ok(ContainerExecCmd {
+            program: std::path::PathBuf::from("/usr/bin/docker"),
+            args: vec!["exec".into(), "-i".into(), "-t".into(), id.to_string(), "sh".into()],
+            shell: "sh".into(),
+        })
+    }
+
     async fn logs(&self, _id: &str, opts: ContainerLogsOpts) -> Result<Vec<ContainerLogLine>> {
         // mock 不真正调用 docker：生成样例日志行，便于前端联调日志查看对话框。
         // 上限 20 行，避免 mock 造出与 tail 等量的无意义数据。

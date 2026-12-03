@@ -1968,6 +1968,21 @@ pub struct ContainerLogsOpts {
     pub timestamps: bool,
 }
 
+/// 交互式进入容器所需的外部命令（`docker exec -i -t <id> <shell>`）。
+///
+/// 只描述「跑什么」，不负责启动——真正的 PTY 会话在 api 层
+/// （`spawn_pty_cmd`），这样容器 exec 与 Web 终端共用同一条终端管线
+/// （尺寸同步 / 空闲超时 / 并发上限 / 审计）。
+#[derive(Debug, Clone)]
+pub struct ContainerExecCmd {
+    /// 可执行文件绝对路径（由 `Bin::Docker::resolved()` 给出，不走 PATH 猜测）。
+    pub program: std::path::PathBuf,
+    /// 完整 argv（`["exec","-i","-t",<id>,<shell>]`），直传不经 shell。
+    pub args: Vec<String>,
+    /// 实际选中的容器内 shell（`bash` / `sh` / `ash`），经探测确认存在。
+    pub shell: String,
+}
+
 /// 单个容器的资源用量快照（等价 `docker stats --no-stream` 的一行）。
 /// 百分比/用量一律用**字符串**回传：`docker stats` 的输出本就是给人看的格式化串
 /// （如 `1.52%`、`12.5MiB / 2GiB`、`1.2MB / 800kB`），后端不做二次解析，
@@ -2243,6 +2258,18 @@ pub trait ContainerProvider: Send + Sync {
     /// 删除后如需再用须重新拉取（网络下载），故前端必须二次确认。
     /// 写操作，需 container.manage。
     async fn remove_image(&self, image: &str) -> Result<()>;
+    /// 交互式进入容器（`docker exec -i -t <id> <shell>`）所需的命令。
+    ///
+    /// 实现须：① 先跑 `is_valid_container_ref` 校验 id（id 直接进 argv）；
+    /// ② 探测容器内可用 shell（bash → sh → ash），全不可用时返回
+    /// `Validation`/`Unsupported` 而不是让 PTY 起来立刻退出；
+    /// ③ 容器未运行时给出明确原因（`docker exec` 会报 "container is not running"，
+    /// 原样透传即可，但实现应先 `ensure_ready` 判守护进程可达）。
+    ///
+    /// **只读**：本方法不产生副作用（探测用 `-c 'exit 0'`），真正开终端由 api 层
+    /// 的 PTY 会话完成，权限/审计/只读门都在那里。
+    async fn exec_cmd(&self, id: &str) -> Result<ContainerExecCmd>;
+
     /// 读取容器日志（等价 `docker logs`，**不带 --follow** 避免阻塞）。
     /// `opts.tail` 上限 2000 行；`opts.timestamps` 控制是否带 RFC3339 前缀。
     /// 读操作，需 container.view；实现必须先校验 id 字符集。

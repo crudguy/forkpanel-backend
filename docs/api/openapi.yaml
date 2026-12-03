@@ -4104,6 +4104,36 @@ paths:
         '400': { description: ID/名称非法 }
         '501': { description: 容器能力不可用 }
 
+  /api/v1/containers/{id}/exec:
+    get:
+      operationId: get_containers_id_exec
+      tags: [containers, terminal]
+      summary: 进入容器（docker exec，WebSocket 升级，101）
+      description: |
+        在浏览器里进容器执行命令。WebSocket 升级端点，**不支持** REST 语义；
+        帧协议与内置终端 `/api/v1/terminal` 完全一致：`Binary` = PTY 原始字节，
+        `Text` = 控制 JSON（`ready` / `exit` / `notice` / `resize`）。
+
+        卫士（升级前判定，失败返回普通 HTTP 错误）：登录 Cookie + `perm::SYSTEM_MANAGE`
+        + 二次提权（管理模式，15 分钟内）+ 能力位 `terminal.manage` 与
+        `container.manage` + 非只读模式 + Origin 同源 + 并发上限（2 个会话）。
+
+        **权限口径刻意与 `container.manage` 解耦**：进容器拿到的是容器内 root，而
+        docker socket 本身等价宿主 root（`docker run -v /:/host`），因此只按
+        `SYSTEM_MANAGE` 放行——operator 持有 `container.manage` 也不能进。
+        容器内 shell 由后端探测（bash → sh → ash），全不可用时在升级前返回 30000。
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: "容器名称或 ID；白名单校验，禁止以 `-` 开头（防参数注入）" }
+      responses:
+        '101': { description: WebSocket 协议切换（升级成功；容器内 shell 经探测为 bash/sh/ash） }
+        '400': { description: ID/名称非法 }
+        '401': { description: 未登录 }
+        '403': { description: 权限不足 / 只读模式 / 同源校验失败 }
+        '10009': { description: 能力不可用（terminal.manage=false 或 docker daemon 不可达） }
+        '10013': { description: 需要二次提权（管理模式） }
+        '30000': { description: 容器内没有可交互 shell（已尝试 bash/sh/ash），或容器未运行 }
+        '503': { description: 容器 exec 并发上限（2） }
+
   /api/v1/containers/stats:
     get:
       operationId: get_containers_stats

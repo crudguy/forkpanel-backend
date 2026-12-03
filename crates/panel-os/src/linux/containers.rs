@@ -459,6 +459,56 @@ impl ContainerProvider for LinuxContainers {
         Ok(())
     }
 
+    /// 交互式进入容器：探测容器内可用 shell，返回 `docker exec -i -t <id> <shell>`。
+    ///
+    /// 只读：探测命令是 `<shell> -c 'exit 0'`，不产生任何副作用；真正开终端由
+    /// api 层的 PTY 会话完成（权限 / 只读模式 / 并发 / 空闲超时 / 审计都在那里）。
+    ///
+    /// 为什么不直接固定用 `sh`：镜像差异很大（alpine 有 ash，debian 有 bash 与 sh，
+    /// distroless/scratch 一个都没有）。先探测再连，用户看到的是「已连接 · bash」
+    /// 而不是连上去立刻 `exec: not found` 然后掉线。
+    async fn exec_cmd(&self, id: &str) -> Result<ContainerExecCmd> {
+        self.ensure_ready()?;
+        // 注入防线：id 直接进 argv（`docker exec <id> ...`），先校验字符集。
+        if !panel_core::rules::is_valid_container_ref(id) {
+            return Err(PanelError::Validation {
+                field: "id",
+                reason: "容器 ID/名称含非法字符（仅允许字母数字与 . _ -，且不得以 - 开头）".into(),
+            });
+        }
+        let program = Bin::Docker.resolved()?;
+        // shell 取自**固定白名单**，不接受任何外部输入。
+        const SHELLS: [&str; 3] = ["bash", "sh", "ash"];
+        let mut last_err = String::new();
+        for sh in SHELLS {
+            let out = crate::cmd::run(
+                Bin::Docker,
+                &["exec", id, sh, "-c", "exit 0"],
+                CmdOpt { timeout: Duration::from_secs(8), ..Default::default() },
+            ).await?;
+            if out.code == Some(0) {
+                return Ok(ContainerExecCmd {
+                    program,
+                    args: vec![
+                        "exec".into(), "-i".into(), "-t".into(),
+                        id.to_string(), sh.to_string(),
+                    ],
+                    shell: sh.to_string(),
+                });
+            }
+            // `docker exec` 对「容器未运行」与「shell 不存在」都返回非 0：
+            // 保留最后一条 stderr，让用户能分清是"没启动"还是"镜像里没有 shell"。
+            if !out.stderr.trim().is_empty() { last_err = out.stderr.trim().to_string(); }
+        }
+        Err(PanelError::Command {
+            bin: "docker exec".into(),
+            detail: format!(
+                "容器内没有可交互的 shell（已尝试 bash / sh / ash）；若容器已停止请先启动。{}",
+                if last_err.is_empty() { String::new() } else { format!(" 最后一条错误：{last_err}") }
+            ),
+        })
+    }
+
     async fn logs(&self, id: &str, opts: ContainerLogsOpts) -> Result<Vec<ContainerLogLine>> {
         self.ensure_ready()?;
         // 参数注入防线：与 `act` 同源——id 直接进 argv，先校验字符集。

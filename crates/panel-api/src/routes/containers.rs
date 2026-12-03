@@ -32,7 +32,12 @@
 //!   （`name` 另有 `docker rename`，面板未开放）。改这些只能删容器重建——
 //!   这不是面板的取舍，是引擎约束。同理**不支持"取消资源限制"**：
 //!   `docker update --cpus 0` / `--memory 0` 会被守护进程静默忽略。
-//! - **暂未实现**（非安全刻意排除，后续可补）：进入容器 `docker exec`、
+//! - **已提供（交互式）**：**进入容器** `docker exec -i -t <id> <shell>`
+//!   （WS `/api/v1/containers/{id}/exec`，见 `exec_ws`）。权限口径与内置终端一致：
+//!   `SYSTEM_MANAGE` + 二次提权 + 只读拒绝——进容器拿到的是容器内 root，而
+//!   docker socket 本身等价宿主 root，故**不**按 `container.manage` 放行。
+//!   shell 由 provider 探测（bash → sh → ash），PTY 会话与终端页共用同一条管线。
+//! - **暂未实现**（非安全刻意排除，后续可补）：
 //!   网络的创建/删除与容器接入/断开（**只读列举已开放**）、卷的创建/删除
 //!   （**只读列举已开放**；删除卷=数据丢失，且卷数据不可重建）、compose 的
 //!   up/down/restart/logs 等生命周期写操作（**只读列举已开放**，影响面大，
@@ -54,7 +59,10 @@ use axum::{
     http::StatusCode,
     Json,
 };
+use axum::extract::ws::WebSocketUpgrade;
+use axum::response::{IntoResponse, Response};
 use panel_core::{cap_keys, PanelError};
+use crate::routes::terminal::{origin_ok, terminal_session, ConnMeta, SpawnSpec};
 use panel_os::{
     cmd, ComposeAction, ContainerAction, ContainerCreateReq, ContainerProvider, ContainerUpdateReq,
 };
@@ -306,6 +314,102 @@ pub(crate) async fn pull(
         "size": img.size,
         "created": img.created,
     })))
+}
+
+// ─────────────── 交互式进入容器（docker exec） ───────────────
+
+/// 容器 exec 的并发上限。与内置终端的 4 个名额**分开**：两处互不饿死，
+/// 总量仍小（交互式会话每个都占一个 PTY + 一个 docker 子进程）。
+const CONTAINER_EXEC_MAX_SESSIONS: usize = 2;
+static CONTAINER_EXEC_SEM: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(CONTAINER_EXEC_MAX_SESSIONS);
+
+/// `GET /api/v1/containers/{id}/exec`（WebSocket 升级）——在浏览器里进容器。
+///
+/// 协议与内置终端**完全一致**（二进制帧 = PTY 字节，文本帧 = ready/exit/notice
+/// 与 resize），会话循环复用 `terminal::terminal_session`，故尺寸同步、空闲超时、
+/// 进程组回收只有一份实现。
+///
+/// 卫士（全部在升级前判定，失败返回普通 HTTP 错误，前端可读文案）：
+/// 1. `SYSTEM_MANAGE` + 二次提权：进容器 = 容器内 root；docker socket 又等价
+///    宿主 root（`docker run -v /:/host`），所以口径对齐内置终端，**不**用
+///    `container.manage` 放行（operator 有 container.manage）。
+/// 2. 能力位：`terminal.manage`（宿主 PTY/shell 可用）+ `container.manage`（daemon 可达）。
+/// 3. 只读模式拒绝 / 同源校验（WS 带不了 CSRF 头）/ 并发上限。
+/// 4. 容器引用白名单 + 容器内 shell 探测（bash → sh → ash，全无则明确报错）。
+/// 5. 审计 `container.exec`（记容器与 shell；交互式会话无法逐条审计命令）。
+pub async fn exec_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<Shared>,
+    AxPath(id): AxPath<String>,
+    Auth(s): Auth,
+    meta: ConnMeta,
+) -> Response {
+    if let Err(e) = crate::auth::require(&s, perm::SYSTEM_MANAGE) {
+        return e.into_response();
+    }
+    if crate::auth::require_elevated(&s, crate::now_unix()).is_err() {
+        return ApiError::elevation_required().into_response();
+    }
+    let pty_ok = state
+        .capabilities
+        .get(cap_keys::TERMINAL_MANAGE)
+        .map(|c| c.supported)
+        .unwrap_or(false);
+    if !pty_ok {
+        return ApiError::unsupported(cap_keys::TERMINAL_MANAGE).into_response();
+    }
+    if let Err(e) = ensure_supported(&state) {
+        return e.into_response();
+    }
+    if state.read_only {
+        return ApiError::read_only().into_response();
+    }
+    if !origin_ok(&meta.origin, &meta.host) {
+        return ApiError::csrf().into_response();
+    }
+    let permit = match CONTAINER_EXEC_SEM.try_acquire() {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "code": 10006,
+                    "message": "container exec concurrency limit reached"
+                })),
+            )
+                .into_response()
+        }
+    };
+    // 业务层先拦一次非法输入：id 直接进 docker 的 argv（provider 侧还会再校验一次）
+    if !panel_core::rules::is_valid_container_ref(&id) {
+        return ApiError::bad_request(
+            "id",
+            "容器 ID/名称非法（仅允许字母数字与 . _ -，且不得以 - 开头）",
+        )
+        .into_response();
+    }
+    // 探测容器内可用的 shell：全不可用时在**升级前**返回错误，
+    // 而不是让用户看到一个连上就 exit 的黑屏。
+    let cmd = match state.os.containers().exec_cmd(&id).await {
+        Ok(c) => c,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    audit(
+        &state,
+        &s,
+        "container.exec",
+        &format!("{id} ({})", cmd.shell),
+        "ok",
+    )
+    .await;
+    ws.on_upgrade(move |socket| {
+        terminal_session(
+            socket,
+            SpawnSpec::Cmd { program: cmd.program, args: cmd.args, shell: cmd.shell },
+            permit,
+        )
+    })
 }
 
 // ─────────────── 编辑资源限制（docker update） ───────────────
@@ -946,6 +1050,28 @@ mod tests {
         assert!(crate::auth::require(&sess(&[]), perm::CONTAINER_VIEW).is_err());
         // 有 view 但缺 manage → 日志可读（防越权误拒读）
         assert!(crate::auth::require(&sess(&[perm::CONTAINER_VIEW]), perm::CONTAINER_VIEW).is_ok());
+    }
+
+    /// 进容器的权限口径**必须与内置终端一致**：容器内 root + docker socket≈宿主 root，
+    /// 用 `container.manage` 放行等于把宿主 root 交给 operator（该角色有 manage 无 SYSTEM_MANAGE）。
+    ///
+    /// 这是接线守卫，不是行为测试：jsdom/mock 环境下「operator 也能连」不会变红，
+    /// 只有源码断言挡得住「为了省事改成 container.manage」这种退化。
+    #[test]
+    fn exec_gate_uses_system_manage_not_container_manage() {
+        let src = crate::test_support::production_source(include_str!("containers.rs"));
+        let start = src.find("pub async fn exec_ws(").expect("exec_ws 必须存在");
+        let end = src[start..].find("\n}\n").map(|i| start + i).expect("exec_ws 函数体必须闭合");
+        let body = &src[start..end];
+        assert!(body.contains("perm::SYSTEM_MANAGE"), "进容器必须要求 SYSTEM_MANAGE");
+        assert!(
+            !body.contains("perm::CONTAINER_MANAGE"),
+            "不得用 container.manage 放行：operator 持有它，而 docker socket 等价宿主 root"
+        );
+        assert!(body.contains("state.read_only"), "只读模式必须拒绝（容器内可改写宿主挂载目录）");
+        assert!(body.contains("origin_ok"), "WS 升级无法带 CSRF 头，必须做同源校验");
+        assert!(body.contains("is_valid_container_ref"), "容器引用必须过白名单（id 直接进 docker argv）");
+        assert!(body.contains("require_elevated"), "高危入口必须接二次提权门");
     }
 
     #[test]

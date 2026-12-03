@@ -34,7 +34,6 @@ use futures_util::{SinkExt, StreamExt};
 use panel_core::cap_keys;
 use panel_os::cmd::{spawn_pty, Bin, PtyReader};
 use serde_json::{json, Value};
-use std::path::Path;
 use std::time::Duration;
 use tokio::sync::{mpsc, Semaphore, SemaphorePermit};
 use axum::extract::ws::{Message, WebSocket};
@@ -78,7 +77,9 @@ impl FromRequestParts<Shared> for ConnMeta {
 /// 同源校验：Origin 必须严格等于 `https://{host}` 或 `http://{host}`。
 /// 缺失 Origin（非浏览器/非跨站场景）一律拒绝，等价于 `guard_write` 的同源策略，
 /// 只是 WS 升级走 GET 不经 guard_write，故在此显式补上。
-fn origin_ok(origin: &Option<String>, host: &Option<String>) -> bool {
+/// `pub(crate)`：容器 exec 的 WS 升级与内置终端是同一套同源判定，
+/// 各写一份必然漂移（其中一份漏判就是 CSRF 缺口）。
+pub(crate) fn origin_ok(origin: &Option<String>, host: &Option<String>) -> bool {
     let (Some(origin), Some(host)) = (origin, host) else { return false; };
     *origin == format!("https://{host}") || *origin == format!("http://{host}")
 }
@@ -128,17 +129,55 @@ pub async fn ws_handler(
     audit(&state, &auth.0, "terminal.open", shell.as_str(), "ok").await;
 
     // 升级：101 之后进入桥接循环
-    ws.on_upgrade(move |socket| terminal_session(socket, shell, permit))
+    ws.on_upgrade(move |socket| terminal_session(socket, SpawnSpec::Shell(shell), permit))
 }
 
-/// 升级后的双向桥接循环。
-async fn terminal_session(socket: WebSocket, shell: Bin, _permit: SemaphorePermit<'static>) {
+/// 一次 PTY 会话要跑什么。
+///
+/// 宿主终端跑 shell 枚举（`Bin`，路径经白名单解析）；容器 exec 跑
+/// `docker exec -i -t <id> <shell>`（program/argv 已由 `ContainerProvider::exec_cmd`
+/// 校验并探测过 shell）。两者共用同一个桥接循环，尺寸同步 / 空闲超时 /
+/// 并发上限 / 收尾逻辑只有这一份实现。
+pub(crate) enum SpawnSpec {
+    /// 宿主登录 shell（内置 Web 终端）。
+    Shell(Bin),
+    /// 容器内 shell（`docker exec -i -t <id> <shell>`）。
+    Cmd { program: std::path::PathBuf, args: Vec<String>, shell: String },
+}
+
+impl SpawnSpec {
+    fn label(&self) -> &str {
+        match self {
+            SpawnSpec::Shell(b) => b.as_str(),
+            SpawnSpec::Cmd { shell, .. } => shell,
+        }
+    }
+    /// 宿主终端用面板 HOME 作初始目录；容器 exec 的 cwd 在容器内，宿主侧目录无意义。
+    fn cwd(&self) -> Option<std::path::PathBuf> {
+        match self {
+            SpawnSpec::Shell(_) => Some(
+                std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".to_string())),
+            ),
+            SpawnSpec::Cmd { .. } => None,
+        }
+    }
+    fn spawn(&self, cols: u16, rows: u16) -> panel_core::Result<panel_os::cmd::PtySession> {
+        let cwd = self.cwd();
+        match self {
+            SpawnSpec::Shell(b) => spawn_pty(*b, cols, rows, cwd.as_deref()),
+            SpawnSpec::Cmd { program, args, .. } => {
+                let argv: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+                panel_os::cmd::spawn_pty_cmd(program, &argv, cols, rows, cwd.as_deref())
+            }
+        }
+    }
+}
+
+/// 升级后的双向桥接循环（宿主终端与容器 exec 共用）。
+pub(crate) async fn terminal_session(socket: WebSocket, spec: SpawnSpec, _permit: SemaphorePermit<'static>) {
     let (mut sink, mut ws_recv) = socket.split();
 
-    // 终端起始目录取面板进程 HOME（交互体验更自然；spawn_pty 已注入 HOME 环境变量）。
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-
-    let session = match spawn_pty(shell, DEFAULT_COLS, DEFAULT_ROWS, Some(Path::new(&home))) {
+    let session = match spec.spawn(DEFAULT_COLS, DEFAULT_ROWS) {
         Ok(s) => s,
         Err(e) => {
             let _ = send_json(&mut sink, &json!({ "t": "notice", "msg": format!("无法启动终端: {e}") })).await;
@@ -149,7 +188,7 @@ async fn terminal_session(socket: WebSocket, shell: Bin, _permit: SemaphorePermi
     let (reader, mut tx) = session.split();
 
     // 通知前端：终端已就绪（前端据此隐藏"连接中"并聚焦输入框）
-    if !send_json(&mut sink, &json!({ "t": "ready", "shell": shell.as_str() })).await {
+    if !send_json(&mut sink, &json!({ "t": "ready", "shell": spec.label() })).await {
         // PTY 已经起来了（bash 在跑），此路 return 必须显式收尾。
         // PtyTx 的 Drop 会兜底强杀，但这里立刻回收更干净、不必等 drop。
         tx.shutdown().await;

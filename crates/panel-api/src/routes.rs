@@ -365,6 +365,9 @@ pub fn build_router(state: Shared) -> Router {
         // 容器备注（022）：容器不入库，存 container_remarks 引用表；读写不强制 Docker 可达
         .route("/api/v1/containers/{id}/remark", get(containers::get_remark).patch(containers::update_remark))
         .route("/api/v1/containers/{id}/logs", get(containers::logs))
+        // 交互式进入容器（WS）：协议与卫士同内置终端，见 containers::exec_ws 文档；
+        // 权限按 SYSTEM_MANAGE（不是 container.manage）——docker socket 等价宿主 root。
+        .route("/api/v1/containers/{id}/exec", get(containers::exec_ws))
         .route("/api/v1/containers/stats", get(containers::stats))
         // 网络列举（只读）：docker network ls --no-trunc，需 container.view
         .route("/api/v1/containers/networks", get(containers::networks))
@@ -809,7 +812,7 @@ mod tests {
     /// 而普通行为测试（未提权也能重启）在 mock 环境里不会变红。
     #[test]
     fn high_risk_handlers_are_elevation_gated() {
-        let cases: [(&str, &str, usize, &str); 4] = [
+        let cases: [(&str, &str, usize, &str); 5] = [
             (include_str!("routes/system.rs"),
              "crate::auth::require_elevated(&s, crate::now_unix())?;", 3,
              "restart / reboot / upgrade"),
@@ -822,6 +825,11 @@ mod tests {
             (include_str!("routes/terminal.rs"),
              "crate::auth::require_elevated(&auth.0, crate::now_unix()).is_err()", 1,
              "terminal WS 升级"),
+            // 进容器 = 容器内 root，而 docker socket 等价宿主 root：
+            // 与内置终端同口径，漏了这条「管理模式」在这条路径上就形同虚设。
+            (include_str!("routes/containers.rs"),
+             "crate::auth::require_elevated(&s, crate::now_unix()).is_err()", 1,
+             "container exec WS 升级"),
         ];
         for (src, needle, want, who) in cases {
             let prod = crate::test_support::production_source(src);

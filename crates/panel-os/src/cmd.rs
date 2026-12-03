@@ -186,7 +186,9 @@ impl Bin {
     /// 本面板以 root 跑，root 有 `CAP_DAC_OVERRIDE`，只要**任一**执行位存在就能执行；
     /// 而一旦三个执行位全空，root 也会拿到 EACCES（execve 对此不做 DAC 放行）。
     /// 这正是要拦的那一类。用 mode 位判断也与「不执行任何命令」的既有约束一致。
-    fn resolved(self) -> Result<PathBuf> {
+    /// ⚠ `pub(crate)`：OS 适配层（如容器的 `exec_cmd`）需要拿到**已解析的绝对路径**
+    /// 交给 `spawn_pty_cmd`；仍不对 crate 外暴露，路径白名单搜索逻辑保持单一来源。
+    pub(crate) fn resolved(self) -> Result<PathBuf> {
         let name = self.as_str();
         // 只在这些目录中查找，避免 PATH 劫持。**只列 Linux 布局**——本面板
         // 不支持其他平台（见 panel-core 平台枚举注释），留别家的路径只会
@@ -795,8 +797,37 @@ fn open_pty(cols: u16, rows: u16) -> std::io::Result<(i32, std::fs::File)> {
 /// 2. `setsid` + `TIOCSCTTY` 必须在 pre_exec 里做，否则 Ctrl-C/Ctrl-Z（作业控制）
 ///    与 SIGWINCH（窗口尺寸变化）都不会生效——终端会"能打字但按不了 Ctrl-C"。
 pub fn spawn_pty(shell: Bin, cols: u16, rows: u16, cwd: Option<&std::path::Path>) -> Result<PtySession> {
-    use std::os::unix::io::{AsRawFd, FromRawFd};
     let program = shell.resolved()?;
+    spawn_pty_program(&program, &[], shell.as_str(), cols, rows, cwd)
+}
+
+/// 以任意 program + argv 启动交互式 PTY（`argv` 直传，**不经 shell**）。
+///
+/// 用途：`docker exec -i -t <容器> <shell>` 这类「把别的终端程序挂到 PTY 上」的场景。
+/// ⚠ program 与 argv **必须**来自本仓库常量或已校验值——容器 ID 经
+/// `panel_core::rules::is_valid_container_ref`，shell 取自固定白名单（bash/sh/ash）；
+/// 本函数不做任何拼接，调用方也不得把用户输入整串塞进 argv。
+pub fn spawn_pty_cmd(
+    program: &std::path::Path,
+    args: &[&str],
+    cols: u16,
+    rows: u16,
+    cwd: Option<&std::path::Path>,
+) -> Result<PtySession> {
+    let label = program.to_string_lossy().to_string();
+    spawn_pty_program(program, args, &label, cols, rows, cwd)
+}
+
+/// `spawn_pty` / `spawn_pty_cmd` 的共同实现。`bin_label` 只用于错误信息与 SHELL 兜底。
+fn spawn_pty_program(
+    program: &std::path::Path,
+    args: &[&str],
+    bin_label: &str,
+    cols: u16,
+    rows: u16,
+    cwd: Option<&std::path::Path>,
+) -> Result<PtySession> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
 
     let (master, slave) = open_pty(cols, rows)
         .map_err(|e| PanelError::Internal(format!("openpty 失败: {e}")))?;
@@ -806,9 +837,10 @@ pub fn spawn_pty(shell: Bin, cols: u16, rows: u16, cwd: Option<&std::path::Path>
     // `~` 不展开、`cd` 无默认目录，交互体验会明显不对。
     let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
     let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
-    let sh = std::env::var("SHELL").unwrap_or_else(|_| format!("/usr/bin/{}", shell.as_str()));
+    let sh = std::env::var("SHELL").unwrap_or_else(|_| format!("/usr/bin/{bin_label}"));
 
     let mut cmd = Command::new(program);
+    cmd.args(args);
     // 先全部置 null，随后在 pre_exec 里用 dup2 把 slave 抢到 0/1/2
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     cmd.env_clear();
@@ -840,7 +872,7 @@ pub fn spawn_pty(shell: Bin, cols: u16, rows: u16, cwd: Option<&std::path::Path>
     }
 
     let child = cmd.spawn().map_err(|e| PanelError::Command {
-        bin: shell.as_str().into(),
+        bin: bin_label.to_string(),
         detail: format!("pty spawn 失败: {e}"),
     })?;
     // 父进程立刻放开 slave：子进程退出后 master 才会读到 EOF（会话收尾依赖它）
