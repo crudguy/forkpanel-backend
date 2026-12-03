@@ -4115,8 +4115,9 @@ paths:
         `Text` = 控制 JSON（`ready` / `exit` / `notice` / `resize`）。
 
         卫士（升级前判定，失败返回普通 HTTP 错误）：登录 Cookie + `perm::SYSTEM_MANAGE`
-        + 二次提权（管理模式，15 分钟内）+ 能力位 `terminal.manage` 与
-        `container.manage` + 非只读模式 + Origin 同源 + 并发上限（2 个会话）。
+        + 能力位 `terminal.manage` 与 `container.manage` + 非只读模式 + Origin 同源
+        + 并发上限（2 个会话）。**不要求二次提权**（2026-12-03 拍板：进展接口只收 TOTP，
+        未绑 MFA 的账号否则永远进不了容器；与内置终端同口径）。
 
         **权限口径刻意与 `container.manage` 解耦**：进容器拿到的是容器内 root，而
         docker socket 本身等价宿主 root（`docker run -v /:/host`），因此只按
@@ -4130,7 +4131,6 @@ paths:
         '401': { description: 未登录 }
         '403': { description: 权限不足 / 只读模式 / 同源校验失败 }
         '10009': { description: 能力不可用（terminal.manage=false 或 docker daemon 不可达） }
-        '10013': { description: 需要二次提权（管理模式） }
         '30000': { description: 容器内没有可交互 shell（已尝试 bash/sh/ash），或容器未运行 }
         '503': { description: 容器 exec 并发上限（2） }
 

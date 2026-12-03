@@ -812,7 +812,7 @@ mod tests {
     /// 而普通行为测试（未提权也能重启）在 mock 环境里不会变红。
     #[test]
     fn high_risk_handlers_are_elevation_gated() {
-        let cases: [(&str, &str, usize, &str); 5] = [
+        let cases: [(&str, &str, usize, &str); 3] = [
             (include_str!("routes/system.rs"),
              "crate::auth::require_elevated(&s, crate::now_unix())?;", 3,
              "restart / reboot / upgrade"),
@@ -822,20 +822,29 @@ mod tests {
             (include_str!("routes/security.rs"),
              "crate::auth::require_elevated(&s, crate::now_unix())?;", 1,
              "ssh_port_set"),
-            (include_str!("routes/terminal.rs"),
-             "crate::auth::require_elevated(&auth.0, crate::now_unix()).is_err()", 1,
-             "terminal WS 升级"),
-            // 进容器 = 容器内 root，而 docker socket 等价宿主 root：
-            // 与内置终端同口径，漏了这条「管理模式」在这条路径上就形同虚设。
-            (include_str!("routes/containers.rs"),
-             "crate::auth::require_elevated(&s, crate::now_unix()).is_err()", 1,
-             "container exec WS 升级"),
         ];
         for (src, needle, want, who) in cases {
             let prod = crate::test_support::production_source(src);
             let got = prod.matches(needle).count();
             assert_eq!(got, want, "{who}：提权门应恰好 {want} 处，实际 {got} 处");
         }
+        // 反向守卫（2026-12-03 老板拍板）：终端与容器 exec **不再要求**二次提权。
+        // 理由：提权接口只收 TOTP，未绑 MFA 的账号等于永远用不了终端——把最常用的
+        // 运维入口锁在手机后面。现在只留 SYSTEM_MANAGE + 能力位 + 只读拒绝 + 同源。
+        // 这条断言的作用是**防止有人"顺手把提权门加回去"**：加回去终端就又用不了，
+        // 而普通行为测试（mock 环境未提权也能开）不会变红。
+        for (src, who) in [
+            (include_str!("routes/terminal.rs"), "内置终端 WS"),
+            (include_str!("routes/containers.rs"), "容器 exec WS"),
+        ] {
+            let prod = crate::test_support::production_source(src);
+            assert!(
+                !prod.contains("require_elevated("),
+                "{who}：不得再要求二次提权（2026-12-03 拍板）。若确需恢复，请同时改本守卫与\
+                 terminal.rs / containers.rs 的注释，并说明未绑 MFA 的账号怎么开终端。"
+            );
+        }
+
         // needle 运行时拼出来，避免守卫自身源码里的字面量被计入（自匹配恒绿）。
         let src = include_str!("routes.rs");
         let needle = format!(r#".route("/api/v1/auth/elevate", {}(auth::elevate))"#, "post");

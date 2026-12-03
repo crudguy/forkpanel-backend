@@ -95,12 +95,13 @@ pub async fn ws_handler(
     if crate::auth::require(&auth.0, perm::SYSTEM_MANAGE).is_err() {
         return ApiError::forbidden(perm::SYSTEM_MANAGE).into_response();
     }
-    // 1b) 二次提权：终端等价宿主 shell，必须重新验过第二因子（15 分钟内）。
-    // ⚠ 只在升级瞬间判定：长连接会持续到空闲超时，过期后不会被踢——
-    //    这是「提权才能打开」而不是「全程持续校验」，与文档口径一致。
-    if crate::auth::require_elevated(&auth.0, crate::now_unix()).is_err() {
-        return ApiError::elevation_required().into_response();
-    }
+    // 1b) **不再要求二次提权**（2026-12-03 老板拍板）。
+    // 原设计：终端等价宿主 shell，开终端前必须验过第二因子（15 分钟内）。实际后果是
+    // 未绑定 TOTP 的账号**永远用不了终端**（提权接口只收动态口令），而新装面板默认
+    // 没绑——等于把最常用的运维入口锁死在一个需要手机的门后面。
+    // 现在只剩 SYSTEM_MANAGE + 能力位 + 只读拒绝 + 同源 + 并发 + 空闲超时 + 审计。
+    // ⚠ 语义变化要说清：拿到登录会话 = 能开 root shell，抗 session 劫持只剩密码一道。
+    //   重启/关机/升级/公网暴露/SSH 端口仍**保留**提权门（见 routes.rs 守卫）。
     // 2) 能力位：本机必须有可用交互 shell
     if !state.capabilities.get(cap_keys::TERMINAL_MANAGE).map(|c| c.supported).unwrap_or(false) {
         return ApiError::unsupported(cap_keys::TERMINAL_MANAGE).into_response();
