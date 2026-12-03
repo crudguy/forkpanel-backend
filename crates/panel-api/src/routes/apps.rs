@@ -737,13 +737,10 @@ fn validate_env(env: &[(String, String)]) -> ApiResult<Vec<(String, String)>> {
 }
 
 /// 域名：逐个过域名校验器（≥2 级 + 真实 TLD + IPv4 语义）。
+///
+/// **允许为空**：空 = 只跑进程、不建反代站（仅 `127.0.0.1:<端口>` 内网访问）。
+/// 校验只负责「填了的必须合法」，不再替调用方决定「必填」。
 fn validate_domains(domains: &[String]) -> ApiResult<Vec<String>> {
-    if domains.is_empty() {
-        return Err(ApiError::bad_request(
-            "domains",
-            "至少需要一个域名（面板据此自动建反代站点）",
-        ));
-    }
     let mut out = Vec::with_capacity(domains.len());
     for d in domains {
         let dom = panel_core::domain(d.trim())
@@ -781,6 +778,14 @@ fn build_unit(app: &RawApp) -> ApiResult<String> {
         auto_restart: app.auto_restart != 0,
     };
     Ok(render_app_unit(&spec))
+}
+
+/// 是否应为应用下发反代站点：**启用 且 至少一个域名**。
+///
+/// 拆成纯函数是为了让「域名留空 = 不建站」这条语义可单测——它此前埋在
+/// create / patch 两处 if 里，任一处漏判都会静默多建或少建一个站点。
+fn should_apply_site(enabled: bool, domains: &[String]) -> bool {
+    enabled && !domains.is_empty()
 }
 
 /// 建/更新反代站点（`kind=proxy`，上游指向应用端口）。
@@ -907,19 +912,9 @@ pub async fn create(
     check_port(&state, port, 0, &name).await?;
     let env = validate_env(&req.env)?;
     let enabled = req.enabled.unwrap_or(true);
-    // 停用态**仍校验并保存域名**：否则用户「先建后启用」时会发现域名全丢、还得重填。
-    // 真正该跳过校验的场景只有 enabled=true 且传了空域名（那时必报错，因为要建站点）。
-    let domains = if req.domains.is_empty() {
-        if enabled {
-            return Err(ApiError::bad_request(
-                "domains",
-                "至少需要一个域名（面板据此自动建反代站点）",
-            ));
-        }
-        Vec::new()
-    } else {
-        validate_domains(&req.domains)?
-    };
+    // 域名分两档语义：空 = 只跑进程（仅 127.0.0.1:<端口> 内网访问，不建站）；
+    // 非空 = 额外下发一个反代站点。停用态同样保存，便于「先建后启用」不丢配置。
+    let domains = validate_domains(&req.domains)?;
 
     // 先查重：给友好报错（撞唯一索引会变成 500 内部错误）
     if name_exists(&state, &name).await {
@@ -951,7 +946,10 @@ pub async fn create(
             .services()
             .install_unit(&unit_of(&name)?, &unit_text)
             .await?;
-        apply_site(&state, &s, &row).await?;
+        // 域名留空 = 只要进程、不要站点（内网 127.0.0.1:<端口> 访问）。
+        if should_apply_site(enabled, &row.domains) {
+            apply_site(&state, &s, &row).await?;
+        }
     }
 
     row.id = insert_row(&state, &row).await?;
@@ -1022,8 +1020,14 @@ pub async fn patch(
             .services()
             .install_unit(&unit_of(&next.name)?, &unit_text)
             .await?;
-        // 域名/端口变了、或从停用转启用 → 必须重新下发（上游端口可能也变了）
-        if req.domains.is_some() || req.port.is_some() || req.enabled == Some(true) || !was_enabled {
+        if next.domains.is_empty() {
+            // 域名被清空 = 退回「只跑进程、仅内网访问」：撤掉自动建的站点。
+            // 只在本次确实提交了 domains 时才动站点，避免改端口等常规保存误删。
+            if req.domains.is_some() {
+                remove_site(&state, &s, &next).await;
+            }
+        } else if req.domains.is_some() || req.port.is_some() || req.enabled == Some(true) || !was_enabled {
+            // 域名/端口变了、或从停用转启用 → 必须重新下发（上游端口可能也变了）
             apply_site(&state, &s, &next).await?;
         }
     } else {
@@ -1301,6 +1305,59 @@ mod tests {
         assert!(validate_env(&[("A\nB".into(), "1".into())]).is_err());
         assert!(validate_env(&[("A=B".into(), "1".into())]).is_err());
         assert!(validate_env(&[("A".into(), "x\ny".into())]).is_err());
+    }
+
+    /// 「域名留空 = 只跑进程、不建站」的四种组合都要钉死：
+    /// 少判一项就会多建一个空 server_name 站点，或少起一个进程。
+    #[test]
+    fn site_is_only_applied_when_enabled_and_domains_present() {
+        let none: Vec<String> = Vec::new();
+        let some = vec!["blog.example.com".to_string()];
+        assert!(!should_apply_site(false, &none));
+        assert!(!should_apply_site(false, &some), "停用态永不建站");
+        assert!(!should_apply_site(true, &none), "域名留空 = 仅内网访问，不建站");
+        assert!(should_apply_site(true, &some));
+    }
+
+    /// 允许为空 ≠ 放行脏值：空数组合法，填错的域名仍返回 400（field=domains）。
+    #[test]
+    fn empty_domains_allowed_but_invalid_still_rejected() {
+        assert!(validate_domains(&[]).expect("空域名应合法").is_empty());
+        assert!(validate_domains(&["127.0.0.1".into()]).is_ok(), "IPv4 字面量合法");
+        assert!(validate_domains(&["blog.example.com".into()]).is_ok());
+        let err = validate_domains(&["not a domain".into()]).unwrap_err();
+        assert_eq!(
+            err.detail.as_ref().and_then(|d| d.get("field")).and_then(|v| v.as_str()),
+            Some("domains"),
+        );
+    }
+
+    /// 接线守卫：`should_apply_site` 判对了，但没人调用 = 语义没生效。
+    ///
+    /// 用生产段（剔注释 + 剥 cfg(test)）计数，钉住三条真实分支：
+    /// create 只在「启用且有域名」时建站；patch 在域名被清空时撤站。
+    #[test]
+    fn site_apply_and_remove_are_wired_to_the_decision() {
+        let prod = panel_testutil::production_source(include_str!("apps.rs"));
+        assert_eq!(
+            prod.matches("if should_apply_site(enabled, &row.domains) {").count(),
+            1,
+            "create 必须按 should_apply_site 决定是否建站（域名留空不能建站）",
+        );
+        assert_eq!(
+            prod.matches("if next.domains.is_empty() {").count(),
+            1,
+            "patch 必须显式处理「域名被清空」",
+        );
+        assert_eq!(
+            prod.matches("remove_site(&state, &s, &next).await;").count(),
+            1,
+            "域名清空这条路径必须撤下自动建的站点",
+        );
+        assert!(
+            !prod.contains("至少需要一个域名"),
+            "域名已允许留空，不能再有「至少需要一个域名」的拒绝分支",
+        );
     }
 
     #[test]

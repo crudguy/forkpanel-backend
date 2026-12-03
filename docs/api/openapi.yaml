@@ -829,7 +829,7 @@ components:
         env:          { type: array, description: "[[k, v], ...]；键禁含换行与 =" }
         port:         { type: [integer, "null"], description: "留空则用运行时默认端口" }
         auto_restart: { type: [boolean, "null"] }
-        domains:      { type: array, items: { type: string }, description: "启用态必填（据此自动建反代站点）；每项须为≥2 级且顶级域真实存在的域名" }
+        domains:      { type: array, items: { type: string }, description: "留空 = 只跑进程、不建反代站（仅 127.0.0.1:<端口> 本机访问）；非空则据此自动建反代站点。每项须为≥2 级且顶级域真实存在的域名（IPv4 字面量亦放行）" }
         enabled:      { type: [boolean, "null"], description: "缺省 true；false = 只登记不装单元不建站点" }
     AppPatch:
       type: object
@@ -841,7 +841,7 @@ components:
         env:          { type: array }
         port:         { type: integer }
         auto_restart: { type: boolean }
-        domains:      { type: array, items: { type: string } }
+        domains:      { type: array, items: { type: string }, description: "省略 = 沿用现值；传 [] = 撤下自动建的反代站点（退回仅 127.0.0.1:<端口> 内网访问）" }
         enabled:      { type: boolean, description: "切到 false 会撤下反代站点并删除单元文件" }
     SiteWaf:
       type: object
