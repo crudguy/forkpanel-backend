@@ -28,14 +28,17 @@ use crate::{
     routes::{audit, Auth, Shared},
 };
 use axum::{
-    extract::{Path as AxPath, State},
+    extract::{Path as AxPath, Query as AxQuery, State},
     http::StatusCode,
     Json,
 };
 use panel_core::{PanelError, UnitName};
-use panel_os::{app_unit_name, render_app_unit, AppRuntime, AppUnitSpec};
+use panel_os::{
+    app_unit_name, default_exec_with_port, exec_declared_port, render_app_unit,
+    AppRuntime, AppUnitSpec, EntryKind, ListOpt, ServiceState,
+};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use crate::extract::PanelJson;
 
 /// rusqlite 错误 → 面板错误（与 `sites::db_err` 同范式）。
@@ -157,6 +160,135 @@ pub async fn catalog(
         })
         .collect();
     Ok(ok(serde_json::json!({ "runtimes": items })))
+}
+
+/// 从工作目录读取可一键填入的启动命令候选。
+///
+/// 面板不执行这些命令、不安装依赖，只把项目自己的声明/常见产物呈现给用户；
+/// 读包描述文件走文件沙箱与敏感文件黑名单，列目录只取名字与权限位。
+#[derive(Debug, Deserialize)]
+pub struct ScriptHintsQuery {
+    pub workdir: String,
+    /// 运行时 key。缺省保持旧行为（只读 package.json），前端会显式传入。
+    pub runtime: Option<String>,
+    /// 用于把候选命令渲染成当前监听端口（Java/Go 等不需要，Python/PHP 需要）。
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScriptHint {
+    pub name: String,
+    pub command: String,
+}
+
+pub async fn script_hints(
+    State(state): State<Shared>,
+    Auth(s): Auth,
+    AxQuery(q): AxQuery<ScriptHintsQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    // 脚本提示只在编辑表单里用，属**写操作辅助**：只给 service.manage，
+    // 不把项目文件内容泄露给只读角色。
+    crate::auth::require(&s, perm::SERVICE_MANAGE)?;
+    let runtime = match q.runtime.as_deref() {
+        Some(r) => Some(validate_runtime(r)?),
+        None => None,
+    };
+    // 与文件管理器同一套沙箱：绝对路径先落到允许根，再 canonicalize + 前缀断言。
+    let dir = super::files::resolve(&state, &s, &q.workdir)?;
+    let hints = match runtime {
+        Some(AppRuntime::Node) | None => read_package_scripts(&state, &dir).await?,
+        Some(r) => {
+            let entries = state
+                .os
+                .files()
+                .list_dir(&dir, ListOpt { limit: 200, ..Default::default() })
+                .await?;
+            file_hints(r, dir.as_path(), q.port.unwrap_or(r.default_port()), &entries)
+        }
+    };
+    Ok(ok(serde_json::json!({ "scripts": hints })))
+}
+
+/// 读 `package.json` 的 scripts；文件不存在视为「没有可推荐脚本」，不算错误。
+async fn read_package_scripts(state: &Shared, dir: &panel_core::SafePath) -> ApiResult<Vec<ScriptHint>> {
+    let Ok(pkg) = panel_os::paths::resolve_within(Path::new(dir.as_os_str()), "package.json") else {
+        return Ok(Vec::new());
+    };
+    // 显式再过一次敏感文件黑名单：`files().read` 不保证自己拦（读 handler 是在外层拦的）。
+    super::files::ensure_not_sensitive(state, &pkg)?;
+    match state.os.files().read(&pkg, 256 * 1024).await {
+        Ok(b) => parse_script_hints(&b),
+        Err(PanelError::NotFound(_)) => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// 按运行时从目录条目里挑常见启动入口：jar / dll / 可执行文件 / manage.py 等。
+///
+/// 只做「候选」不做结论：命令最终仍由用户确认并可自由编辑。
+fn file_hints(runtime: AppRuntime, dir: &Path, port: u16, entries: &[panel_os::DirEntry]) -> Vec<ScriptHint> {
+    let files: Vec<&panel_os::DirEntry> = entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::File && !e.sensitive)
+        // 含空白的文件名塞进 ExecStart 会被拆成多个参数，候选阶段直接跳过
+        .filter(|e| !e.name.chars().any(char::is_whitespace))
+        .collect();
+    let hint = |name: &str, command: String| ScriptHint { name: name.to_string(), command };
+    let has = |name: &str| files.iter().any(|e| e.name == name);
+    let mut out = Vec::new();
+    match runtime {
+        AppRuntime::Java => {
+            for e in files.iter().filter(|e| e.name.ends_with(".jar")).take(5) {
+                out.push(hint(&e.name, format!("java -jar {}", e.name)));
+            }
+        }
+        AppRuntime::DotNet => {
+            for e in files.iter().filter(|e| e.name.ends_with(".dll")).take(5) {
+                out.push(hint(&e.name, format!("dotnet {}", e.name)));
+            }
+        }
+        AppRuntime::Go | AppRuntime::Rust => {
+            for e in files
+                .iter()
+                .filter(|e| e.mode.is_some_and(|m| m & 0o111 != 0))
+                .take(5)
+            {
+                out.push(hint(&e.name, dir.join(&e.name).display().to_string()));
+            }
+        }
+        AppRuntime::Python => {
+            if has("manage.py") {
+                out.push(hint("manage.py", format!("python manage.py runserver 127.0.0.1:{port}")));
+            }
+            if has("app.py") {
+                out.push(hint("app.py", format!("gunicorn app:app -b 127.0.0.1:{port}")));
+            }
+        }
+        AppRuntime::Php => {
+            if has("artisan") {
+                out.push(hint("artisan", format!("php artisan serve --host=127.0.0.1 --port={port}")));
+            }
+        }
+        AppRuntime::Node | AppRuntime::Custom => {}
+    }
+    out
+}
+
+/// 纯解析：只取 `scripts` 里值为字符串的项，常用启动脚本排前并设上限。
+fn parse_script_hints(bytes: &[u8]) -> ApiResult<Vec<ScriptHint>> {
+    let doc: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| ApiError::bad_request("workdir", "package.json 不是合法 JSON"))?;
+    let mut hints: Vec<ScriptHint> = doc.get("scripts")
+        .and_then(|v| v.as_object())
+        .map(|m| m.iter().filter_map(|(name, cmd)| cmd.as_str().map(|c| ScriptHint {
+            name: name.clone(), command: c.to_string(),
+        })).collect())
+        .unwrap_or_default();
+    hints.sort_by_key(|h| match h.name.as_str() {
+        "start" => 0, "serve" => 1, "dev" => 2, "build" => 3, _ => 4,
+    });
+    hints.truncate(12);
+    Ok(hints)
 }
 
 // ═══════════════════════════ 行映射 ═══════════════════════════
@@ -388,6 +520,24 @@ fn validate_workdir(raw: &str) -> ApiResult<String> {
     Ok(w)
 }
 
+/// 首个 token 是否为 shell 环境变量赋值（`KEY=value`）。
+///
+/// 只认合法的变量名，避免把 `--foo=bar` 这类参数误判成赋值；systemd 的
+/// `ExecStart=` 不展开赋值前缀，见到就必须拒绝而不是替用户猜。
+fn leading_env_assignment(exec: &str) -> Option<&str> {
+    let first = exec.split_whitespace().next()?;
+    let (key, _) = first.split_once('=')?;
+    let mut chars = key.chars();
+    let head = chars.next()?;
+    if !(head.is_ascii_alphabetic() || head == '_') {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(key)
+}
+
 /// 启动命令：非空 + 无换行/控制字符（换行等于往单元文件注入新指令）。
 fn validate_exec(raw: &str) -> ApiResult<String> {
     let e = raw.trim().to_string();
@@ -396,6 +546,14 @@ fn validate_exec(raw: &str) -> ApiResult<String> {
     }
     if e.contains(['\n', '\r', '\0']) {
         return Err(ApiError::bad_request("exec_start", "启动命令含非法控制字符"));
+    }
+    // `PORT=3000 node app.js` 是 shell 写法，systemd 会把 `PORT=3000` 当可执行文件，
+    // 直接 exec 失败。环境变量必须走独立字段（单元里的 Environment=）。
+    if let Some(key) = leading_env_assignment(&e) {
+        return Err(ApiError::bad_request(
+            "exec_start",
+            format!("启动命令里不要写 {key}=… 形式的环境变量赋值，请填到下方「环境变量」字段"),
+        ));
     }
     // systemd 只接受纯命令名或绝对路径；`./app` 这类相对路径会让单元永不启动
     // （bad unit file setting）——提前拦下，别让用户建完才发现 systemd 拒载。
@@ -406,6 +564,39 @@ fn validate_exec(raw: &str) -> ApiResult<String> {
         ));
     }
     Ok(e)
+}
+
+/// 命令里显式写了监听端口时，必须与表单端口一致——反代上游指向后者，
+/// 两者不一致就是 502，且症状要翻日志才看得出来。只认 `-b/--bind/--port/--urls`
+/// 这些监听参数，避免把连接串里的无关端口误判成冲突。
+fn validate_exec_port(exec: &str, port: u16) -> ApiResult<()> {
+    if let Some(declared) = exec_declared_port(exec) {
+        if declared != port {
+            return Err(ApiError::bad_request(
+                "exec_start",
+                format!(
+                    "命令里的监听端口 {declared} 与监听端口字段 {port} 不一致，反代会指向 {port}；请改成一致"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 影响进程本身的字段是否变了。端口只驱动 nginx、`auto_restart` 只改下次启动
+/// 的策略、域名只改站点，都不在此列——不为它们平白重启在线进程。
+fn process_config_changed(cur: &RawApp, next: &RawApp) -> bool {
+    cur.runtime != next.runtime
+        || cur.workdir != next.workdir
+        || cur.exec_start.trim() != next.exec_start.trim()
+        || cur.run_user != next.run_user
+        || cur.env != next.env
+}
+
+/// 进程配置变化后是否要重启：只有启用态、配置真的变了、且实例正在跑时才重启。
+/// 停用态与未启动的实例保持「只登记」语义，不因保存就把服务拉起来。
+fn should_restart_after_process_change(changed: bool, enabled: bool, running: bool) -> bool {
+    changed && enabled && running
 }
 
 /// ELF 架构预检：把「Exec format error」这种要翻日志的玄学，变成创建时就说的原因。
@@ -693,21 +884,24 @@ pub async fn create(
     let name = validate_name(&req.name)?;
     let runtime = validate_runtime(&req.runtime)?;
     let workdir = validate_workdir(&req.workdir)?;
+    // 端口先定：默认命令里写了监听端口时（Python 的 gunicorn）必须按用户实际端口渲染，
+    // 否则反代指向新端口、进程仍听旧端口，得到的是 502 而不是校验错误。
+    let port = validate_port(req.port.unwrap_or(runtime.default_port()))?;
     let exec = match req.exec_start.as_deref().map(str::trim) {
         Some(v) if !v.is_empty() => validate_exec(v)?,
         _ => {
-            let d = runtime.default_exec();
+            let d = default_exec_with_port(runtime, port);
             if d.is_empty() {
                 return Err(ApiError::bad_request(
                     "exec_start",
                     "自定义运行时必须填写启动命令",
                 ));
             }
-            d.to_string()
+            d
         }
     };
+    validate_exec_port(&exec, port)?;
     check_exec_arch(&workdir, &exec)?;
-    let port = validate_port(req.port.unwrap_or(runtime.default_port()))?;
     // 端口冲突要在写库**之前**查：库里已有同名应用会走另一条分支，
     // 但端口冲突与「是否已存在」无关，新建时同样要拦。
     check_port(&state, port, 0, &name).await?;
@@ -803,6 +997,9 @@ pub async fn patch(
     if let Some(d) = req.domains.as_ref() {
         next.domains = validate_domains(d)?;
     }
+    // 端口与命令里的显式监听端口必须一致——两者都由 PATCH 提交，只改其中一个
+    // 就会让反代指向错误端口；历史数据不一致时，任何一次保存也会把问题暴露出来。
+    validate_exec_port(&next.exec_start, next.port as u16)?;
     // 架构预检放在**所有字段合并之后**：改的可能是 workdir、也可能是 exec_start，
     // 只在「exec 变化」时查会漏掉「换到另一个目录里的同架构错产物」。
     if req.exec_start.is_some() || req.workdir.is_some() {
@@ -843,9 +1040,28 @@ pub async fn patch(
         //   真正删除应用走 DELETE，那里会连站点一起撤。
     }
 
+    // 只写单元 + daemon-reload 不会改变**运行中进程**的配置——用户改完命令 / 运行目录 /
+    // 环境变量 / 运行用户后必须能立刻生效。未运行的应用保持「只登记」语义，不因为保存
+    // 就去启动它。
+    let process_changed = process_config_changed(&cur, &next);
     update_row(&state, id, &next).await?;
+    let mut restarted = false;
+    if process_changed && new_enabled {
+        let unit = unit_of(&next.name)?;
+        let running = matches!(
+            state.os.services().status(&unit).await,
+            Ok(ServiceState::Active | ServiceState::Activating),
+        );
+        if should_restart_after_process_change(process_changed, new_enabled, running) {
+            state.os.services().restart(&unit).await?;
+            restarted = true;
+        }
+    }
     audit(&state, &s, "app.patch", &next.name, "ok").await;
-    Ok(ok(row_to_out(&next, resolve_state(&state, &next.name).await)))
+    let mut body = serde_json::to_value(row_to_out(&next, resolve_state(&state, &next.name).await))
+        .map_err(|e| ApiError::from(PanelError::Io(format!("serialize app: {e}"))))?;
+    body["restarted"] = serde_json::json!(restarted);
+    Ok(ok(body))
 }
 
 pub async fn delete(
@@ -1068,6 +1284,15 @@ mod tests {
         assert!(validate_exec("").is_err());
         assert!(validate_exec("node\n[Install]").is_err());
         assert!(validate_exec(" node server.js ").is_ok());
+        // shell 赋值前缀不是 systemd 可执行文件：拦下并指向环境变量字段
+        let err = validate_exec("PORT=3000 node server.js").unwrap_err();
+        assert_eq!(
+            err.detail.as_ref().and_then(|d| d.get("field")).and_then(|v| v.as_str()),
+            Some("exec_start"),
+        );
+        // 参数里的等号不能被当成赋值
+        assert!(validate_exec("node server.js --port=3000").is_ok());
+        assert!(validate_exec("java -Dserver.port=8080 -jar app.jar").is_ok());
     }
 
     #[test]
@@ -1155,6 +1380,120 @@ mod tests {
         // validate_exec 也必须拦住（面板侧的第一道门）
         assert!(validate_exec("./app").is_err());
         assert!(validate_exec("app").is_ok());
+        assert!(validate_exec("~/app").is_err(), "systemd 不展开 ~，必须拦在入口");
+    }
+
+    #[test]
+    fn exec_port_must_match_listen_field() {
+        assert!(validate_exec_port("gunicorn app:app -b 127.0.0.1:8000", 8000).is_ok());
+        let err = validate_exec_port("gunicorn app:app -b 127.0.0.1:8000", 9000).unwrap_err();
+        assert_eq!(
+            err.detail.as_ref().and_then(|d| d.get("field")).and_then(|v| v.as_str()),
+            Some("exec_start"),
+        );
+        assert!(validate_exec_port("node server.js", 3000).is_ok());
+        assert!(validate_exec_port("node server.js --port 3000", 3000).is_ok());
+        assert!(validate_exec_port("node server.js --port 3000", 4000).is_err());
+    }
+
+    #[test]
+    fn shell_command_reaches_systemd_unit() {
+        let mut raw = raw_app_for_test();
+        raw.exec_start = "git pull && pnpm start".into();
+        let unit = build_unit(&raw).unwrap();
+        assert!(unit.contains("ExecStart=/bin/sh -c 'git pull && pnpm start'"), "{unit}");
+    }
+
+    #[test]
+    fn restart_only_for_changed_process_config_on_running_enabled_app() {
+        assert!(should_restart_after_process_change(true, true, true));
+        assert!(!should_restart_after_process_change(false, true, true));
+        assert!(!should_restart_after_process_change(true, false, true));
+        assert!(!should_restart_after_process_change(true, true, false));
+    }
+
+    #[test]
+    fn process_change_ignores_port_and_domains_but_sees_runtime_env_and_user() {
+        let base = raw_app_for_test();
+        assert!(!process_config_changed(&base, &base));
+
+        // 只改端口 / 域名 / 自动重启：不重启进程
+        let mut port_only = base.clone();
+        port_only.port = 9090;
+        assert!(!process_config_changed(&base, &port_only));
+        let mut domain_only = base.clone();
+        domain_only.domains = vec!["new.example.com".into()];
+        assert!(!process_config_changed(&base, &domain_only));
+        let mut restart_policy = base.clone();
+        restart_policy.auto_restart = 0;
+        assert!(!process_config_changed(&base, &restart_policy));
+
+        // 改命令 / 运行目录 / 运行时 / 环境变量 / 运行用户：必须重启
+        let cases: [fn(&mut RawApp); 5] = [
+            |a| a.exec_start = "app --prod".into(),
+            |a| a.workdir = "/opt/blog2".into(),
+            |a| a.runtime = "node".into(),
+            |a| a.env = vec![("PORT".into(), "8080".into())],
+            |a| a.run_user = Some("www-data".into()),
+        ];
+        for mutate in cases {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            assert!(process_config_changed(&base, &changed));
+        }
+    }
+
+    #[test]
+    fn package_json_scripts_are_parsed_and_prefer_start() {
+        let raw = br#"{"name":"x","scripts":{"dev":"vite","build":"vite build","start":"node dist/main.js","x":42}}"#;
+        let hints = parse_script_hints(raw).unwrap();
+        assert_eq!(hints.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["start", "dev", "build"]);
+        assert_eq!(hints[0].command, "node dist/main.js");
+        assert!(parse_script_hints(br#"{"scripts":{}}"#).unwrap().is_empty());
+        assert!(parse_script_hints(b"not json").is_err());
+    }
+
+    #[test]
+    fn file_hints_pick_common_artifacts_per_runtime() {
+        let entry = |name: &str, mode: Option<u32>, sensitive: bool| panel_os::DirEntry {
+            name: name.into(), kind: EntryKind::File, size: 1, mode,
+            owner: None, modified_unix: 0, link_target: None, sensitive,
+        };
+        let dir = Path::new("/opt/app");
+
+        let java = file_hints(AppRuntime::Java, dir, 8081, &[
+            entry("app.jar", Some(0o644), false),
+            entry("README.md", Some(0o644), false),
+        ]);
+        assert_eq!(java.len(), 1);
+        assert_eq!(java[0].command, "java -jar app.jar");
+
+        let dotnet = file_hints(AppRuntime::DotNet, dir, 5000, &[entry("App.dll", Some(0o644), false)]);
+        assert_eq!(dotnet[0].command, "dotnet App.dll");
+
+        let go = file_hints(AppRuntime::Go, dir, 8080, &[
+            entry("server", Some(0o755), false),
+            entry("config.yaml", Some(0o644), false),
+            entry("bad name", Some(0o755), false),
+            entry("secret-bin", Some(0o755), true),
+        ]);
+        assert_eq!(go.len(), 1, "只应推荐可执行且非敏感、无空格的文件: {go:?}");
+        assert_eq!(go[0].command, "/opt/app/server");
+
+        let py = file_hints(AppRuntime::Python, dir, 9000, &[
+            entry("manage.py", Some(0o644), false),
+            entry("app.py", Some(0o644), false),
+        ]);
+        assert_eq!(py.len(), 2);
+        assert!(py[0].command.contains("127.0.0.1:9000"));
+        assert!(py[1].command.contains("127.0.0.1:9000"));
+
+        let php = file_hints(AppRuntime::Php, dir, 9100, &[entry("artisan", Some(0o755), false)]);
+        assert_eq!(php[0].command, "php artisan serve --host=127.0.0.1 --port=9100");
+
+        // Node 走 package.json，不在文件候选里重复造一份
+        assert!(file_hints(AppRuntime::Node, dir, 3000, &[entry("app.jar", Some(0o644), false)]).is_empty());
+        assert!(file_hints(AppRuntime::Custom, dir, 3000, &[entry("run.sh", Some(0o755), false)]).is_empty());
     }
 
     #[test]

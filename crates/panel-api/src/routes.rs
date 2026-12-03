@@ -173,6 +173,7 @@ pub fn build_router(state: Shared) -> Router {
         .route("/api/v1/sites/{id}/remark", patch(sites::update_remark))
         .route("/api/v1/apps", get(apps::list).post(apps::create))
         .route("/api/v1/apps/catalog", get(apps::catalog))
+        .route("/api/v1/apps/script-hints", get(apps::script_hints))
         .route(
             "/api/v1/apps/{id}",
             get(apps::get).patch(apps::patch).delete(apps::delete),

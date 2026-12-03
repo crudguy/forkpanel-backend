@@ -1140,7 +1140,8 @@ pub struct AppUnitSpec {
     pub description: String,
     /// 工作目录（`WorkingDirectory=`）；必须是已存在的绝对路径，否则 systemd 以 CHDIR 失败
     pub workdir: PathBuf,
-    /// 启动命令（`ExecStart=`）。面板**不解析**它——语义完全交由 systemd
+    /// 启动命令（`ExecStart=`）。面板不解析命令语义，只按是否含 shell 元字符
+    /// 决定是否包一层 `/bin/sh -c`（systemd 自身不解释 `&&` / 管道 / 重定向）
     pub exec_start: String,
     /// 运行用户（`User=` / `Group=`）；`None` = 以 root 运行
     pub run_user: Option<String>,
@@ -1194,11 +1195,85 @@ pub fn exec_start_is_valid(cmd: &str) -> bool {
     // 首个 token 之前的部分即「程序名」；含空格时按 shell 词法粗切（systemd 语义更严格，
     // 但足以拦住「以 ./ 开头的相对路径」这一实际踩到的坑）。
     let first = c.split_whitespace().next().unwrap_or("");
-    if first.starts_with('/') || first.starts_with('~') {
+    // `~` 看似绝对路径，但 systemd 不展开波浪号（实测 verify 报 fatal：
+    // Neither a valid executable name nor an absolute path），必须与 ./ 一样拒绝。
+    if first.starts_with('/') {
         return true;
     }
     // 相对路径（含 ./ ../）一律不合法
     !first.contains('/')
+}
+
+/// 默认命令按**实际监听端口**渲染：只在默认命令里确实写了 `:<默认端口>` 时替换
+/// （当前只有 Python 的 gunicorn 默认值带端口）。端口与命令分离会让反代指向新端口、
+/// 进程却仍监听旧端口，因此创建时必须按用户选的端口生成命令。
+pub fn default_exec_with_port(runtime: AppRuntime, port: u16) -> String {
+    let base = runtime.default_exec();
+    let dp = runtime.default_port();
+    if dp == 0 || port == 0 || port == dp {
+        return base.to_string();
+    }
+    let needle = format!(":{dp}");
+    if base.contains(&needle) {
+        base.replace(&needle, &format!(":{port}"))
+    } else {
+        base.to_string()
+    }
+}
+
+/// 从命令里读出**显式声明的监听端口**。只认监听参数，避免把
+/// `DATABASE_URL=…:5432` 这类无关端口误判成冲突。
+///
+/// 同时认 `--flag value` 与 `--flag=value` 两种写法：用户从同类面板/官方示例
+/// 复制命令时两种都会出现，只认空格分隔会让端口一致性校验静默漏掉一半。
+pub fn exec_declared_port(exec: &str) -> Option<u16> {
+    let port = |v: &str| -> Option<u16> {
+        let v = v.trim_matches(|c| c == '\'' || c == '"');
+        let p = v.rsplit(':').next().unwrap_or("");
+        p.parse::<u16>().ok().filter(|n| *n > 0)
+    };
+    let toks: Vec<&str> = exec.split_whitespace().collect();
+    for (i, tok) in toks.iter().enumerate() {
+        let (flag, inline) = match tok.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (*tok, None),
+        };
+        match flag {
+            "-b" | "--bind" | "--urls" | "-p" | "--port" => {
+                if let Some(p) = inline.and_then(port) {
+                    return Some(p);
+                }
+                // `-p` 之类的短选项可能后面跟的是另一个选项；解析失败就继续找。
+                if let Some(p) = toks.get(i + 1).and_then(|v| port(v)) {
+                    return Some(p);
+                }
+            }
+            // Spring Boot 的两种常见写法。
+            "-Dserver.port" | "--server.port" => {
+                if let Some(p) = inline.and_then(port) {
+                    return Some(p);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// systemd 的 `ExecStart` **不是 shell**：`&&`、管道、重定向都会被当成普通参数。
+/// 只在命令含 shell 元字符时包一层 `/bin/sh -c`，默认值（如 `node server.js`）保持原样，
+/// 不给正常命令平白多一层进程。单引号按 shell 规则转义，避免把用户命令截断。
+pub fn exec_for_unit(exec: &str) -> String {
+    let c = exec.trim();
+    let needs_shell = c.chars().any(|ch| matches!(
+        ch, '&' | '|' | '>' | '<' | ';' | '$' | '`' | '\\' | '\'' | '"'
+            | '*' | '?' | '(' | ')' | '{' | '}' | '[' | ']'
+    ));
+    if needs_shell {
+        format!("/bin/sh -c '{}'", c.replace('\'', "'\\''")) // ci-allow-layering[2]: 应用启动命令与 cron 同类，用户定义的 ExecStart 本就是 root 任意命令；systemd 不解释 &&，需显式 shell 才支持串联写法
+    } else {
+        c.to_string()
+    }
 }
 
 pub fn render_app_unit(spec: &AppUnitSpec) -> String {
@@ -1213,7 +1288,7 @@ pub fn render_app_unit(spec: &AppUnitSpec) -> String {
     out.push_str("[Service]\n");
     out.push_str("Type=simple\n");
     out.push_str(&format!("WorkingDirectory={}\n", sd_pct(&spec.workdir.display().to_string())));
-    out.push_str(&format!("ExecStart={}\n", sd_pct(&spec.exec_start)));
+    out.push_str(&format!("ExecStart={}\n", sd_pct(&exec_for_unit(&spec.exec_start))));
     if let Some(u) = &spec.run_user {
         out.push_str(&format!("User={u}\n"));
         out.push_str(&format!("Group={u}\n"));
@@ -2594,6 +2669,59 @@ mod tests {
         assert_eq!(AppRuntime::from_key(""), None);
         // ⚠ runtime_pkg 的字符串必须存在于后端 ALLOWED_PACKAGES —— 该约束跨 crate
         //   （panel-os 不依赖 panel-api），故由 ci/check-pkg-whitelist.sh 的 [E] 项把守。
+    }
+
+    #[test]
+    fn exec_start_rejects_tilde_and_relative_paths() {
+        // systemd 不展开 ~（实测 verify 报 fatal，单元永不启动），不能跟绝对路径一档
+        assert!(!exec_start_is_valid("~/app"));
+        assert!(!exec_start_is_valid("./app"));
+        assert!(!exec_start_is_valid("../app"));
+        assert!(exec_start_is_valid("/opt/app/server"));
+        assert!(exec_start_is_valid("node server.js"));
+    }
+
+    #[test]
+    fn default_exec_follows_selected_port() {
+        assert_eq!(
+            default_exec_with_port(AppRuntime::Python, 9000),
+            "gunicorn app:app -b 127.0.0.1:9000",
+        );
+        // 默认命令里没写端口的运行时不被塞无意义内容
+        assert_eq!(default_exec_with_port(AppRuntime::Node, 9000), "node server.js");
+        assert_eq!(default_exec_with_port(AppRuntime::Python, 8000), "gunicorn app:app -b 127.0.0.1:8000");
+        assert_eq!(default_exec_with_port(AppRuntime::Custom, 3000), "");
+    }
+
+    #[test]
+    fn declared_port_reads_only_listen_flags() {
+        assert_eq!(exec_declared_port("gunicorn app:app -b 127.0.0.1:8000"), Some(8000));
+        assert_eq!(exec_declared_port("node server.js --port 3000"), Some(3000));
+        assert_eq!(exec_declared_port("dotnet App.dll --urls http://0.0.0.0:5000"), Some(5000));
+        // `--flag=value` 与短选项同样要认：官方示例两种写法都有
+        assert_eq!(exec_declared_port("node server.js --port=3100"), Some(3100));
+        assert_eq!(exec_declared_port("gunicorn app:app --bind=127.0.0.1:8100"), Some(8100));
+        assert_eq!(exec_declared_port("dotnet App.dll --urls=http://0.0.0.0:5100"), Some(5100));
+        assert_eq!(exec_declared_port("uvicorn app:app -p 8200"), Some(8200));
+        assert_eq!(exec_declared_port("java -Dserver.port=8082 -jar app.jar"), Some(8082));
+        assert_eq!(exec_declared_port("java -jar app.jar --server.port=8083"), Some(8083));
+        // 无关端口不得误判成冲突
+        assert_eq!(exec_declared_port("java -jar app.jar"), None);
+        assert_eq!(exec_declared_port("env DATABASE_URL=postgres://db:5432/app node server.js"), None);
+        assert_eq!(exec_declared_port("node server.js --max-requests 1000"), None);
+    }
+
+    #[test]
+    fn shell_command_is_wrapped_for_systemd() {
+        // 默认命令保持原样：不给正常命令平白多一层 sh
+        assert_eq!(exec_for_unit("node server.js"), "node server.js");
+        assert_eq!(exec_for_unit("gunicorn app:app -b 127.0.0.1:8000"), "gunicorn app:app -b 127.0.0.1:8000");
+        assert_eq!(
+            exec_for_unit("git pull && pnpm build && pnpm start"),
+            "/bin/sh -c 'git pull && pnpm build && pnpm start'",
+        );
+        // 单引号必须转义，否则用户命令被截断
+        assert_eq!(exec_for_unit("sh -c 'echo hi'"), "/bin/sh -c 'sh -c '\\''echo hi'\\'''");
     }
 
     /// 选型说明必须能区分各个运行时——不能 8 个变体共用一句万能话。

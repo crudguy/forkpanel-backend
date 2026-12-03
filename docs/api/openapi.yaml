@@ -804,6 +804,7 @@ components:
         created_at:    { type: integer }
         unit:          { type: string, description: "systemd 单元名（panel-app-<name>.service），可拿去日志页看输出" }
         state:         { type: [string, "null"], description: "systemd 状态；探测失败为 null（不因此让整页失败）" }
+        restarted:     { type: boolean, description: "仅 PATCH 响应：本次保存是否重启了运行中的实例（命令/目录/环境变量/运行用户有变化时）" }
     AppRuntimeInfo:
       type: object
       properties:
@@ -2843,6 +2844,22 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Envelope', properties: { data: { type: object, properties: { runtimes: { type: array, items: { $ref: '#/components/schemas/AppRuntimeInfo' } } } } } }
+  /api/v1/apps/script-hints:
+    get:
+      operationId: get_apps_script_hints
+      tags: [apps]
+      summary: 读取工作目录的启动命令候选（Node 读 package.json scripts，其余按常见产物），供快捷填充（面板不执行）
+      security: [cookieAuth, csrfHeader]
+      parameters:
+        - { name: workdir, in: query, required: true, schema: { type: string }, description: 已存在的绝对路径，走文件沙箱校验 }
+        - { name: runtime, in: query, required: false, schema: { type: string }, description: 运行时 key；缺省按 Node/package.json 兼容旧调用 }
+        - { name: port, in: query, required: false, schema: { type: integer }, description: 用于渲染候选命令里的监听端口（Python/PHP） }
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Envelope', properties: { data: { type: object, properties: { scripts: { type: array, items: { type: object, properties: { name: { type: string }, command: { type: string } } } } } } } }
   /api/v1/apps/{id}:
     get:
       operationId: get_apps_id
@@ -2859,7 +2876,7 @@ paths:
     patch:
       operationId: patch_apps_id
       tags: [apps]
-      summary: 更新应用（enabled 切到 false 时撤下站点并删除单元文件）
+      summary: 更新应用（enabled 切到 false 时撤下站点并删除单元文件；启动命令变化会重启运行中的实例）
       security: [cookieAuth, csrfHeader]
       parameters: [{ name: id, in: path, required: true, schema: { type: integer } }]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/AppPatch' } } } }
