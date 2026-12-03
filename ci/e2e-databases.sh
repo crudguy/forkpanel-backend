@@ -204,6 +204,17 @@ r=$(post /db/test-connection '{}')
 chk "自检：缺引擎 → 10001" "$(echo "$r" | jcode)" "10001"
 chk "自检：缺引擎错误落在 engine 字段" "$(echo "$r" | python3 -c 'import sys,json;print((json.load(sys.stdin).get("detail") or {}).get("field"))')" "engine"
 
+# 不可达的远端：ok=false，且原因**以中文判据打头**（这串会被前端原样塞进
+# toast / 弹窗错误条，前缀错位等于没做归类；也不许带内部包装 `command failed [bin]:`）。
+# 两种环境都通过：客户端在位 → 「无法建立连接…」；缺失 → 「本机缺少…」。
+r=$(post /db/test-connection '{"engine":"postgres","host":"127.0.0.1","port":1,"user":"postgres","default_db":"postgres"}')
+chk "自检（不可达远端）ok=false" "$(echo "$r" | python3 -c 'import sys,json;print(str(json.load(sys.stdin)["data"].get("ok")).lower())')" "false"
+chk "自检失败原因以中文判据打头" "$(echo "$r" | python3 -c 'import sys,json
+e = (json.load(sys.stdin).get("data") or {}).get("error") or ""
+lead = e.split("：",1)[0].split("（",1)[0]
+ok = bool(e) and any("\u4e00" <= ch <= "\u9fff" for ch in lead) and not e.startswith("command failed")
+print("yes" if ok else "bad:"+e[:80])')" "yes"
+
 say "=== 5. 连接生命周期（改名 / 改名撞车 409 / 备注 / 删除）==="
 r=$(patch_cmd /db/connections/$ID_A "$(python3 -c 'import json,sys;print(json.dumps({"name":sys.argv[1]}))' "${NAME_A}_renamed")")
 chk "PATCH 改名 code=0" "$(echo "$r" | jcode)" "0"

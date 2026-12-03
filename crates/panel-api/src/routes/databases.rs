@@ -444,6 +444,65 @@ fn merge_test_target(
     })
 }
 
+/// 把外部客户端的英文 stderr 归类成一句中文判据。
+///
+/// 为什么必须归类：这句话要直接展示给用户（按钮 title / toast / 弹窗错误条），而
+/// `psql: error: connection to server at "10.0.0.5", port 5432 failed: Connection refused`
+/// 对不熟悉这些客户端的人只是一串噪声——他真正要知道的是「口令错、库不存在，
+/// 还是根本连不上」。
+///
+/// 判据用 stderr 关键词而不是退出码：同一引擎的不同失败（认证 / 端口 / 库不存在）
+/// 退出码相同，只有文案能区分。匹配一律小写化后 `contains`；宁可落到「连接失败」
+/// 也不猜——归错类比归不了更误导。
+fn classify_ping_failure(detail: &str) -> &'static str {
+    let d = detail.to_ascii_lowercase();
+    let has = |keys: &[&str]| keys.iter().any(|k| d.contains(k));
+    if has(&[
+        "authentication failed", "password authentication", "access denied",
+        "login failed", "invalid username/password", "wrongpass", "noauth",
+        "no password supplied", "authentication required", "ora-01017",
+    ]) {
+        "认证失败（账号或口令不正确）"
+    } else if has(&["does not exist", "unknown database", "ora-12514", "ora-12154"]) {
+        "目标库不存在或服务名无效"
+    } else if has(&[
+        "connection refused", "could not connect", "can't connect",
+        "no connection could be made", "econnrefused", "unable to connect",
+    ]) {
+        "无法建立连接（目标端口拒绝或未监听）"
+    } else if has(&[
+        "could not translate host name", "name or service not known",
+        "temporary failure in name resolution", "getaddrinfo", "nodename nor servname",
+    ]) {
+        "主机名无法解析"
+    } else if has(&["timed out", "timeout", "time out"]) {
+        "连接超时（网络不通或被防火墙拦截）"
+    } else {
+        "连接失败"
+    }
+}
+
+/// 自检失败 → 给用户的一句话：`中文判据：脱敏后的原文摘要`。
+///
+/// 原文**保留**（截断 300 字）而不是只给归类：关键词归类会猜错（客户端改文案、
+/// 非英文 locale 等），原文是唯一能复查的证据。`command failed [psql]: ` 这层
+/// 我方错误包装要剥掉——它对用户没有意义，还会把真正的那句挤到后面。
+fn ping_failure_text(e: &PanelError) -> String {
+    let (label, raw): (&str, String) = match e {
+        // Unsupported 的原因是我们自己写的中文，直接用
+        PanelError::Unsupported(_) => return "本机缺少该引擎所需的客户端工具".to_string(),
+        PanelError::Command { detail, .. } => (classify_ping_failure(detail), detail.clone()),
+        PanelError::Timeout(_) => ("连接超时（网络不通或被防火墙拦截）", String::new()),
+        other => ("连接失败", other.to_string()),
+    };
+    let raw = panel_core::sanitize::external_output(&raw, &[], 300);
+    if raw.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label}：{raw}")
+    }
+}
+
 /// 测试连通性：真的连一次目标库。
 ///
 /// # 为什么这是独立端点而不是「点备份看报错」
@@ -511,8 +570,8 @@ pub async fn test_connection(
             })))
         }
         Err(e) => {
-            // 外部命令的 stderr 过统一脱敏 + 限长：1200 字足够说清"认证失败/端口拒绝"
-            let msg = panel_core::sanitize::external_output(&e.to_string(), &[], 1200);
+            // 中文判据 + 脱敏原文（分类见 classify_ping_failure）
+            let msg = ping_failure_text(&e);
             audit(&state, &s, "db.test", &target_desc, "fail").await;
             Ok(ok(serde_json::json!({
                 "ok": false,
@@ -1904,6 +1963,77 @@ mod tests {
         let (field, reason) = merge_test_target(None, &r, None).unwrap_err();
         assert_eq!(field, "engine");
         assert!(reason.contains("db2"), "错误里要带上用户填的引擎名：{reason}");
+    }
+
+    // ─────────────── 连通性自检：失败原因归类 ───────────────
+    //
+    // 夹具用**各客户端真实 stderr 原文**（含引号、大小写混排、ERROR 编号），
+    // 不是编造的 "connection error"：归类是按关键词匹配的，编造样本会恰好
+    // 命中而真实文案命不中——那正是这类功能上线后「永远显示连接失败」的来源。
+
+    #[test]
+    fn ping_failure_classifies_real_client_output() {
+        // (样本, 期望判据的前缀)
+        let cases: [(&str, &str); 9] = [
+            (r#"psql: error: connection to server at "127.0.0.1", port 5432 failed: Connection refused
+	Is the server running on that host and accepting TCP/IP connections?"#, "无法建立连接"),
+            (r#"psql: error: connection to server at "10.0.0.5", port 5432 failed: FATAL:  password authentication failed for user "app""#, "认证失败"),
+            ("ERROR 1045 (28000): Access denied for user 'app'@'localhost' (using password: YES)", "认证失败"),
+            ("ERROR 1049 (42000): Unknown database 'shop'", "目标库不存在"),
+            ("Login failed for user 'sa'.", "认证失败"),
+            ("WRONGPASS invalid username-password pair or user is disabled.", "认证失败"),
+            ("Could not connect to Redis at 127.0.0.1:6379: Connection refused", "无法建立连接"),
+            (r#"psql: error: could not translate host name "db.internal" to address: Name or service not known"#, "主机名无法解析"),
+            ("some unexpected client output", "连接失败"),
+        ];
+        for (raw, want) in cases {
+            let got = classify_ping_failure(raw);
+            assert!(got.starts_with(want), "样本 {raw:?} 应归为「{want}」，实际「{got}」");
+        }
+    }
+
+    /// 归一化的关键：**中文判据在前、明细在后**，且不带我方的 `command failed [bin]:`
+    /// 包装。前端把这条串直接塞进 toast / 弹窗错误条，前缀错位会让用户先读到
+    /// 一串英文（等于没做归类）。
+    #[test]
+    fn ping_failure_text_leads_with_chinese_verdict() {
+        let e = panel_core::PanelError::Command {
+            bin: "psql".into(),
+            detail: r#"psql: error: connection to server at "10.0.0.5", port 5432 failed: FATAL:  password authentication failed for user "app""#.into(),
+        };
+        let s = ping_failure_text(&e);
+        assert!(s.starts_with("认证失败"), "中文判据必须打头，实际：{s}");
+        assert!(!s.contains("command failed"), "不该把内部错误包装的文案带给用户：{s}");
+        // 原文保留（可复查），且只保留一次
+        assert!(s.contains("password authentication failed"), "原文摘要要保留：{s}");
+        assert_eq!(s.matches("认证失败").count(), 1);
+    }
+
+    /// 客户端缺失时说「缺工具」，不是「连不上」——两者的处理动作完全不同。
+    #[test]
+    fn ping_failure_text_reports_missing_client() {
+        let e = panel_core::PanelError::Unsupported("dbms.ping: no psql");
+        assert_eq!(ping_failure_text(&e), "本机缺少该引擎所需的客户端工具");
+    }
+
+    /// 超长 stderr 必须截断：一次性把几千字塞进 toast 会遮住整个页面，
+    /// 且原文里的重复堆栈没有任何额外信息。
+    #[test]
+    fn ping_failure_text_bounds_the_raw_detail() {
+        let e = panel_core::PanelError::Command {
+            bin: "mysql".into(),
+            detail: format!("Access denied for user 'app' {}", "x".repeat(5000)),
+        };
+        let s = ping_failure_text(&e);
+        assert!(s.starts_with("认证失败"), "前缀不能被截断吃掉：{s}");
+        assert!(s.chars().count() <= 400, "总长应收敛到 ~300 字，实际 {} 字", s.chars().count());
+    }
+
+    /// detail 为空时不能出现悬空冒号（`连接失败：`）。
+    #[test]
+    fn ping_failure_text_has_no_dangling_colon() {
+        let e = panel_core::PanelError::Command { bin: "psql".into(), detail: String::new() };
+        assert_eq!(ping_failure_text(&e), "连接失败");
     }
 
     #[test]
