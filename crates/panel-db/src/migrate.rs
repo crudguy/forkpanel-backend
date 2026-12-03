@@ -73,10 +73,12 @@ const MIGRATIONS: &[(u32, &str)] = &[
     // 042：用户级界面偏好——跨浏览器/设备同步显示时区；NOT NULL 的 updated_at
     // 让「这条偏好什么时候改的」可查（不写审计：它是高频、非安全相关的显示设置）
     (42, include_str!("../../../migrations/042_user_preferences.sql")),
+    // 043：概览「需要关注」的忽略记录——只影响提示显隐，带到期时间与内容指纹
+    (43, include_str!("../../../migrations/043_todo_ignores.sql")),
 ];
 
 /// 当前 schema 版本
-pub const LATEST: u32 = 42;
+pub const LATEST: u32 = 43;
 
 pub fn apply(conn: &mut Connection) -> Result<u32> {
     conn.execute_batch(

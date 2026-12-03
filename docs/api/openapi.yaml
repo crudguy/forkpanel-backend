@@ -570,15 +570,32 @@ components:
     # ───────────── 用户级界面偏好（042） ─────────────
     UserPreferences:
       type: object
-      description: 用户级界面偏好（042）。只含「怎么显示」，不含功能开关或安全配置。
+      description: 用户级界面偏好（042 / 043）。只含「怎么显示」，不含功能开关或安全配置。
       properties:
         time_mode: { type: [string, 'null'], enum: [local, utc, null], description: 绝对时间的显示时区；null = 该用户从未设置（前端回落到本机并在下次登录时回填一次） }
+        todo_ignores: { type: array, items: { $ref: '#/components/schemas/TodoIgnore' }, description: 概览「需要关注」的忽略 / 延后记录（043）；空数组 = 没有忽略任何提示 }
+
+    TodoIgnore:
+      type: object
+      description: |
+        一条「需要关注」忽略记录（043）。只影响提示显隐，不影响检测逻辑。
+        `until = 0` → 不再提示；`> 0` → 该 Unix 秒之前不显示，到期自动恢复。
+        `fp` 是忽略时的内容指纹（等级 + 数量档）：当前指纹与它不同即视为失效
+        （证书从「30 天内到期」变「仅剩 3 天」、未开 WAF 的站点数增加），
+        提示自动重新出现——忽略一次不能把后续恶化永久藏起来。
+      required: [key, kind, until, fp]
+      properties:
+        key:   { type: string, description: 待办稳定 id（cert-12 / backup-3 / svc-failed / waf-off / mfa-off），1..=64 个 ASCII 小写字母/数字/连字符 }
+        kind:  { type: string, enum: [cert, backup, service, waf, mfa], description: 待办类别；用于「该类已就绪但条目消失」时清理失效记录 }
+        until: { type: integer, description: 到期 Unix 秒；0 = 不再提示；正数不得超过一年 }
+        fp:    { type: string, description: 忽略时的内容指纹（≤64 字符） }
 
     UserPreferencesPatch:
       type: object
       description: 部分更新：字段缺省 = 不改；未知字段一律 400（防拼错键存成永远没人读的死偏好）
       properties:
         time_mode: { type: string, enum: [local, utc], description: 绝对时间的显示时区 }
+        todo_ignores: { type: array, items: { $ref: '#/components/schemas/TodoIgnore' }, description: '整体替换忽略记录；显式空数组 = 清空，缺省 / null = 不改。最多 64 条' }
 
     # ───────────── WAF 策略模板（026） ─────────────
     WafTemplate:
@@ -2247,12 +2264,12 @@ paths:
     get:
       operationId: get_user_preferences
       tags: [prefs]
-      summary: 用户级界面偏好（042，按登录用户隔离；time_mode 为 null = 该用户从未设置）
+      summary: 用户级界面偏好（042 / 043，按登录用户隔离；time_mode 为 null = 该用户从未设置）
       responses: { '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/Envelope', properties: { data: { $ref: '#/components/schemas/UserPreferences' } } } } } } }
     patch:
       operationId: patch_user_preferences
       tags: [prefs]
-      summary: 更新用户级界面偏好（042；字段缺省 = 不改，未知字段 → 400；非安全相关，不写审计）
+      summary: 更新用户级界面偏好（042 / 043；字段缺省 = 不改，未知字段 → 400；非安全相关，不写审计）
       security: [cookieAuth, csrfHeader]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/UserPreferencesPatch' } } } }
       responses: { '200': { description: ok }, '400': { description: 未知字段或取值非法（只接受 local / utc） }, '401': { description: 未登录 } }
