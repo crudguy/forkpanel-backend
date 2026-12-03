@@ -483,7 +483,7 @@ impl ContainerProvider for LinuxContainers {
         for sh in SHELLS {
             let out = crate::cmd::run(
                 Bin::Docker,
-                &["exec", id, sh, "-c", "exit 0"],
+                &["exec", id, sh, "-c", "exit 0"], // ci-allow-layering[2]: docker exec 探测容器内可用 shell，shell 取自固定白名单、命令是常量 exit 0，不拼接任何用户输入
                 CmdOpt { timeout: Duration::from_secs(8), ..Default::default() },
             ).await?;
             if out.code == Some(0) {

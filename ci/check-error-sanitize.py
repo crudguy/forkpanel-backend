@@ -41,7 +41,10 @@ CRATES = ROOT / "crates"
 # Command 构造点，detail 里的 sshd -T stderr 已过 sanitize::stderr（+1 调用）；
 # 2026-12-02 校正：扫描实得 84，逐项核对 0 违例（新增的 2 个构造点均已接线
 # sanitize）。此前钉值停在 82，门禁恒红——恒红与恒绿同样有害：红了以后没人再看）。
-TOTAL_PIN = 84
+# 2026-12-03 校正：e70fcc2（容器 docker exec 接入终端）在 containers.rs 新增
+# 1 个 Command 构造点，detail 是固定失败文案、不带外部 stderr/stdout，无需接线
+# sanitize；扫描实得 85、sanitize 调用仍 46、0 违例。只更新账本，不放宽违例检查。
+TOTAL_PIN = 85
 # 2026-12-02 校正：实测 45 处（与上面新增构造点同一批接线），此前钉在 44 会让
 # 门禁恒红。
 # 2026-12-02 连通性自检：`test_connection` 把 ping 失败原因回显给前端前过
