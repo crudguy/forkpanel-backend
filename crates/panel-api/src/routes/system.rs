@@ -224,31 +224,40 @@ pub async fn users(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<Json
     Ok(ok(list))
 }
 
-/// 目录与文件位置：面板自身、数据、日志、Web 服务器（系统自带）、前端（内嵌）。
+/// 目录与文件位置：面板自身、数据、日志、Web 服务器与网站、前端（内嵌）。
 ///
 /// 用途：让终端用户在管理页面一眼看清"装到了哪、数据在哪、日志在哪、软件哪来的"，
 /// 不必去翻服务器或文档。所有路径来自 PathLayout（配置感知），与运行时实际落点一致。
-pub async fn directories(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<Json<serde_json::Value>> {
-    crate::auth::require(&s, perm::SYSTEM_VIEW)?;
-    let p = state.os.paths();
+///
+/// **抽成纯函数的理由**：这一页的全部价值是"如实告诉用户落点"，而它最容易悄悄
+/// 退化成"文档和现实各说一套"——例如站点日志曾被写成 `<log_dir>/web`，建站时
+/// 实际写入的却是 `<data_dir>/log`；编译与构建都发现不了。抽纯函数后单测能用一份
+/// 假布局直接断言"页面写的路径就是 PathLayout 给的那一个"。
+fn directory_groups(p: &dyn panel_os::PathLayout, ws_name: &str, bin: &str) -> serde_json::Value {
     let data = p.data_dir();
-    let bin = std::env::current_exe()
-        .map(|x| x.display().to_string())
-        .unwrap_or_default();
-    let ws_name = state.os.webserver().name();
     let item = |label: &str, path: String, desc: Option<&str>| {
         json!({ "label": label, "path": path, "desc": desc })
     };
-    let groups = json!([
+    // caddy 的站点片段落在 sites/ 而非 nginx 的 conf.d，扩展名也不同：按探测到的
+    // Web 服务器选目录，否则会把本机根本不用的 nginx 目录当成事实显示。
+    let is_caddy = ws_name == "caddy";
+    let conf_dir = if is_caddy { p.caddy_sites_dir() } else { p.web_conf_dir() };
+    let conf_file = if is_caddy { "panel-<域名>.caddy" } else { "panel-<域名>.conf" };
+    let conf_path = conf_dir.join(conf_file);
+    let ws_desc = if ws_name == "none" {
+        "未检测到 Web 服务器，需先由系统包管理器安装"
+    } else {
+        "由发行版包管理器安装，面板只写配置"
+    };
+    json!([
         {
             "key": "panel",
             "title": "面板自身（二进制与目录）",
             "items": [
-                item("二进制文件", bin.clone(), Some("单文件静态二进制，前端已内嵌其中")),
+                item("二进制文件", bin.to_string(), Some("单文件静态二进制，前端已内嵌其中")),
                 item("配置目录", p.config_dir().display().to_string(), None),
                 item("数据根目录", data.display().to_string(), None),
-                item("日志目录", p.log_dir().display().to_string(), None),
-                item("站点根目录", p.site_root().display().to_string(), None),
+                item("日志目录", p.log_dir().display().to_string(), Some("面板运行日志由 journald 管理，此目录保留给任务输出等文件")),
                 item("服务单元目录", p.service_dir().display().to_string(), Some("systemd 单元所在")),
             ]
         },
@@ -257,29 +266,33 @@ pub async fn directories(State(state): State<Shared>, Auth(s): Auth) -> ApiResul
             "title": "数据存放",
             "items": [
                 item("主数据库", p.sqlite_path().display().to_string(), Some("SQLite（WAL 模式）")),
+                item("数据库建议存放位置", "<本地数据盘挂载点>/forkpanel".to_string(),
+                    Some("示例，非当前值。主库随数据根目录，须在本地文件系统（网络文件系统上 WAL 不可靠，启动会被拒绝）；建议用独立数据盘并与备份产物分盘。站点配套数据库由系统安装，其数据目录归各自服务管理。改 config.toml 的 [paths].data 后须重跑 systemd-unit --install")),
                 item("主密钥", data.join("master.key").display().to_string(), Some("加密 SSL 私钥/凭据；不进任何备份")),
                 item("证书与 CA", data.join("ssl").display().to_string(), None),
-                item("备份产物", data.join("backups").display().to_string(), None),
+                item("备份产物", p.backup_dir().display().to_string(), None),
                 item("配置自动备份", data.join("conf-backups").display().to_string(), None),
-                item("计划任务脚本", data.join("scripts").display().to_string(), Some("受限目录")),
-                item("缓存 / 临时", format!("{} / {}", data.join("cache").display(), data.join("tmp").display()), None),
+                item("计划任务脚本", p.script_dir().display().to_string(), Some("受限目录")),
+                item("缓存 / 临时", format!("{} / {}", p.cache_dir().display(), p.tmp_dir().display()), None),
             ]
         },
         {
             "key": "log",
             "title": "日志存放",
             "items": [
-                item("面板日志", p.log_dir().display().to_string(), None),
-                item("站点访问日志", p.web_log_dir().display().to_string(), None),
+                item("面板运行日志", "journalctl -u panel".to_string(), Some("服务日志由 journald 管理，不落文件日志")),
+                item("站点日志", data.join("log").display().to_string(),
+                    Some("面板建站写入：<域名>.access.log / <域名>.error.log；未开启独立日志的站点沿用 Web 服务器全局日志")),
             ]
         },
         {
             "key": "web",
-            "title": "Web 服务器（系统自带，非面板安装）",
+            "title": "Web 服务器与网站（系统自带，非面板安装）",
             "items": [
-                item("Web 服务器", ws_name.to_string(), Some("由发行版包管理器安装，面板只写配置")),
-                item("站点配置 drop-in", p.web_conf_dir().display().to_string(), None),
-                item("站点访问日志", p.web_log_dir().display().to_string(), None),
+                item("Web 服务器", ws_name.to_string(), Some(ws_desc)),
+                item("网站根目录", p.site_root().display().to_string(), Some("站点文件在系统目录里，不在面板数据目录内")),
+                item("网站文件", p.site_root().join("<站点名>").display().to_string(), Some("每个站点一个子目录，由「网站」页创建")),
+                item("站点配置", conf_path.display().to_string(), Some("每站一份 drop-in，不动系统主配置")),
             ]
         },
         {
@@ -289,7 +302,23 @@ pub async fn directories(State(state): State<Shared>, Auth(s): Auth) -> ApiResul
                 item("说明", format!("已内嵌于二进制 {}，无独立目录", bin), None),
             ]
         }
-    ]);
+    ])
+}
+
+/// Linux 在二进制被替换后会给 `current_exe()` 追加 " (deleted)"：那是内核标记，
+/// 不是路径的一部分，原样显示会让人以为安装文件丢了（dev 下几乎必然出现）。
+fn display_binary_path(raw: &str) -> String {
+    raw.strip_suffix(" (deleted)").unwrap_or(raw).to_string()
+}
+
+pub async fn directories(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<Json<serde_json::Value>> {
+    crate::auth::require(&s, perm::SYSTEM_VIEW)?;
+    let p = state.os.paths();
+    let raw_bin = std::env::current_exe()
+        .map(|x| x.display().to_string())
+        .unwrap_or_default();
+    let bin = display_binary_path(&raw_bin);
+    let groups = directory_groups(p, state.os.webserver().name(), &bin);
     Ok(ok(json!({
         "binary": bin,
         "frontend_embedded": true,
@@ -686,5 +715,63 @@ mod tests {
             assert!(!code.contains("!d.is_network_fs).map(|d| d."),
                 "{name} 不得退回逐条累加（bind mount 会重复计数）");
         }
+    }
+
+    /// 目录页的"事实"必须由 PathLayout 驱动：读构造出的 JSON，而不是断言源码里
+    /// 出现过某个字符串（那种守卫改坏源码也照样绿）。
+    #[test]
+    fn directory_groups_report_real_layout_and_website_paths() {
+        use panel_os::{mock::MockPathLayout, PathLayout};
+        let p = MockPathLayout;
+        let groups = directory_groups(&p, "nginx", "/usr/local/bin/panel");
+        let groups = groups.as_array().expect("groups 必须是数组");
+        let find = |key: &str| {
+            groups.iter().find(|g| g["key"].as_str() == Some(key))
+                .unwrap_or_else(|| panic!("缺少分组 {key}"))
+        };
+        let rows = |key: &str| find(key)["items"].as_array().unwrap().clone();
+        let path_of = |key: &str, label: &str| -> String {
+            rows(key).iter().find(|i| i["label"].as_str() == Some(label))
+                .unwrap_or_else(|| panic!("{key} 缺少条目 {label}"))["path"]
+                .as_str().unwrap().to_string()
+        };
+
+        assert_eq!(groups.len(), 5, "分组数变了须同步检查页面布局");
+        // Web 服务器组必须真的有「网站」两项，且路径来自布局而不是写死默认值。
+        assert_eq!(path_of("web", "网站根目录"), p.site_root().display().to_string());
+        assert_eq!(path_of("web", "网站文件"),
+            p.site_root().join("<站点名>").display().to_string());
+        // 数据库建议存放位置：必须点出"本地文件系统"这条硬约束，而不只是给个路径。
+        let advice = rows("data").into_iter()
+            .find(|i| i["label"].as_str() == Some("数据库建议存放位置"))
+            .expect("数据存放组缺少数据库建议存放位置");
+        assert!(advice["desc"].as_str().unwrap().contains("本地文件系统"),
+            "建议必须说明本地文件系统约束");
+        // 站点日志：建站实际写 <data>/log，绝不能退回旧的 <log>/web。
+        assert_eq!(path_of("log", "站点日志"), p.data_dir().join("log").display().to_string());
+        let old_web_log = p.web_log_dir().display().to_string();
+        assert!(!rows("log").iter().any(|i| i["path"].as_str() == Some(old_web_log.as_str())),
+            "日志组不得再显示旧的 <log>/web 路径");
+        // 站点根目录只归 Web 组，别在「面板自身」里重复一份。
+        assert!(!rows("panel").iter().any(|i| i["label"].as_str() == Some("站点根目录")));
+        // nginx / caddy 两条分支都要真跑：配置目录与扩展名都不同。
+        assert_eq!(path_of("web", "站点配置"),
+            p.web_conf_dir().join("panel-<域名>.conf").display().to_string());
+        let caddy = directory_groups(&p, "caddy", "/usr/local/bin/panel");
+        let caddy_web = caddy.as_array().unwrap().iter()
+            .find(|g| g["key"].as_str() == Some("web")).unwrap();
+        let caddy_conf = caddy_web["items"].as_array().unwrap().iter()
+            .find(|i| i["label"].as_str() == Some("站点配置")).unwrap()["path"]
+            .as_str().unwrap();
+        assert_eq!(caddy_conf,
+            p.caddy_sites_dir().join("panel-<域名>.caddy").display().to_string());
+        assert!(!caddy_conf.contains("conf.d"), "caddy 不该显示 nginx 的 conf.d");
+    }
+
+    #[test]
+    fn binary_path_drops_kernel_deleted_marker() {
+        assert_eq!(display_binary_path("/usr/local/bin/panel"), "/usr/local/bin/panel");
+        assert_eq!(display_binary_path("/tmp/panel (deleted)"), "/tmp/panel");
+        assert_eq!(display_binary_path(""), "");
     }
 }
