@@ -183,14 +183,15 @@ pub(crate) fn uninstall(os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
     let _ = panel_os::run_sync(panel_os::Bin::Systemctl, &["daemon-reload"]);
     println!("· 已移除 systemd 单元 {removed_units} 个（含探活 service/timer）");
 
-    // 移除命令入口：只有 panel 一个（交互式配置已并入 panel 二进制，
-    // 不再单独安装 forkpanel / fp 壳）。只删固定安装路径——不删 current_exe()，
-    // 避免 E2E namespace 里误删宿主构建产物。
+    // 移除命令入口：panel 本体 + forkpanel/fp 两个等价薄壳，必须一起清掉，
+    // 否则薄壳指向已删的 panel，变成敲了没反应的坏入口。
+    // 只删固定安装路径——不删 current_exe()，避免 E2E namespace 里误删宿主构建产物。
     let bin = panel_os::paths::panel_bin_install_path();
     let bin_dir = bin.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| bin.clone());
-    for name in ["panel"] {
+    for name in ["panel", "forkpanel", "fp"] {
         let p = bin_dir.join(name);
-        if !p.exists() {
+        // 断链软链的 exists() 为 false；若先删了 forkpanel，fp 就会残留。
+        if std::fs::symlink_metadata(&p).is_err() {
             continue;
         }
         if std::fs::remove_file(&p).is_ok() {

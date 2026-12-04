@@ -81,8 +81,17 @@ command -v systemctl >/dev/null 2>&1 || die "未检测到 systemd（请用 --con
 install -m 0755 "$BIN_SRC" "$BIN_DST"
 echo "· 二进制 → $BIN_DST"
 
-# 交互式配置入口已并入 panel 二进制本身（panel config / panel menu），
-# 不再单独安装 forkpanel / fp 壳脚本；uninstall 也只清理 panel 一个入口（见 panel uninstall）。
+# panel / forkpanel / fp 三者等价：交互配置已并入 panel 本体，另两个只是薄壳，
+# 只转发 argv，不自带任何配置逻辑（避免两处实现漂移）。用 dirname "$0" 定位
+# 同目录的 panel，不硬编码 PREFIX——E2E 会在 userns 里覆盖安装前缀。
+cat > "$PREFIX/bin/forkpanel" <<'EOF'
+#!/bin/sh
+# ForkPanel 兼容命令入口：语义与 panel 完全一致，仅转发参数。
+exec "$(dirname "$0")/panel" "$@"
+EOF
+chmod 0755 "$PREFIX/bin/forkpanel"
+ln -sf forkpanel "$PREFIX/bin/fp"
+echo "· 命令入口 → $PREFIX/bin/panel / forkpanel / fp（三者等价）"
 
 # 公网暴露脚本（面板仍绑回环，由它做 nginx 反代 + 防火墙白名单，绝不裸奔到公网）
 SHARE_DIR="${PREFIX}/share/forkpanel"

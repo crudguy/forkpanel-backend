@@ -31,7 +31,7 @@ rm -f /etc/systemd/system/panel.service \
       /etc/systemd/system/panel-healthcheck.timer
 rm -f /var/lib/forkpanel/scripts/healthcheck.sh
 systemctl daemon-reload 2>/dev/null || true
-rm -f /usr/local/bin/panel
+rm -f /usr/local/bin/panel /usr/local/bin/forkpanel /usr/local/bin/fp
 rm -f /usr/local/share/forkpanel/expose-public.sh
 rmdir /usr/local/share/forkpanel 2>/dev/null || true
 
