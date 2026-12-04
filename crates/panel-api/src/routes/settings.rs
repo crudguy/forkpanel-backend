@@ -1086,7 +1086,12 @@ mod tests {
     async fn err_detail_distinguishes_connect_failure() {
         // 端口 1 必然连不上（无外发、无依赖）；若这条都拿不到 is_connect，
         // 用户看到的就只剩一句 "error sending request"。
+        //
+        // ⚠ 必须 `no_proxy()`：开发机/CI 常带 `http_proxy`（本机就有），reqwest 默认
+        // 会照它走代理 ⇒ 127.0.0.1:1 变成「代理连得上、上游连不上」，错误分类自然
+        // 不是 is_connect，于是这条用例在完全正常的机器上恒红。判据本身没动。
         let c = reqwest::Client::builder()
+            .no_proxy()
             .timeout(TEST_TIMEOUT)
             .build()
             .expect("client");

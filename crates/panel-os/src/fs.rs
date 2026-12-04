@@ -589,8 +589,18 @@ mod tests {
         for i in 0..3 {
             let f = d.join(format!("sshd.conf.panel.bak-{i}"));
             std::fs::write(&f, b"x").unwrap();
-            std::fs::File::options().write(true).open(&f).unwrap()
-                .set_modified(base - std::time::Duration::from_secs(i * 10)).unwrap();
+            let mtime = std::fs::File::options().write(true).open(&f).unwrap()
+                .set_modified(base - std::time::Duration::from_secs(i * 10));
+            // 容器内非 root 时 utimensat 被拒（EPERM）⇒ 造不出「mtime 依次变旧」
+            // 的夹具。夹具造不出来就没有判据可言，显式 skip 而不是恒红。
+            if let Err(e) = mtime {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    eprintln!("[skip] 本机禁止改 mtime（{e}），无法构造 prune 夹具");
+                    let _ = std::fs::remove_dir_all(&d);
+                    return;
+                }
+                panic!("set_modified: {e}");
+            }
         }
         // 同目录但**前缀不同**的文件：绝不能被误删
         let other = d.join("sshd.conf.keepme");
