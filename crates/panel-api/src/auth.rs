@@ -472,7 +472,10 @@ impl SessionCache {
     ///
     /// 库里只有哈希，无法还原 sid 本身——只能"验证并重建"，这正好守住
     /// 「凭据不落库」纪律：库泄露也拿不到可直接使用的 sid。
-    /// 用户资料以**当前 `users` 表**为准：重启期间若被改权/禁用，恢复后即生效。
+    /// 用户资料以**当前 `users` 表**为准：重启期间若被禁用，恢复后即生效。
+    /// 权限只按内置角色重算；自定义角色在恢复路径解析为空（fail-closed），
+    /// 需重新登录才恢复其自定义权限——这是刻意的保守方向，不是「以表为准」的
+    /// 完整实现（完整版要在这里异步查 `roles` 表，代价是每次恢复多一次 DB 读）。
     pub async fn get_or_restore(&self, sid: &str, pool: &crate::ReadPool) -> Option<Session> {
         if let Some(s) = self.get(sid) {
             return Some(s);

@@ -363,12 +363,32 @@ pub async fn login(
     Ok((h, StatusCode::NO_CONTENT))
 }
 
-pub async fn logout(State(state): State<Shared>, headers: HeaderMap, Auth(s): Auth) -> StatusCode {
+pub async fn logout(State(state): State<Shared>, headers: HeaderMap, Auth(s): Auth) -> (HeaderMap, StatusCode) {
     if let Some(sid) = crate::middleware::extract_cookie(&headers, "panel_sid") {
         state.sessions.remove(&sid);
     }
     audit(&state, &s, "auth.logout", &s.username, "ok").await;
-    StatusCode::NO_CONTENT
+
+    // 服务端已删会话，但浏览器里的 cookie 还在：共用终端上会让人误以为
+    // 「已登出」而 cookie 仍可被后续同源请求携带（虽然服务端会 401）。
+    // 显式下发 Max-Age=0，属性与登录时保持一致，避免出现「同名但不同属性」
+    // 的残留 cookie。
+    let secure = std::env::var("PANEL_TLS").map(|v| v == "1").unwrap_or(false);
+    let sf = if secure { "; Secure" } else { "" };
+    let mut h = HeaderMap::new();
+    h.append(
+        header::SET_COOKIE,
+        format!("panel_sid=; Max-Age=0; HttpOnly{sf}; SameSite=Strict; Path=/")
+            .parse()
+            .unwrap(),
+    );
+    h.append(
+        header::SET_COOKIE,
+        format!("panel_csrf=; Max-Age=0{sf}; SameSite=Strict; Path=/")
+            .parse()
+            .unwrap(),
+    );
+    (h, StatusCode::NO_CONTENT)
 }
 
 pub async fn me(State(state): State<Shared>, Auth(s): Auth) -> Json<serde_json::Value> {
@@ -1384,6 +1404,25 @@ mod tests {
         assert!(
             lock_body.contains("security.auto_ban"),
             "封禁结果（含失败）必须写审计，否则误封/漏封都无从追溯"
+        );
+    }
+
+    /// ⭐ 登出必须同时清掉服务端会话与浏览器 cookie。
+    /// 只删服务端时，共用终端上会留下「看起来登出、cookie 还在」的误导状态。
+    #[test]
+    fn logout_expires_both_session_and_csrf_cookies() {
+        let prod = panel_testutil::production_source(include_str!("auth.rs"));
+        let start = prod.find("pub async fn logout(").expect("logout 必须存在");
+        let rest = &prod[start..];
+        let end = rest.find("\npub async fn ").unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(
+            body.contains("panel_sid=; Max-Age=0") && body.contains("panel_csrf=; Max-Age=0"),
+            "logout 必须下发 panel_sid / panel_csrf 的 Max-Age=0，否则浏览器 cookie 残留"
+        );
+        assert!(
+            body.matches("header::SET_COOKIE").count() == 2,
+            "logout 必须恰好下发两条过期 Set-Cookie（sid + csrf）"
         );
     }
 

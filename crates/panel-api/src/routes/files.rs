@@ -597,6 +597,9 @@ pub async fn rename(
     // 否则「重命名到新名」一律 NotFound(10004)。覆盖已存在的 to 时 resolve_new 同样正确。
     let from = resolve(&state, &s, &req.from)?;
     let to = resolve_new(&state, &s, &req.to)?;
+    // 源与目标都必须过黑名单：只查 `to` 时，`copy=true` 可以把 /etc/ssh 下的
+    // 私钥复制到黑名单外的路径再读，等于绕过「读也挡」的同一套规则。
+    ensure_not_sensitive(&state, &from)?;
     ensure_not_sensitive(&state, &to)?;
 
     if req.copy.unwrap_or(false) {
@@ -1114,6 +1117,16 @@ mod tests {
                 "{name} handler 缺少 `ensure_not_sensitive`：漏掉它不会让任何行为测试变红，\
                  但黑名单会只挡住一部分写入口（这正是 mkdir/chmod 曾经的状态）"
             );
+            // rename/copy 有**两个**用户可控路径，只检查其中一个等于只挡一半：
+            // 只查 `to` 时可以把黑名单内的源复制到外面再读。这里把「源也要查」
+            // 钉成结构性断言，避免下次又退回单边检查。
+            if name == "rename" {
+                assert!(
+                    body.contains("ensure_not_sensitive(&state, &from)")
+                        && body.contains("ensure_not_sensitive(&state, &to)"),
+                    "rename/copy 必须同时校验 from 与 to：只查 to 可把黑名单文件复制出来"
+                );
+            }
         }
     }
 }

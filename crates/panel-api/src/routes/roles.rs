@@ -10,10 +10,12 @@
 //! 5. **仍被用户引用的角色不允许删除**：删掉会让那些账号在下次登录解析出零权限
 //!    （默认拒绝），表现是"突然什么都干不了"——排查这种故障极费时间。
 //!
-//! ## 生效时机（已知边界，如实写出）
-//! 会话里的权限是**登录时**解析并缓存的。因此角色权限变更对**已登录会话**
-//! 不会立即生效，需重新登录。这是刻意取舍：每次请求都查库解权限，代价与收益
-//! 不成比例。但必须说明清楚，否则会被当成"改了没反应"的 bug。
+//! ## 生效时机
+//! 会话里的权限是**登录时**解析并缓存的（每次请求都查库解权限代价与收益不成比例）。
+//! 因此 `patch` 改完 `roles.permissions` 后必须**按角色反查用户并踢掉其会话**，
+//! 让新权限在下次登录时重新解析；否则撤权对在线用户不生效，直到重登/重启。
+//! 这与 `users.rs::patch` 的「改角色/改 roots 必踢」是同一方向：宁可多登一次，
+//! 不可让旧权限继续放行。
 
 use crate::{
     auth::{perm, permissions_for_role, BUILTIN_ROLES},
@@ -46,6 +48,25 @@ pub struct RoleDto {
 
 fn db_err(e: rusqlite::Error) -> PanelError {
     PanelError::Database(e.to_string())
+}
+
+/// 取出引用该角色的全部用户 id。
+///
+/// 抽成独立函数是为了能用内存库测它：角色权限改完后必须**按角色反查用户**
+/// 再逐个 `sessions.remove_by_user`，否则已登录会话里的权限快照会继续放行
+/// 已被撤销的权限（见模块头「生效时机」）。
+fn user_ids_for_role(conn: &rusqlite::Connection, role: &str) -> Result<Vec<i64>, PanelError> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM users WHERE role = ?1")
+        .map_err(|e| PanelError::Database(e.to_string()))?;
+    let rows = stmt
+        .query_map([role], |r| r.get::<_, i64>(0))
+        .map_err(|e| PanelError::Database(e.to_string()))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| PanelError::Database(e.to_string()))?);
+    }
+    Ok(out)
 }
 
 /// 角色名规则：小写字母开头，后接小写字母/数字/`_`/`-`，长度 2~32。
@@ -238,6 +259,21 @@ pub async fn patch(
             .map_err(db_err)
         })
         .await?;
+
+    // 权限是登录时快照进会话的（auth.rs：`permissions_for_role_resolved`）。
+    // 只 UPDATE roles 不踢会话 ⇒ 撤掉的权限对在线用户仍然生效，直到重登/重启。
+    // 与 users.rs::patch 的「改角色/改 roots 必踢」保持同一方向：宁可多登一次，
+    // 不可让旧权限继续放行。
+    let role_c = name.clone();
+    let affected = state
+        .pool
+        .with(move |conn| user_ids_for_role(conn, &role_c))
+        .await
+        .map_err(ApiError::from)?;
+    for uid in affected {
+        state.sessions.remove_by_user(uid);
+    }
+
     audit(&state, &s, "role.patch", &name, "ok").await;
     Ok(ok(serde_json::json!({ "name": name, "updated": true })))
 }
@@ -311,5 +347,35 @@ mod tests {
         for r in BUILTIN_ROLES {
             assert!(valid_role_name(r), "内置名应自身合法: {r}");
         }
+    }
+
+    #[test]
+    fn user_ids_for_role_returns_exact_matches() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users(id INTEGER PRIMARY KEY, role TEXT NOT NULL);
+             INSERT INTO users(id, role) VALUES (1, 'owner'), (2, 'ops'), (3, 'viewer'), (4, 'ops');",
+        )
+        .unwrap();
+        assert_eq!(user_ids_for_role(&conn, "ops").unwrap(), vec![2, 4]);
+        assert!(user_ids_for_role(&conn, "missing").unwrap().is_empty());
+    }
+
+    /// ⭐ 接线守卫：`patch` 必须真的把「按角色反查用户 → 踢会话」接上。
+    /// 只测 `user_ids_for_role` 的话，handler 里漏掉 `remove_by_user` 仍然全绿，
+    /// 而这正是本次修的 bug 本体。
+    #[test]
+    fn role_patch_revokes_sessions_of_affected_users() {
+        let prod = panel_testutil::production_source(include_str!("roles.rs"));
+        let start = prod.find("pub async fn patch(").expect("patch 必须存在");
+        let rest = &prod[start..];
+        let end = rest.find("\npub async fn ").unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(
+            body.contains("user_ids_for_role(conn, &role_c)")
+                && body.contains("state.sessions.remove_by_user(uid)"),
+            "role.patch 改完权限后必须按角色反查用户并逐个踢会话；\
+             否则撤权对在线用户不生效（旧权限快照继续放行）"
+        );
     }
 }
