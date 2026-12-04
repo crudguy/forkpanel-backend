@@ -69,25 +69,47 @@ pub(super) fn read_file_tail(path: &Path, n: usize, grep: Option<&str>, q: &LogQ
     out
 }
 
+/// 单次 follow 读取上限（与一次性 tail 的 4MB 回读上限同口径）。
+/// 日志暴涨时不能一次 `read_to_end` 把整个文件读进内存——只读到上限，
+/// 剩余部分下一轮（500ms 后）继续。
+const FOLLOW_READ_CAP: u64 = 4 * 1024 * 1024;
+
+/// 读 `pos` 之后的新增内容。返回 `(新位置, 文本)`；文件不可读/未变化返回 `None`。
+///
+/// 这是**阻塞**函数：调用方必须放到 `spawn_blocking` 里，不能直接在 async
+/// task 中调用（`std::fs` 会钉住 tokio worker）。
+fn read_follow_delta(path: &Path, pos: u64) -> Option<(u64, String)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let meta = std::fs::metadata(path).ok()?;
+    // 轮转/截断：文件比上次位置短，从头重读。
+    let from = if meta.len() < pos { 0 } else { pos };
+    if meta.len() == from { return Some((from, String::new())); }
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start(from)).ok()?;
+    let mut buf = Vec::new();
+    f.take(FOLLOW_READ_CAP).read_to_end(&mut buf).ok()?;
+    let next = from + buf.len() as u64;
+    Some((next, String::from_utf8_lossy(&buf).into_owned()))
+}
+
 /// 文件跟随：500ms 轮询读新增行；文件被截断/轮转（长度回退）即从头重读。
 /// level 与一次性读同口径（normalize_log_level 文本兜底）。
 pub(super) fn follow_file(path: PathBuf, grep: Option<String>, level: Option<String>) -> tokio::sync::mpsc::Receiver<LogLine> {
-    use std::io::{Read, Seek, SeekFrom};
     let (tx, rx) = tokio::sync::mpsc::channel::<LogLine>(64);
     tokio::spawn(async move {
         let mut pos: u64 = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let mut iv = tokio::time::interval(Duration::from_millis(500));
         loop {
             iv.tick().await;
-            let Ok(meta) = std::fs::metadata(&path) else { continue };
-            if meta.len() < pos { pos = 0; }
-            if meta.len() == pos { continue; }
-            let Ok(mut f) = std::fs::File::open(&path) else { continue };
-            if f.seek(SeekFrom::Start(pos)).is_err() { continue; }
-            let mut buf = Vec::new();
-            if f.read_to_end(&mut buf).is_err() { continue; }
-            pos += buf.len() as u64;
-            let text = String::from_utf8_lossy(&buf);
+            let p = path.clone();
+            let from = pos;
+            // 文件 I/O 全部搬进 blocking 池：此前在 async task 里直接 std::fs +
+            // read_to_end，每个跟随者每 500ms 钉住一个 tokio worker，日志暴涨时
+            // 还会无界读入内存。
+            let Ok(Some((next, text))) =
+                tokio::task::spawn_blocking(move || read_follow_delta(&p, from)).await
+            else { continue };
+            pos = next;
             for line in text.lines() {
                 if let Some(g) = &grep {
                     if !g.is_empty() && !line.contains(g.as_str()) { continue; }
@@ -295,6 +317,39 @@ mod tests {
             "应读到刚写入的访问日志行：{lines:?}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// follow 的增量读取必须：①只读新增；②文件截断后从头重读。
+    /// 这两条曾被「async task 里直接 read_to_end」掩盖——功能看起来对，
+    /// 但阻塞 worker 且日志暴涨时无界读内存。
+    #[test]
+    fn follow_delta_reads_only_new_bytes_and_restarts_after_truncate() {
+        let p = std::env::temp_dir().join(format!(
+            "panel-follow-delta-{}", std::process::id()));
+        std::fs::write(&p, b"a\nb\n").unwrap();
+
+        let (next, text) = read_follow_delta(&p, 0).expect("首次读取应成功");
+        assert_eq!(text, "a\nb\n");
+        assert_eq!(next, 4);
+
+        // 没新增内容：返回空文本且位置不变（调用方不会空转发送）。
+        let (same, empty) = read_follow_delta(&p, next).expect("无新增也应成功");
+        assert_eq!(same, next);
+        assert!(empty.is_empty());
+
+        // 追加后只读新增部分。
+        std::fs::write(&p, b"a\nb\nc\n").unwrap();
+        let (next2, text2) = read_follow_delta(&p, next).expect("增量读取应成功");
+        assert_eq!(text2, "c\n");
+        assert_eq!(next2, 6);
+
+        // 截断/轮转：文件比上次位置短，必须从头重读。
+        std::fs::write(&p, b"z\n").unwrap();
+        let (next3, text3) = read_follow_delta(&p, next2).expect("截断后应成功");
+        assert_eq!(text3, "z\n");
+        assert_eq!(next3, 2);
+
+        let _ = std::fs::remove_file(&p);
     }
 }
 
