@@ -619,6 +619,43 @@ fn prompt_line(prompt: &str) -> Result<String> {
     Ok(s.trim_end_matches(['\r', '\n']).to_string())
 }
 
+/// 菜单输入的三态：有效值 / 返回上级 / 退出整个命令行。
+/// 空行一律退出（什么都不输、直接敲回车 = 退出）；EOF 也走同一态，
+/// 否则 `read_line` 返回 Ok(0) + 空串会让菜单无限重显。
+#[derive(Debug, PartialEq, Eq)]
+enum MenuChoice {
+    Value(String),
+    Back,
+    Exit,
+}
+
+/// 纯函数：把一行输入归类为三态。子菜单里 r/b/返回上级才是「返回上级」；
+/// 主菜单没有上级，这些键同样按退出处理。判定抽出来才能做真行为测试。
+fn classify_menu_choice(raw: &str, submenu: bool) -> MenuChoice {
+    match raw.trim() {
+        "" | "0" | "q" | "Q" => MenuChoice::Exit,
+        "r" | "R" | "b" | "B" | "返回上级" if submenu => MenuChoice::Back,
+        "r" | "R" | "b" | "B" | "返回上级" => MenuChoice::Exit,
+        v => MenuChoice::Value(v.to_string()),
+    }
+}
+
+fn read_menu_choice(prompt: &str, submenu: bool) -> Result<MenuChoice> {
+    Ok(classify_menu_choice(&prompt_line(prompt)?, submenu))
+}
+
+/// 一次操作执行完的收尾：信息由各分支自己打印，这里统一给「返回上级 / 退出」
+/// 两个选项。返回 false 表示回上层菜单，true 表示整个命令行退出。
+fn after_action() -> Result<bool> {
+    println!("\n· 操作已执行完毕。");
+    println!("  r) 返回上级菜单");
+    println!("  回车 / 0 / q) 退出命令行");
+    match read_menu_choice("选择 [r/回车]：", true)? {
+        MenuChoice::Back => Ok(false),
+        _ => Ok(true),
+    }
+}
+
 /// 调用 `deploy/expose-public.sh`（路径经 `panel_os::paths` 抽象，业务层不硬编码）。
 ///
 /// 薄壳：Rust 只负责收输入 + 同款校验 + 透传，绝不重写脚本的 fail-closed 逻辑
@@ -960,7 +997,8 @@ fn restart_panel_service() -> Result<RestartOutcome> {
     }
 }
 
-/// 交互式面板配置菜单（替代原 forkpanel / fp 壳）。仅在 TTY 下可用。
+/// 交互式面板配置菜单（panel / forkpanel / fp 三入口均进入这里）。仅在 TTY 下可用。
+/// 统一交互契约：执行完先展示信息，再给「返回上级 / 退出」，空行一律退出命令行。
 fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
     if !std::io::stdin().is_terminal() {
         return Err(PanelError::Validation {
@@ -979,8 +1017,13 @@ fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
         println!("  6) 升级面板");
         println!("  7) 卸载面板");
         println!("  8) 查看全部命令");
-        println!("  0) 退出");
-        let choice = prompt_line("选择 [0-8]：")?;
+        println!("  0) 退出（直接回车同样是退出）");
+        let choice = match read_menu_choice("选择 [1-8，回车退出]：", false)? {
+            MenuChoice::Value(v) => v,
+            MenuChoice::Back | MenuChoice::Exit => break,
+        };
+        // 卸载等「执行完必须彻底离场」的分支置位，跳过统一收尾。
+        let mut exit_now = false;
         match choice.as_str() {
             "1" => {
                 let _ = show_panel_status(cli, os);
@@ -1006,7 +1049,11 @@ fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
                 println!("当前配置：{}", cfgp.display());
                 println!("  1) 127.0.0.1（推荐：仅本机）");
                 println!("  2) 自定义地址");
-                let c = prompt_line("选择 [1-2]：")?;
+                let c = match read_menu_choice("选择 [1-2，r 返回上级，回车退出]：", true)? {
+                    MenuChoice::Value(v) => v,
+                    MenuChoice::Back => continue, // 返回上层菜单，不再追问收尾
+                    MenuChoice::Exit => break,    // 空行 / 0 / q 直接退出命令行
+                };
                 match c.as_str() {
                     "1" => {
                         if let Err(e) = do_set_bind(cli, os, "127.0.0.1", false) {
@@ -1031,21 +1078,24 @@ fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
             "5" => print_expose_help(),
             "6" => print_upgrade_help(),
             "7" => {
+                // 卸载不再回显菜单：成功时进程还在内存里（删文件不影响在跑的进程），
+                // 失败时错误已如实打印，再弹「返回上级/退出」只会让人误以为没卸干净。
                 if let Err(e) = run_subcommand(cli, Cmd::Uninstall) {
                     eprintln!("panel: {e}");
                 } else {
-                    // 卸载已删磁盘二进制，但本菜单进程仍驻内存（删文件不影响在跑的进程）。
-                    // 若不清退，loop 会回显菜单让人误以为「没卸干净」。卸载成功即退出菜单。
                     println!("面板已卸载，正在退出菜单。");
-                    break;
                 }
+                exit_now = true;
             }
             "8" => {
                 let _ = Cli::command().print_help();
                 println!();
             }
-            "0" | "q" | "Q" => break,
+            // "0" / q / Q / 空行已由 read_menu_choice 归类为 Exit，不会走到这里。
             _ => eprintln!("无效选择：{choice}"),
+        }
+        if exit_now || after_action()? {
+            break;
         }
     }
     Ok(())
@@ -1087,6 +1137,46 @@ fn init_tracing() {
         .with_env_filter(filter)
         .with_target(false)
         .try_init();
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::{classify_menu_choice, MenuChoice};
+
+    #[test]
+    fn blank_or_quit_always_exits_the_command_line() {
+        for raw in ["", "   ", "\t", "0", "q", "Q"] {
+            assert_eq!(classify_menu_choice(raw, false), MenuChoice::Exit, "主菜单 {raw:?} 应退出");
+            assert_eq!(classify_menu_choice(raw, true), MenuChoice::Exit, "子菜单 {raw:?} 也应退出");
+        }
+    }
+
+    #[test]
+    fn back_only_exists_in_submenus() {
+        for raw in ["r", "R", "b", "B", " 返回上级 "] {
+            assert_eq!(classify_menu_choice(raw, true), MenuChoice::Back, "子菜单 {raw:?} 应返回上级");
+            assert_eq!(classify_menu_choice(raw, false), MenuChoice::Exit, "主菜单无上级，{raw:?} 应退出");
+        }
+    }
+
+    #[test]
+    fn real_choices_pass_through_trimmed() {
+        assert_eq!(classify_menu_choice("1", false), MenuChoice::Value("1".into()));
+        assert_eq!(classify_menu_choice(" 2 ", true), MenuChoice::Value("2".into()));
+    }
+
+    /// 纯函数若没人调用就是「测试自持实现」的假绿：判据剔注释后指向 run_menu 生产段。
+    #[test]
+    fn menu_navigation_is_wired_into_run_menu() {
+        let src = panel_testutil::production_source(include_str!("main.rs"));
+        let body = src.split("fn run_menu(").nth(1).expect("run_menu 定义存在")
+            .split("fn run_subcommand(").next().expect("结束锚点存在");
+        assert_eq!(body.matches("read_menu_choice(").count(), 2,
+            "主菜单与监听地址子菜单各读一次导航键");
+        assert_eq!(body.matches("after_action()").count(), 1,
+            "所有执行分支共用一处收尾，不能漏");
+        assert!(!body.contains("prompt_line(\"选择"), "不得退回空行重显菜单的旧读法");
+    }
 }
 
 #[cfg(test)]
