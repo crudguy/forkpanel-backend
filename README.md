@@ -83,25 +83,45 @@ L6 任务/调度 tokio 后台任务 · 采样 · 续期 · 备份 · cron
 
 ## 目录
 
-```
-Cargo.toml            workspace（release: opt-level=z / lto=fat / panic=abort / strip）
-crates/
-  panel-core/         零 IO 领域模型：错误码、能力矩阵、档位、强类型标识、校验器、crypto；
-                       外加全仓唯一的 `clock::now_unix`（各 crate 不得再自带一份）
-  panel-os/            ★ OS 抽象层：trait + linux 实现 + cmd.rs + validate + mock
-  panel-db/            SQLite：WriterActor 单写串行化 + ReadPool + 迁移 + 备份 + 环形缓冲
-  panel-api/           axum：router、middleware、handler、SSE、错误码
-  panel-task/          任务队列、调度器、cron 执行器
-  panel-cli/           二进制入口：init / serve / upgrade / uninstall / backup / menu 等子命令，
-                       完整清单以 `panel --help` 为准——别在这里抄一份会过期的
-migrations/            内嵌 SQL（编号 + 校验和）
-docs/api/openapi.yaml  ★ 前后端唯一接口契约（事实源）
-docs/                  deployment / coverage / env；抽象层接口契约见 crates/panel-os/src/traits.rs
-                       审查报告：audit-2026-10-24.md（全文）/ -summary（速览）为**当前结论**；
-                       audit-2026-10-17 两份是上一轮，P0/P1/P2 已全部闭环，仅作历史对照
-deploy/               systemd unit、安装/卸载脚本、默认配置
-ci/                   分层门禁 + 注入/鉴权/CLI/任务/模块仿真用例集
-```
+### 必需目录与文件（随仓版本控制，不可清理）
+
+| 路径 | 用途 |
+|---|---|
+| `Cargo.toml` · `Cargo.lock` · `rust-toolchain.toml` | workspace 清单（release：`opt-level=z` / `lto=fat` / `panic=abort` / `strip`）、依赖锁、工具链锁 1.98.1 |
+| `Makefile` | 门禁单一事实源：`check: guards lint embed-fresh test`，另有 `guards` / `lint` / `embed-fresh` / `audit` / `e2e-*` |
+| `crates/` | 7 个 crate（下表），业务主体 |
+| `migrations/` | 43 个内嵌 SQL 迁移（编号 + 校验和）；`036_dns_credentials.sql` 只是 DDL，不含凭据值 |
+| `docs/` | 受控文档：`api/openapi.yaml` ★ 唯一接口契约、部署 / 构建 / 环境 / 站点默认加固 / 分发 / 审查报告 |
+| `deploy/` | systemd unit、安装 / 卸载 / 一键安装器、默认配置、验签公钥、镜像同步、静态打包脚本 |
+| `ci/` | 静态门禁 + E2E 用例集（含 `verify-release-assets.sh` / `release-smoke.sh`） |
+| `tests-fixtures/` | 测试夹具 |
+| `.cargo/` · `.github/workflows/` · `.gitignore` | cargo 配置、CI / Release workflow、忽略规则 |
+| `README.md` | 本文件 |
+
+| crate | 职责 |
+|---|---|
+| `panel-core/` | 零 IO 领域模型：错误码、能力矩阵、档位、强类型标识、校验器、crypto；全仓唯一 `clock::now_unix` |
+| `panel-os/` | ★ OS 抽象层：trait + linux 实现 + cmd.rs + validate + mock |
+| `panel-db/` | SQLite：WriterActor 单写串行化 + ReadPool + 迁移 + 备份 + 环形缓冲 |
+| `panel-api/` | axum：router、middleware、handler、SSE、错误码 |
+| `panel-task/` | 任务队列、调度器、cron 执行器 |
+| `panel-cli/` | 二进制入口：`init` / `serve` / `upgrade` / `uninstall` / `backup` / `menu` …（完整清单以 `panel --help` 为准，别在这里抄一份会过期的） |
+| `panel-testutil/` | 仅 dev-dependency：源码守卫的「生产段」提取器，不进生产构建图 |
+
+### 本地产物与运行数据（`.gitignore` 忽略，可清理 / 可重建）
+
+| 路径 | 来源 | 清理注意 |
+|---|---|---|
+| `target/` | cargo 构建产物（体积大头是 `debug/incremental`） | `cargo clean` 可清；会连带删掉 release 二进制与交叉编译产物，删前确认无服务依赖 |
+| `web/dist/` | 前端 `dist/` 同步而来，编译期由 `rust-embed` 内嵌 | **不能只删不补**：需按「前端构建 → 同步 → 仅 release 重编后端」补回；`ci/check-embed-fresh.sh` 校验两端一致 |
+| `dist/` | `deploy/build-static.sh` 本地打包（含 `.sig` / `SHA256SUMS`） | 正式产物由 tag 触发的 CI 产出；删前确认无需本地安装测试 |
+| `deploy/panel.db` | 本地运行库占位 | 删前确认 dev 实例未在用 |
+| `.dev-backend.log` | dev 运行日志 | 可直接清 |
+| `.workbuddy/` | 仓内会话临时脚本 / 验签材料（含签名私钥） | 被忽略；含凭据，清理前先备份或剔除敏感项 |
+
+> 全项目「哪些能清 / 哪些不要发 Git」的完整分级见项目级索引 `.workbuddy/docs/README.md`
+> 的「目录用途、清理与 Git 边界」一节（该目录不入库，只在本机工作区可读）。
+> 忽略规则的事实源是本仓 `.gitignore`；**任何清理都先出只读清单、备份、小批执行**。
 
 > **新人建议先读** [`docs/audit-2026-10-24-summary.md`](docs/audit-2026-10-24-summary.md)：
 > 按**缺陷类型**横切的第二轮审计（假控制 / 静默失败 / 恒绿守卫 / 不可观测 /
@@ -132,7 +152,7 @@ panel serve                       # 监听地址取自 config.toml 的 [server].
 
 ## 质量门禁（`make check` 一条命令跑全部；CI 同路径自动跑）
 
-`make check` = 静态门禁（清单以 `Makefile` 的 `guards` 目标为准）+ `cargo test --workspace`；`make audit` 单独成目标
+`make check` = `guards` + `lint` + `embed-fresh` + `test`（`cargo test --workspace`，清单以 `Makefile` 的 `check` 目标为准）；`make audit` 单独成目标
 （依赖安全扫描，GitHub Actions 里也是独立 job——避免本机没装 cargo-audit 就红主门禁）。
 按改动类型可单独跑对应 `ci/` 门禁：
 
@@ -146,12 +166,12 @@ panel serve                       # 监听地址取自 config.toml 的 [server].
 
 ## 前端页面（索引）
 
-前端约 27 个路由：登录 + 概览 + 主机监控（实时趋势 / 专业快照 / 进程管理）+ 软件与服务（软件 / 服务 / 服务详情）+ 网站 / 应用 / WAF / 证书 / 文件 / 数据库 / 容器 / 备份 + 安全（防火墙规则 / 安全基线）+ 任务（计划任务 / 任务中心）+ 日志（系统日志 / 审计日志）+ 通知 / 终端 / AI 助手 / 设置 / 用户。
+前端主菜单约 27 条路由（登录 / 概览 / 监控 / 服务 / 站点 / 安全 / 任务 / 日志 / 设置等），另有「公网访问」「目录与位置」「帮助」3 个独立页与若干兼容重定向；完整「路由 → 标题 → 视图」映射见前端仓 README 的「页面 / 路由」一节。
 
 完整「路由 → 标题 → 视图组件」映射表见前端仓库 README 的「页面 / 路由」一节。
 
 ## 已知约束
 
-- 构建验证：本环境已具备 Rust 工具链（`cargo 1.98.x`），`cargo build` / `cargo test` 可运行；首次构建需拉取 crates.io 依赖，离线环境会失败。
+- 构建需 Rust ≥ 1.98.1（版本锁在 `rust-toolchain.toml`）；首次构建要拉取 crates.io 依赖，离线环境会失败。
 - 实跑前务必 `cargo build --bin panel`：`cargo test` 不产生可执行，改完需重新构建二进制再起 `panel serve`（见 deploy/ 部署流程）。
 - 业务层不依赖 IO、核心规则测试集中在 `panel-core/src/lib.rs::tests`：改 core 规则补该处用例即可，勿另建镜像测试。
