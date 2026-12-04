@@ -25,6 +25,17 @@ use crate::{
 };
 
 
+/// 两次输入的口令必须一致；抽纯函数便于负向测试（错配绝不能落库）。
+fn confirm_password(first: &str, second: &str) -> Result<String> {
+    if first != second {
+        return Err(PanelError::Validation {
+            field: "pass",
+            reason: "两次输入的口令不一致，未修改".into(),
+        });
+    }
+    Ok(first.to_string())
+}
+
 /// 修改已存在用户的口令。口令来源：`--pass` > 交互关回显。
 ///
 /// `--pass` 会进 shell history 与 `ps`，只给脚本场景用；因此非 TTY 且没给
@@ -67,7 +78,10 @@ pub(crate) fn passwd(
                     reason: "非交互环境请提供 --pass".into(),
                 });
             }
-            bootstrap::read_password("请输入新口令（≥10 位，含两类字符）：")?
+            // 交互改密读两次：手输错一个字符却不知情，等于把用户锁在外面。
+            let first = bootstrap::read_password("请输入新口令（≥10 位，含两类字符）：")?;
+            let second = bootstrap::read_password("请再输入一次新口令：")?;
+            confirm_password(&first, &second)?
         }
     };
     panel_api::auth::check_password_policy(&password)?;
@@ -184,4 +198,30 @@ pub(crate) fn expose(
     invoke_expose(&args)?;
     println!("（已通过 `panel expose` 调用 expose-public.sh 完成。若需撤销：sudo panel expose --uninstall）");
     Ok(())
+}
+
+#[cfg(test)]
+mod passwd_tests {
+    use super::confirm_password;
+
+    #[test]
+    fn mismatched_confirmation_is_rejected() {
+        let err = confirm_password("Abcd1234ef", "Abcd1234eF").unwrap_err();
+        assert!(format!("{err}").contains("两次输入的口令不一致"), "错配必须给出明确原因");
+    }
+
+    #[test]
+    fn matching_confirmation_returns_the_typed_password() {
+        assert_eq!(confirm_password("Abcd1234ef", "Abcd1234ef").unwrap(), "Abcd1234ef");
+    }
+
+    /// 纯函数若没人调用就是测试自持假绿：判据剔注释后指向 passwd 生产段。
+    #[test]
+    fn interactive_passwd_really_asks_twice() {
+        let src = panel_testutil::production_source(include_str!("security.rs"));
+        let body = src.split("pub(crate) fn passwd(").nth(1).expect("passwd 定义存在")
+            .split("/// 开通公网访问").next().expect("结束锚点存在");
+        assert_eq!(body.matches("bootstrap::read_password(").count(), 2, "交互路径必须读两次");
+        assert_eq!(body.matches("confirm_password(").count(), 1, "两次输入必须经过比对");
+    }
 }

@@ -5134,7 +5134,7 @@ paths:
     patch:
       operationId: patch_users_id
       tags: [users]
-      summary: 修改用户（角色/可访问目录/禁用/重置口令）
+      summary: 修改用户（角色/可访问目录/禁用/修改口令）
       security: [cookieAuth, csrfHeader]
       parameters: [{ name: id, in: path, required: true, schema: { type: integer } }]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/UserPatch' } } } }

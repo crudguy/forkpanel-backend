@@ -1012,7 +1012,7 @@ fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
         println!("  1) 查看状态");
         println!("  2) 修改监听端口");
         println!("  3) 修改监听地址（含公网风险确认）");
-        println!("  4) 重置用户口令");
+        println!("  4) 修改用户口令（调用 panel passwd）");
         println!("  5) 公网暴露（引导命令）");
         println!("  6) 升级面板");
         println!("  7) 卸载面板");
