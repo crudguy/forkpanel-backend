@@ -33,6 +33,11 @@ sudo ./deploy/install.sh                 # 缺省取 ./target/release/panel
 
 `install.sh` 会：装二进制到 `/usr/local/bin/panel`、建目录（数据 0700 / 配置·日志 0750）、写入 `/etc/forkpanel/config.toml`（已存在则不覆盖）、安装 systemd 单元、**并在装完直接把服务拉起来**（会真探端口确认在监听后才报"已启动"）。**它不建账号。**
 
+> **安装过程不做逐步确认**：安装器刻意非交互——要能在 `curl | sh`、CI、批量脚本里一次跑完，
+> 任何等输入的 y/N 都会把自动化卡死。取而代之是两处可观察产物：安装前一次性打印
+> 「本次会改动哪些系统位置」的影响摘要（交互用户可 Ctrl-C 取消），安装后真探端口并
+> 按 `/api/v1/auth/status` 给出下一步（首次初始化 / 已初始化 / 服务未确认）。
+
 > **不用再手动 `systemctl start panel`**：安装脚本已代为启动，收尾输出会写明服务实际状态。
 > 万一没起来，脚本不会把"安装"判失败（此时文件都已落盘），而是给出 `journalctl -u panel` 诊断。
 
@@ -57,6 +62,12 @@ PANEL_VERSION=0.1.0 sudo -E bash get-panel.sh
 
 脚本按架构（amd64 / arm64）选包、用**内嵌 ed25519 公钥**验签（签不过绝不运行），
 解包后执行 tarball 内的 install.sh（即 §2.1 那条安装 + 自动启动链路）。
+
+> **必须用 `bash` 执行**：安装器与 tarball 内的 `install.sh` 都用 bash 特性（数组 /
+> here-string / 端口随机化的 `RANDOM`）。`/bin/sh=dash` 的发行版若用 `sh` 调用，
+> 轻则语法报错，重则把端口静默钉成 10000（"随机端口"沦为假象）。两个脚本开头都有
+> `BASH_VERSION` 自检，用错解释器当场给出提示而不是留下半装状态；
+> `make e2e-get-panel` 的场景 9 / 10 分别守住「内部调用确实用 bash」与「用 sh 会被拒」。
 
 > **安全不变**：无论 tarball 来自 GitHub 还是下面任何镜像，都必须通过同一把公钥验签，
 > 镜像被污染也不会被放行。
@@ -102,6 +113,11 @@ PANEL_MIRRORS=https://mirror-a.example.com/latest,https://mirror-b.example.com/l
 
 ### 2.2 取令牌
 
+> **装完不必先翻日志**：`install.sh` 收尾已按 `/api/v1/auth/status` 判断初始化状态，
+> 直接打印面板地址、SSH 隧道命令与令牌获取方式（首次给「下一步｜首次初始化」，
+> 升级给「已初始化」）。令牌本身**不打印进安装输出**，避免一次性凭据落入 CI 日志 /
+> 终端回滚；下面两种取法仍有效。
+
 首次启动且库中无 owner 时，服务日志会打印醒目横幅：
 
 ```bash
@@ -132,7 +148,7 @@ ssh -L <端口>:127.0.0.1:<端口> <user>@<server>
 # 本机浏览器访问 http://127.0.0.1:<端口>
 ```
 
-页面自动探测 `GET /api/v1/auth/status`：无 owner 时显示**初始化面板**向导（令牌 + 用户名 + 口令 + 确认，含实时强度提示），提交成功后切回登录表单。
+页面自动探测 `GET /api/v1/auth/status`：无 owner 时**自动**显示**初始化面板**向导（令牌 + 用户名 + 口令 + 确认，含实时强度提示），提交成功后切回登录表单。首次安装收尾的「下一步」块指向的就是这个页面；向导里的「从文件读取」按钮经仅 loopback 可达的端点取 0600 令牌文件，不必手抄日志里的 32 位十六进制串。
 
 #### 2.3.1 为什么局域网里其他设备连不上
 
@@ -901,7 +917,7 @@ MySQL 侧无需这两个参数：`mysqldump` 默认就带 `DROP TABLE IF EXISTS`
 # 升级（面板自带：下载 → 验签 → 失败自动回滚；保留配置与数据）
 sudo panel upgrade
 # 只检查是否有新版本：sudo panel upgrade --check
-# 源码 / 离线：sudo sh get-panel.sh
+# 源码 / 离线：sudo bash get-panel.sh
 
 # 卸载（二进制自带，任何目录都能跑）
 sudo panel uninstall

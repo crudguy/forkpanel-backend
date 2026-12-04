@@ -6,7 +6,7 @@
 #   0) 先把本脚本下载到本地，再执行（wget 重试+续传，curl 备选）：
 #        TAG=v0.1.0
 #        wget -O get-panel.sh https://raw.githubusercontent.com/crudguy/forkpanel-backend/$TAG/deploy/get-panel.sh
-#        sudo sh get-panel.sh
+#        sudo bash get-panel.sh
 #   1) 官方一键脚本域名（规划中，尚未部署，请勿使用）：
 #        curl -fsSL https://get.forkpanel.dev | sh
 #   2) 已 clone 仓库 / 已有本脚本：
@@ -63,6 +63,11 @@
 #       用本段 PEM 回验签名，不匹配即中止发版（见 ci/verify-release-assets.sh）。
 #       更换签名密钥时须四处同步：本段 PEM、deploy/release-pubkey.pub、
 #       deploy/mirror-sync.sh 内嵌 PEM、PANEL_RELEASE_KEY secret，并重签全部资产。
+# ⚠ 必须由 bash 执行：脚本用了数组 / here-string / local，且内部要用 bash 跑
+#   install.sh（端口随机化依赖 bash 的 RANDOM）。用 sh 调本脚本在
+#   Debian/Ubuntu（/bin/sh=dash）下会语法报错，或静默装出恒 10000 的端口。
+#   自检刻意放在所有 bash 语法之前，dash 才能走到这里给出人话提示。
+[ -n "${BASH_VERSION:-}" ] || { echo "get-panel: 请用 bash 执行（sudo bash get-panel.sh），不要用 sh" >&2; exit 1; }
 set -euo pipefail
 
 # 目标版本
@@ -202,7 +207,7 @@ diagnose_fetch_fail() {
   echo "  2) 若已设 PANEL_MIRRORS / PANEL_RELEASE_BASE 仍失败，确认镜像基址可达且含 $TARBALL 与 .sig；" >&2
   echo "  3) 手动下载后本地安装（绕过脚本下载）：" >&2
   echo "       在能访问 GitHub 的机器下载 panel-linux-$ARCH.tar.gz 与 .sig，" >&2
-  echo "       scp 到本机后：tar xzf panel-linux-$ARCH.tar.gz && sudo sh ./install.sh ./panel" >&2
+  echo "       scp 到本机后：tar xzf panel-linux-$ARCH.tar.gz && sudo bash ./install.sh ./panel" >&2
   echo "  4) 若脚本打印具体源的 404：检查 PANEL_VERSION（默认 latest）或源基址是否拼写错误。" >&2
   # 全部失败：所有源的半成品都已无用（无源可续传），清掉缓存避免堆积
   rm -f "$CACHE_DIR"/* 2>/dev/null
@@ -257,7 +262,10 @@ fi
 echo "    签名 OK"
 
 echo "==> 解包"
-tar -C "$WORK" -xzf "$CHOSEN_TAR"
+# -m（--touch）：不恢复归档里的 mtime。解包只为取二进制与配置，mtime 不参与
+# 任何判据；而某些 seccomp / 容器环境禁 utimensat 时，GNU tar 会因"无法 utime"
+# 以 2 退出（文件其实已落盘），在 set -e 下把一次成功的安装判成失败。
+tar -C "$WORK" -mxzf "$CHOSEN_TAR"
 
 if [ "${NO_INSTALL:-0}" -eq 1 ]; then
   echo "（--no-install）已下载并验签；产物："
@@ -270,8 +278,11 @@ if [ "${NO_INSTALL:-0}" -eq 1 ]; then
 fi
 
 echo "==> 安装（执行 tarball 内的 install.sh）"
-( cd "$WORK" && sh ./install.sh ./panel )
+# ⚠ 必须显式 bash：`sh ./install.sh` 会绕过 shebang，而 Debian/Ubuntu 的
+#   /bin/sh=dash —— 端口随机化的 RANDOM 在 dash 下未定义，set -u 会中断安装，
+#   老版本 dash 则静默把端口钉成 10000（"随机端口降低扫描"沦为假象）。
+( cd "$WORK" && bash ./install.sh ./panel )
 
 # 安装成功：清除缓存的 tarball / 签名（续传只针对"未完成的下载"）
 CLEAN_CACHE=1
-echo "完成。面板已安装（并已尝试自动启动，实际状态见上面 install.sh 打出的『服务状态』行）；按其中的随机端口与引导令牌完成初始化。"
+echo "完成。面板已安装（实际服务状态见上面 install.sh 的输出）；首次安装请按其收尾的『下一步』完成初始化（页面会自动进入初始化向导）。"

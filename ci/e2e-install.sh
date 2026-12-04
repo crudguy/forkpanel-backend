@@ -141,6 +141,14 @@ INSTALLED_PORT=$(grep -oE '监听端口随机分配为 [0-9]+' <<< "$out" | grep
 if [ -n "$INSTALLED_PORT" ]; then ok "分配了随机端口：$INSTALLED_PORT"
 else bad "安装输出里没有『监听端口随机分配为 N』"; fi
 
+# 收尾引导与安装前摘要：这两块是"装完不把用户丢在半路"的可观察产物。
+# 本 E2E 里 systemctl 是 shim、服务不会真起，故走的是「未能确认服务在监听」分支；
+# 三个分支都带『下一步｜』，断言不会因状态不同而恒绿/恒红。
+chk_has "安装前打印非阻塞影响摘要" "$out" "将以 root 改动本机"
+chk_has "收尾给出下一步引导"        "$out" "下一步｜"
+chk_has "引导含 SSH 隧道命令"        "$out" "ssh -L"
+chk_has "引导含『从文件读取』令牌入口" "$out" "从文件读取"
+
 # ── 5. 逐条核对 install-footprint.md 的声明 ──────────────────────────────
 say "== 5. 核对文件与权限（对照 docs/install-footprint.md）=="
 

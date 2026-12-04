@@ -9,7 +9,7 @@ name: Release
 # 内嵌在被取回的脚本里，脚本被替换即可连公钥一起换掉，验签信任起点会被绕过）：
 #   TAG=v0.1.0
 #   wget -O get-panel.sh https://raw.githubusercontent.com/crudguy/forkpanel-backend/$TAG/deploy/get-panel.sh
-#   sh get-panel.sh                 # 先读一遍再本地执行；PANEL_VERSION 可钉版本
+#   bash get-panel.sh                 # 先读一遍再本地执行；PANEL_VERSION 可钉版本
 # 详见 docs/distribution.md 的「两步法」。
 on:
   push:

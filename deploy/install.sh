@@ -4,8 +4,12 @@
 # 用法（需 root）：
 #   ./deploy/install.sh [二进制路径]        # 缺省 ./target/release/panel
 #
-# 该脚本只做"安装"，不建账号。首个 owner 由 Web 首启向导创建：
-# 服务被自动拉起后，从日志取一次性引导令牌，在浏览器里完成初始化。
+# 该脚本只做"安装"，不建账号。首个 owner 由 Web 首启向导创建：服务起身后，
+# 收尾输出按 /api/v1/auth/status 给出初始化引导（首次）或登录提示（升级）。
+# 引导令牌不打印到安装输出（一次性凭据不进 CI 日志 / 终端回滚），页面
+# 「从文件读取」经 loopback 端点取用，或 journalctl -u panel 查看。
+#
+# 用法一律用 bash：sudo bash deploy/install.sh（勿用 sh，见下方解释器自检）。
 #
 # ★ 改动本脚本前请看 `ci/e2e-install.sh`：它在 user namespace 里把 /usr/local、
 #   /etc、/var/lib、/var/log、/var/www 换成一次性 tmpfs 后**真跑一遍本脚本**，
@@ -24,6 +28,13 @@ LOG_DIR=/var/log/forkpanel
 SITE_ROOT=/var/www
 
 die() { echo "install: $1" >&2; exit 1; }
+
+# ⚠ 必须由 bash 执行：pick_random_port 依赖 bash 内建 RANDOM。若被
+#   用 sh 调用（Debian/Ubuntu 的 /bin/sh = dash）时 shebang 被绕过，
+#   set -u 下 dash 会报 "RANDOM: parameter not set" 让安装在选端口时中断；
+#   老版本 dash 则把未定义变量当 0，端口静默变成恒 10000（"随机"是假的）。
+#   与其装出一个不可信的面板，不如当场说清原因。
+[ -n "${BASH_VERSION:-}" ] || die "请用 bash 执行（sudo bash deploy/install.sh），不要用 sh"
 
 # 发行版端口随机分配 ≥10000，避免固定 2083 被扫描
 # ⚠ 探测工具必须显式检查：`ss | awk` 里 awk 若不可用（精简镜像、路径被覆盖、
@@ -77,6 +88,20 @@ wait_port_up() {
 [ "$(id -u)" -eq 0 ] || die "需要 root 权限（面板要管理系统服务/防火墙）"
 [ -f "$BIN_SRC" ]   || die "找不到二进制：$BIN_SRC（先 cargo build --release，或显式传入路径）"
 command -v systemctl >/dev/null 2>&1 || die "未检测到 systemd（请用 --config 直接运行 serve，或自行接入进程管理器）"
+
+# ── 安装前影响摘要（只告知、不阻塞）─────────────────────────────────────
+# 刻意**不**做逐步 y/N 确认：一键安装器要能在 curl | sh、CI、Ansible 等
+# 无人值守场景跑完，任何等输入的环节都会把它变成"卡住的自动化"。交互用户
+# 需要的其实是"知道它要动我机器哪里"，所以把清单一次摊开，取消靠 Ctrl-C。
+cat <<EOF
+install: 将以 root 改动本机（现在按 Ctrl-C 可取消）：
+  · 命令入口   $BIN_DST、$PREFIX/bin/forkpanel、$PREFIX/bin/fp
+  · 配置/单元   $CONF_FILE（已存在则保留）、/etc/systemd/system/panel*.service|timer
+  · 日志策略   /etc/systemd/journald.conf.d/forkpanel.conf，并重启 systemd-journald
+  · 目录       $CONF_DIR(0750) $DATA_DIR(0700) $LOG_DIR(0750) $SITE_ROOT(0755)
+  · 服务       enable 并立即 start/restart panel + 探活 timer（开机自启）
+  · 不创建 owner 账号；不改动 $SITE_ROOT 下已有站点内容
+EOF
 
 install -m 0755 "$BIN_SRC" "$BIN_DST"
 echo "· 二进制 → $BIN_DST"
@@ -231,10 +256,23 @@ fi
 # （事件循环卡死、监听 socket 丢失但主线程没退）。每分钟探一次 /api/v1/version，
 # 连续两次失败才重启——给瞬时抖动留机会，避免误把好服务重启掉。
 # 不需要可删掉这两行 + 执行 panel healthcheck --uninstall。
-"$BIN_DST" --config "$CONF_FILE" healthcheck --install >/dev/null
+# ⚠ 与上面"启动失败不带崩 set -e"同一条诚实性原则：走到这里时二进制 / 目录 /
+#   配置 / 主单元 / 服务都已落盘，探活只是额外的"活着但不服务"看护，属于可选件。
+#   若因权限、精简镜像或受限容器写不出脚本就让整条安装以 1 退出，用户看到的是
+#   "安装失败"而面板其实已装好，连收尾的初始化引导都打印不出来。故失败照实告警，
+#   但退出码仍只表示"安装是否成功"。
+HC_OK=false
+if "$BIN_DST" --config "$CONF_FILE" healthcheck --install >/dev/null; then
+  HC_OK=true
+fi
 systemctl daemon-reload
-systemctl enable --now panel-healthcheck.timer >/dev/null
-echo "· 外部探活已安装（每分钟一次，连续两次失败才重启）"
+TIMER_OK=false
+systemctl enable --now panel-healthcheck.timer >/dev/null 2>&1 && TIMER_OK=true
+if [ "$HC_OK" = "true" ] && [ "$TIMER_OK" = "true" ]; then
+  echo "· 外部探活已安装（每分钟一次，连续两次失败才重启）"
+else
+  echo "· ⚠ 外部探活未完整启用（面板本身不受影响）：检查 $DATA_DIR 写权限后重跑安装" >&2
+fi
 
 case "$RUN_STATE" in
   up)      echo "· 服务已启动并在端口 $PORT 监听" ;;
@@ -242,11 +280,44 @@ case "$RUN_STATE" in
   *)       echo "· ⚠ 已安装但本次未启动：journalctl -u panel -n 50 --no-pager" >&2 ;;
 esac
 
+# ── 收尾：把"下一步做什么"按真实运行态说清 ────────────────────────────
+# 官方安装刻意不自动建 owner（无口令 setup 窗口会让同机进程抢注 root 面板）。
+# 但"不建账号"不等于"把用户丢在半路"：Web 首访本来就会自动进初始化向导，
+# 这里再按 /api/v1/auth/status 把入口、隧道、令牌获取方式直接摊在安装输出里。
+# 判据取运行时真实状态，不猜"是不是首次"（升级 / 重装 / 服务没起结论都不同）。
+# 令牌不打印：它只在 journald 与 0600 文件里，页面「从文件读取」经 loopback 取。
+BOOTSTRAP_STATE="unknown"
+if [ "$RUN_STATE" = "up" ] && command -v curl >/dev/null 2>&1; then
+  # --noproxy '*'：本机设了 http_proxy 时 curl 会把回环请求也发去代理 ⇒ 假阴性
+  STATUS_JSON="$(curl -fsS --noproxy '*' --max-time 2 \
+    "http://127.0.0.1:$PORT/api/v1/auth/status" 2>/dev/null || true)"
+  if grep -q '"needs_bootstrap"[[:space:]]*:[[:space:]]*true' <<< "$STATUS_JSON"; then
+    BOOTSTRAP_STATE="needed"
+  elif grep -q '"needs_bootstrap"[[:space:]]*:[[:space:]]*false' <<< "$STATUS_JSON"; then
+    BOOTSTRAP_STATE="done"
+  fi
+fi
+case "$BOOTSTRAP_STATE:$RUN_STATE" in
+  needed:up)
+    INIT_GUIDE="  下一步｜首次初始化（必须完成才能登录）
+    ① 本机浏览器打开  http://127.0.0.1:$PORT  → 自动进入「初始化面板」
+       远程先建隧道  ssh -L $PORT:127.0.0.1:$PORT <user>@<server>
+    ② 引导令牌：页面点「从文件读取」自动填入；或 journalctl -u panel -n 50 --no-pager
+    ③ 无人值守：sudo $BIN_DST --config $CONF_FILE init --owner <用户名> --owner-pass '<强口令>'" ;;
+  done:up)
+    INIT_GUIDE="  下一步｜已初始化：打开 http://127.0.0.1:$PORT 用现有 owner 账号登录" ;;
+  *)
+    INIT_GUIDE="  下一步｜⚠ 未能确认服务在监听：先按上面的诊断确认服务，再完成初始化
+    ① 本机浏览器打开  http://127.0.0.1:$PORT  → 无 owner 时自动进入「初始化面板」
+       远程先建隧道  ssh -L $PORT:127.0.0.1:$PORT <user>@<server>
+    ② 引导令牌：页面点「从文件读取」自动填入；或 journalctl -u panel -n 50 --no-pager" ;;
+esac
+
 cat <<EOF
 
 ForkPanel 已安装（端口 $PORT，默认仅本机可访问）
   面板地址   http://127.0.0.1:$PORT
-  引导令牌   journalctl -u panel -n 50 --no-pager
+$INIT_GUIDE
   配置面板   sudo panel            # TTY 下直接进交互菜单；看状态用 panel config status
   改端口/地址 sudo panel config set port <N> --yes   # 改监听地址用 set bind，非回环需 --yes；改前自动快照、失败回滚
   公网访问   sudo panel expose -d <域名> -a <出口IP>/32

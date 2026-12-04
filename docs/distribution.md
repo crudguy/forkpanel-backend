@@ -9,15 +9,20 @@ ForkPanel 以**单一静态二进制 + 一键安装器**的形式分发。用户
 TAG=v0.1.0
 wget -O get-panel.sh https://raw.githubusercontent.com/crudguy/forkpanel-backend/$TAG/deploy/get-panel.sh
 # curl 备选：curl -fSL --retry 5 --retry-delay 2 -o get-panel.sh <同一 URL>
-sudo sh get-panel.sh
+sudo bash get-panel.sh
 ```
 
 > 若 `raw.githubusercontent.com` 持续掉线（中国大陆常见）：可用代理 `https_proxy=http://<代理>:port wget -O get-panel.sh <同 URL>` 下载，
 > 或把仓库导入 Gitee 等国内镜像后从镜像拉脚本。脚本到手后，其内部二进制下载已支持 `PANEL_MIRRORS` / 代理（见下文"切换到自建 / 镜像源"），全链路即稳。
 
-安装器会：检测架构（amd64/arm64）→ 从 GitHub Releases 下载对应 tarball → **用内嵌 ed25519 公钥验签** → 验过才解包 → 执行 `install.sh`（建目录、随机端口、systemd 单元、外部探活）。
+安装器会：检测架构（amd64/arm64）→ 从 GitHub Releases 下载对应 tarball → **用内嵌 ed25519 公钥验签** → 验过才解包 → 执行 `install.sh`（建目录、随机端口、systemd 单元、外部探活）。安装前打印一次影响摘要（不阻塞、不等确认），装完按运行态给出初始化 / 登录的下一步。
 
 > 需要 root（面板要管理系统服务/防火墙）。请 `sudo` 或 root 执行。
+
+> **一律用 `bash` 执行**（`sudo bash get-panel.sh`）：安装器与 tarball 内的 `install.sh`
+> 都是 bash 脚本（数组 / here-string / 端口随机化的 `RANDOM`）。`/bin/sh=dash` 的发行版
+> 用 `sh` 调用会语法失败，或让端口随机化失效；两个脚本开头都有 `BASH_VERSION` 自检，
+> 用错解释器会当场提示，不会留下半装状态。
 
 ## 安装指定版本
 
@@ -25,7 +30,7 @@ sudo sh get-panel.sh
 # 两步法：TAG 钉死取脚本的版本（信任根），PANEL_VERSION 只影响执行时下载的二进制
 TAG=v0.1.0
 wget -O get-panel.sh https://raw.githubusercontent.com/crudguy/forkpanel-backend/$TAG/deploy/get-panel.sh
-PANEL_VERSION=0.1.0 sudo -E sh get-panel.sh
+PANEL_VERSION=0.1.0 sudo -E bash get-panel.sh
 ```
 
 ## 仅下载验签、不安装（调试 / 审计）
@@ -34,7 +39,7 @@ PANEL_VERSION=0.1.0 sudo -E sh get-panel.sh
 # 两步法：先下载，再传 --no-install 仅验签不安装
 TAG=v0.1.0
 wget -O get-panel.sh https://raw.githubusercontent.com/crudguy/forkpanel-backend/$TAG/deploy/get-panel.sh
-sudo sh get-panel.sh --no-install
+sudo bash get-panel.sh --no-install
 ```
 产物留在临时目录（脚本会打印路径），不触动系统。
 
@@ -43,7 +48,7 @@ sudo sh get-panel.sh --no-install
 安装器在**交互终端**（tty）里会显示下载进度，非交互（CI / 管道 / `sudo` 捕获输出）时保持静默：
 
 - **进度条（带 ETA）**：`curl` 走自带进度仪表（百分比 + 剩余时间），`wget` 去掉 `-q` 同样带 ETA。
-- **断点续传**：下载被打断（断网 / 断电 / Ctrl-C）后，重跑 `sudo sh get-panel.sh` 会**从断点继续**，
+- **断点续传**：下载被打断（断网 / 断电 / Ctrl-C）后，重跑 `sudo bash get-panel.sh` 会**从断点继续**，
   无需从头下载。半成品按"来源 URL"分别缓存，只有同一 URL 才续传、换源自动避让；装完 / 验签失败
   / 全部源失败即清理，**不按时间堆积**。
 - **缓存目录**：默认 `~/.cache/forkpanel-install`（root 为 `/root/.cache/forkpanel-install`），可用
@@ -53,7 +58,7 @@ sudo sh get-panel.sh --no-install
 
 ```bash
 # 覆盖续传缓存目录（可选）
-PANEL_CACHE_DIR=/data/forkpanel-cache sudo -E sh get-panel.sh
+PANEL_CACHE_DIR=/data/forkpanel-cache sudo -E bash get-panel.sh
 ```
 
 ## 切换到自建 / 镜像源
@@ -64,7 +69,7 @@ PANEL_CACHE_DIR=/data/forkpanel-cache sudo -E sh get-panel.sh
 # 两步法：先下载钉死版本 tag（$TAG）的脚本，执行时切到自建/镜像源
 TAG=v0.1.0
 wget -O get-panel.sh https://raw.githubusercontent.com/crudguy/forkpanel-backend/$TAG/deploy/get-panel.sh
-PANEL_RELEASE_BASE=https://releases.forkpanel.dev sudo -E sh get-panel.sh
+PANEL_RELEASE_BASE=https://releases.forkpanel.dev sudo -E bash get-panel.sh
 ```
 
 ## 更新
@@ -74,7 +79,7 @@ PANEL_RELEASE_BASE=https://releases.forkpanel.dev sudo -E sh get-panel.sh
 - **面板自带**（装好之后，推荐）：`sudo panel upgrade` —— 下载签名 tarball、用内嵌公钥
   验签、调用包内 install.sh；失败自动回滚旧二进制。`sudo panel upgrade --check` 只检查
   有没有新版本，不下载。
-- **重跑安装器**：`sudo sh get-panel.sh` —— 下载 + 验签 + 覆盖二进制。
+- **重跑安装器**：`sudo bash get-panel.sh` —— 下载 + 验签 + 覆盖二进制。
 
 两种方式都**不会覆盖** `/etc/forkpanel/config.toml`（端口等保留）。
 

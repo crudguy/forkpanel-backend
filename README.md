@@ -17,17 +17,18 @@
 TAG=v0.1.0
 wget -O get-panel.sh https://raw.githubusercontent.com/crudguy/forkpanel-backend/$TAG/deploy/get-panel.sh
 # 没有 wget 时：curl -fSL --retry 5 --retry-delay 2 -o get-panel.sh <同一 URL>
-sudo sh get-panel.sh
+sudo bash get-panel.sh
 ```
 
-装完后从日志取一次性初始化令牌，浏览器打开对应端口完成引导：
+装完按安装输出末尾的「下一步」块完成初始化：浏览器打开 `http://127.0.0.1:<端口>` 会
+**自动进入首启向导**，令牌点页面上的「从文件读取」即可填入（也可
+`journalctl -u panel -n 50 --no-pager` 查看）。安装输出不打印令牌。
 
-```bash
-journalctl -u panel -n 50 --no-pager      # 找到引导令牌
-```
+> 安装器与 `install.sh` 都必须用 **bash** 执行：`/bin/sh=dash` 的发行版用 `sh` 调用
+> 会语法失败或让随机端口失效，脚本开头的解释器自检会当场给出提示。
 
 > **下载进度与断点续传**：交互终端下安装器会显示**下载进度（百分比 + 剩余时间 ETA）**；
-> 若中途断网 / 断电 / 按 Ctrl-C，重跑 `sudo sh get-panel.sh` 即**从断点继续**，无需从头下载。
+> 若中途断网 / 断电 / 按 Ctrl-C，重跑 `sudo bash get-panel.sh` 即**从断点继续**，无需从头下载。
 > 续传半成品默认缓存在 `~/.cache/forkpanel-install`（root 为 `/root/.cache/forkpanel-install`），可用
 > `PANEL_CACHE_DIR` 覆盖；下载完成 / 验签失败 / 全部源失败即自动清理，不按时间堆积。
 > 仅 `PANEL_VERSION` 指定版本才续传，`latest`（默认）每次全新下载，避免"最新版"内容漂移错位。

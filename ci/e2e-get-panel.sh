@@ -5,6 +5,8 @@
 #   - PANEL_RELEASE_BASE 钉死单源（成功 / 死源无兜底→诊断退出）
 #   - 内嵌公钥与测试公钥互不通用（密钥隔离）
 #   - 断点续传：预置半成品 + Range 服务器，断言确实续传（206）且产物完整验签通过
+#   - 安装阶段确实用 bash 跑 install.sh（sh 绕过 shebang 会毁掉端口随机化）
+#   - 用 sh 执行安装器必须被明确拒绝，不得退化成一堆 dash 语法错
 #
 # 用本地 python http.server 冒充多个"下载源"目录；用自签 ed25519 测试密钥验签。
 #
@@ -13,7 +15,9 @@
 #   改这段 Range 逻辑时，请把改动反向同步进该 skill，避免两处漂移。
 set -uo pipefail
 
-GP="$(cd "$(dirname "$0")/.." && pwd)/deploy/get-panel.sh"
+# 可用 PANEL_GET_PANEL_SH 指向副本：负向对照要证明「把 bash 调用改回 sh」会被
+# 场景 9 抓红，同时仓库工作区全程不动（比 git checkout 还原安全）。
+GP="${PANEL_GET_PANEL_SH:-$(cd "$(dirname "$0")/.." && pwd)/deploy/get-panel.sh}"
 [ -f "$GP" ] || { echo "找不到 $GP" >&2; exit 1; }
 
 ROOT="$(mktemp -d)"
@@ -27,7 +31,12 @@ openssl genpkey -algorithm ed25519 -out "$ROOT/rogue.key" 2>/dev/null   # 攻击
 # ---- 构造 tarball 内容 + 各源目录 ----
 mkdir -p "$ROOT/payload" "$ROOT/good" "$ROOT/dead" "$ROOT/rogue" "$ROOT/tampered"
 printf '#!/bin/sh\necho panel-test\n' > "$ROOT/payload/panel"
-printf '#!/bin/sh\necho install\n'     > "$ROOT/payload/install.sh"
+# 安装器桩自带「必须 bash」断言：get-panel.sh 若退回用 sh 调用（绕过 shebang），
+# 这条正常安装用例会直接变红，而不是等真机上 dash 把 RANDOM 弄坏才暴露。
+printf '%s\n' '#!/usr/bin/env bash' \
+  '# E2E 桩：被 sh 调用（绕过 shebang）时必须失败。' \
+  '[ -n "${BASH_VERSION:-}" ] || { echo "install.sh 必须由 bash 执行" >&2; exit 1; }' \
+  'echo install-ran-under-bash' > "$ROOT/payload/install.sh"
 printf '[server]\nport = 2083\n'        > "$ROOT/payload/config.toml"
 # --owner=0 --group=0：让归档记录 uid 0，避免 unshare 伪 root 下 tar 还原外域 uid 报错
 # （真实环境 root 解包到数字 uid 不会失败；此处仅为 E2E 可复现）。
@@ -58,8 +67,10 @@ done
 
 # ---- 运行器：在伪 root 下跑 get-panel.sh（--no-install），捕获输出与退出码 ----
 # 统一把 PANEL_CACHE_DIR 关进 $ROOT/cache，避免 E2E 触碰真实 /var/cache 或 $HOME。
-run_gp() {  # run_gp <env 赋值...>
-  OUT="$(unshare -r env "$@" PANEL_CACHE_DIR="$ROOT/cache" bash "$GP" --no-install 2>&1)"; RC=$?
+run_gp() {  # run_gp [--install] <env 赋值...>；默认 --no-install
+  local extra=(--no-install)
+  if [ "${1:-}" = "--install" ]; then extra=(); shift; fi
+  OUT="$(unshare -r env "$@" PANEL_CACHE_DIR="$ROOT/cache" bash "$GP" "${extra[@]}" 2>&1)"; RC=$?
 }
 
 pass=0; fail=0
@@ -162,6 +173,17 @@ check "确实触发了续传（Range 服务器收到带 Range 的请求）" \
   'grep -q "1" "$RANGE_LOG"'
 # 产物完整由上面的「签名 OK」保证（openssl 对整份 tarball 验签，残缺/错位必失败）；
 # 缓存文件在 --no-install 退出时已被清理，故不再比对磁盘大小。
+
+echo "==> 场景 9：真跑安装路径，install.sh 必须在 bash 下执行"
+# 桩在 BASH_VERSION 缺失时退出 1；只有 get-panel.sh 显式用 bash 调用才会打印标记。
+run_gp --install "PANEL_RELEASE_BASE=http://127.0.0.1:$PORT/good" "PANEL_PUBKEY_FILE=$ROOT/test.pub.pem"
+check "正常安装 rc=0 且 install.sh 确实在 bash 下执行" \
+  '[ "$RC" -eq 0 ] && printf "%s" "$OUT" | grep -q "install-ran-under-bash" && printf "%s" "$OUT" | grep -q "完成"'
+
+echo "==> 场景 10：用 sh 执行安装器必须被明确拒绝"
+OUT="$(unshare -r env PANEL_CACHE_DIR="$ROOT/cache" sh "$GP" --no-install 2>&1)"; RC=$?
+check "sh 调用退出非 0 且给出『请用 bash 执行』提示" \
+  '[ "$RC" -ne 0 ] && printf "%s" "$OUT" | grep -q "请用 bash 执行"'
 
 echo
 echo "=========================================="
