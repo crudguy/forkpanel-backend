@@ -656,6 +656,32 @@ fn after_action() -> Result<bool> {
     }
 }
 
+/// 卸载确认词：与 API confirm_token 同口径（trim 后精确相等）。
+/// 卸载会移除二进制与 systemd 单元，必须显式确认，不能靠敲回车顺手触发。
+fn is_uninstall_confirm(token: &str) -> bool {
+    token.trim() == "确认卸载面板"
+}
+
+/// 菜单第 9 项：复用改网络配置时的同一套重启逻辑，不另起一份实现。
+/// Deferred（无 systemd / 未 enable）如实说明，不谎报「已重启」。
+fn do_restart_from_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
+    match restart_panel_service()? {
+        RestartOutcome::Deferred => {
+            println!("· 面板未在本次真正重启（原因见上），下一次启动生效。");
+            Ok(())
+        }
+        RestartOutcome::Restarted => {
+            let layout = build_layout(os, None);
+            let cfg = load_cfg(cli, &layout)?;
+            verify_panel_reachable(&cfg).map_err(|e| PanelError::Internal(format!(
+                "面板已重启但无法连接：{e}"
+            )))?;
+            println!("· 已验证面板重启后可达。");
+            Ok(())
+        }
+    }
+}
+
 /// 调用 `deploy/expose-public.sh`（路径经 `panel_os::paths` 抽象，业务层不硬编码）。
 ///
 /// 薄壳：Rust 只负责收输入 + 同款校验 + 透传，绝不重写脚本的 fail-closed 逻辑
@@ -1017,8 +1043,9 @@ fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
         println!("  6) 升级面板（自动升级）");
         println!("  7) 卸载面板");
         println!("  8) 查看全部命令");
+        println!("  9) 重启面板");
         println!("  0) 退出（直接回车同样是退出）");
-        let choice = match read_menu_choice("选择 [1-8，回车退出]：", false)? {
+        let choice = match read_menu_choice("选择 [1-9，回车退出]：", false)? {
             MenuChoice::Value(v) => v,
             MenuChoice::Back | MenuChoice::Exit => break,
         };
@@ -1089,18 +1116,29 @@ fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
                 }
             }
             "7" => {
-                // 卸载不再回显菜单：成功时进程还在内存里（删文件不影响在跑的进程），
-                // 失败时错误已如实打印，再弹「返回上级/退出」只会让人误以为没卸干净。
-                if let Err(e) = run_subcommand(cli, Cmd::Uninstall) {
-                    eprintln!("panel: {e}");
+                // 二次确认必须精确匹配；取消是「一次执行」，走统一收尾展示信息。
+                let token = prompt_line("输入「确认卸载面板」以卸载（数据/配置会保留）：")?;
+                if !is_uninstall_confirm(&token) {
+                    println!("已取消（确认词不匹配），未卸载。");
                 } else {
-                    println!("面板已卸载，正在退出菜单。");
+                    // 卸载不再回显菜单：成功时进程还在内存里（删文件不影响在跑的进程），
+                    // 失败时错误已如实打印，再弹「返回上级/退出」只会让人误以为没卸干净。
+                    if let Err(e) = run_subcommand(cli, Cmd::Uninstall) {
+                        eprintln!("panel: {e}");
+                    } else {
+                        println!("面板已卸载，正在退出菜单。");
+                    }
+                    exit_now = true;
                 }
-                exit_now = true;
             }
             "8" => {
                 let _ = Cli::command().print_help();
                 println!();
+            }
+            "9" => {
+                if let Err(e) = do_restart_from_menu(cli, os) {
+                    eprintln!("panel: {e}");
+                }
             }
             // "0" / q / Q / 空行已由 read_menu_choice 归类为 Exit，不会走到这里。
             _ => eprintln!("无效选择：{choice}"),
@@ -1241,8 +1279,8 @@ fn init_tracing() {
 #[cfg(test)]
 mod menu_tests {
     use super::{
-        classify_menu_choice, expose_allow_from_public_ip, is_upgrade_confirm,
-        upgrade_version_input, MenuChoice,
+        classify_menu_choice, expose_allow_from_public_ip, is_uninstall_confirm,
+        is_upgrade_confirm, upgrade_version_input, MenuChoice,
     };
 
     #[test]
@@ -1343,6 +1381,30 @@ mod menu_tests {
         assert!(arm.contains("upgrade_version_input("), "版本须过校验");
         assert!(arm.contains("Cmd::Upgrade"), "必须委派给真子命令");
         assert!(src.contains("$TAG/deploy/get-panel.sh"), "发版守卫要求的钉版样板必须保留");
+    }
+
+    #[test]
+    fn uninstall_confirm_requires_exact_word() {
+        assert!(is_uninstall_confirm("确认卸载面板"));
+        assert!(is_uninstall_confirm("  确认卸载面板  "));
+        for bad in ["确认卸载", "卸载", "y", ""] {
+            assert!(!is_uninstall_confirm(bad), "{bad:?} 不得当作卸载确认");
+        }
+    }
+
+    /// 判据剔注释后指向 run_menu 生产段与重启函数，防止「写了函数没挂菜单」。
+    #[test]
+    fn uninstall_confirm_and_restart_are_wired_into_menu() {
+        let src = panel_testutil::production_source(include_str!("main.rs"));
+        let body = src.split("fn run_menu(").nth(1).expect("run_menu 存在")
+            .split("fn run_subcommand(").next().expect("结束锚点存在");
+        assert!(body.contains("is_uninstall_confirm(&token)"), "卸载必须二次确认");
+        assert!(body.contains("do_restart_from_menu(cli, os)"), "菜单第 9 项必须真重启");
+        assert!(body.contains("9) 重启面板"), "主菜单须展示重启入口");
+        let restart = src.split("fn do_restart_from_menu(").nth(1).expect("重启函数存在")
+            .split("/// 调用 `deploy/expose-public.sh`").next().expect("结束锚点存在");
+        assert!(restart.contains("RestartOutcome::Deferred"), "未真正重启须如实说明");
+        assert!(restart.contains("verify_panel_reachable("), "重启后须验证可达，不能谎报成功");
     }
 }
 
