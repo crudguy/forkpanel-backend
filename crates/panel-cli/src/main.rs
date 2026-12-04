@@ -1014,7 +1014,7 @@ fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
         println!("  3) 修改监听地址（含公网风险确认）");
         println!("  4) 修改用户口令（调用 panel passwd）");
         println!("  5) 公网暴露（自动执行）");
-        println!("  6) 升级面板");
+        println!("  6) 升级面板（自动升级）");
         println!("  7) 卸载面板");
         println!("  8) 查看全部命令");
         println!("  0) 退出（直接回车同样是退出）");
@@ -1080,7 +1080,14 @@ fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
                     eprintln!("panel: {e}");
                 }
             }
-            "6" => print_upgrade_help(),
+            "6" => {
+                match do_upgrade_from_menu(cli) {
+                    Ok(SubmenuFlow::Done) => {}
+                    Ok(SubmenuFlow::Back) => continue,
+                    Ok(SubmenuFlow::Exit) => exit_now = true,
+                    Err(e) => eprintln!("panel: {e}"),
+                }
+            }
             "7" => {
                 // 卸载不再回显菜单：成功时进程还在内存里（删文件不影响在跑的进程），
                 // 失败时错误已如实打印，再弹「返回上级/退出」只会让人误以为没卸干净。
@@ -1155,12 +1162,72 @@ fn do_expose_from_menu(cli: &Cli) -> Result<()> {
     })
 }
 
-fn print_upgrade_help() {
-    println!("升级（下载签名二进制 → 验签 → 替换并重启；配置与数据保留）：");
-    println!("  TAG=v0.1.0   # 钉到已发布版本；换版只改这里");
-    println!("  wget -O get-panel.sh https://raw.githubusercontent.com/crudguy/forkpanel-backend/$TAG/deploy/get-panel.sh");
-    println!("  sudo sh get-panel.sh");
-    println!("注：PANEL_VERSION 不带 v 前缀（脚本自己拼 /v<版本>）。");
+/// 升级子菜单的导航结果：Done=已执行走统一收尾，Back=回主菜单，Exit=退出命令行。
+#[derive(Debug, PartialEq, Eq)]
+enum SubmenuFlow {
+    Done,
+    Back,
+    Exit,
+}
+
+/// 版本输入纯函数：空 = 最新版本；否则要求 semver 形态并补 v 前缀，与
+/// `upgrade::normalize_tag` 的目标形态一致（升级侧仍以 --version 原样请求）。
+fn upgrade_version_input(raw: &str) -> std::result::Result<Option<String>, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let core = s.strip_prefix('v').or_else(|| s.strip_prefix('V')).unwrap_or(s);
+    if panel_os::release::parse_core(core).is_some() {
+        Ok(Some(format!("v{core}")))
+    } else {
+        Err("版本号格式应为 v0.1.0 或 0.1.0（rc 版可写 v0.1.0-rc1）".into())
+    }
+}
+
+/// 升级确认词：与 API 侧 confirm_token 同口径（trim 后精确相等，不接受 yes/是 等模糊词）。
+fn is_upgrade_confirm(token: &str) -> bool {
+    token.trim() == "确认升级"
+}
+
+/// 菜单第 6 项：选版本 → 二次确认 → 真执行 `panel upgrade`。
+fn do_upgrade_from_menu(cli: &Cli) -> Result<SubmenuFlow> {
+    println!("升级：下载签名发行包 → 验签 → 替换并重启；配置与数据保留。");
+    // 钉死 tag 的手工安装样板保留在菜单里：发版门禁要求本文件仍展示它。
+    println!("手工钉版示例：wget -O get-panel.sh https://raw.githubusercontent.com/crudguy/forkpanel-backend/$TAG/deploy/get-panel.sh");
+    let pick = read_menu_choice(
+        "  1) 最新版本\n  2) 指定版本\n选择 [1-2，r 返回上级，回车退出]：", true)?;
+    let choice = match pick {
+        MenuChoice::Value(v) => v,
+        MenuChoice::Back => return Ok(SubmenuFlow::Back),
+        MenuChoice::Exit => return Ok(SubmenuFlow::Exit),
+    };
+    let version = match choice.as_str() {
+        "1" => None,
+        "2" => {
+            let raw = prompt_line("版本号（如 v0.1.0）：")?;
+            upgrade_version_input(&raw)
+                .map_err(|e| PanelError::Validation { field: "version", reason: e })?
+        }
+        _ => return Err(PanelError::Validation {
+            field: "version", reason: "无效选择".into(),
+        }),
+    };
+    let target = version.clone().unwrap_or_else(|| "最新版本".into());
+    println!("· 目标版本：{target}");
+    let token = prompt_line("输入「确认升级」以执行：")?;
+    if !is_upgrade_confirm(&token) {
+        println!("已取消（确认词不匹配），未升级。");
+        return Ok(SubmenuFlow::Done);
+    }
+    run_subcommand(cli, Cmd::Upgrade {
+        check: false,
+        dry_run: false,
+        version,
+        base_url: None,
+        pubkey_file: None,
+    })?;
+    Ok(SubmenuFlow::Done)
 }
 
 fn init_tracing() {
@@ -1173,7 +1240,10 @@ fn init_tracing() {
 
 #[cfg(test)]
 mod menu_tests {
-    use super::{classify_menu_choice, expose_allow_from_public_ip, MenuChoice};
+    use super::{
+        classify_menu_choice, expose_allow_from_public_ip, is_upgrade_confirm,
+        upgrade_version_input, MenuChoice,
+    };
 
     #[test]
     fn blank_or_quit_always_exits_the_command_line() {
@@ -1204,7 +1274,7 @@ mod menu_tests {
         let body = src.split("fn run_menu(").nth(1).expect("run_menu 定义存在")
             .split("fn run_subcommand(").next().expect("结束锚点存在");
         assert_eq!(body.matches("read_menu_choice(").count(), 2,
-            "主菜单与监听地址子菜单各读一次导航键");
+            "run_menu 内主菜单与监听地址子菜单各读一次；升级子菜单由自己的守卫钉住");
         assert_eq!(body.matches("after_action()").count(), 1,
             "所有执行分支共用一处收尾，不能漏");
         assert!(!body.contains("prompt_line(\"选择"), "不得退回空行重显菜单的旧读法");
@@ -1232,10 +1302,47 @@ mod menu_tests {
         assert!(body.contains("do_expose_from_menu(cli)"), "菜单第 5 项必须真执行");
         assert!(!body.contains("print_expose_help"), "不得退回只打印引导命令");
         let arm = src.split("fn do_expose_from_menu(").nth(1).expect("执行函数存在")
-            .split("fn print_upgrade_help(").next().expect("结束锚点存在");
+            .split("fn do_upgrade_from_menu(").next().expect("结束锚点存在");
         assert!(arm.contains("validate_expose_domain("), "域名须过共享校验");
         assert!(arm.contains("expose_allow_from_public_ip("), "出口 IP 须过共享校验");
         assert!(arm.contains("Cmd::Expose"), "必须委派给真子命令");
+    }
+
+    #[test]
+    fn upgrade_version_accepts_latest_and_semver_only() {
+        assert_eq!(upgrade_version_input(""), Ok(None), "空 = 最新版本");
+        assert_eq!(upgrade_version_input("  "), Ok(None));
+        assert_eq!(upgrade_version_input("0.1.0"), Ok(Some("v0.1.0".into())));
+        assert_eq!(upgrade_version_input("v0.1.0-rc1"), Ok(Some("v0.1.0-rc1".into())));
+        for bad in ["latest", "1.2", "v", "abc.def.ghi"] {
+            assert!(upgrade_version_input(bad).is_err(), "{bad:?} 不能当版本号");
+        }
+    }
+
+    #[test]
+    fn upgrade_confirm_requires_exact_word() {
+        assert!(is_upgrade_confirm("确认升级"));
+        assert!(is_upgrade_confirm("  确认升级  "));
+        for bad in ["确认", "yes", "是", ""] {
+            assert!(!is_upgrade_confirm(bad), "{bad:?} 不得当作升级确认");
+        }
+    }
+
+    /// 判据剔注释后指向菜单分支与升级执行函数，防止纯函数写了没人用。
+    #[test]
+    fn upgrade_menu_item_asks_version_and_confirmation() {
+        let src = panel_testutil::production_source(include_str!("main.rs"));
+        let body = src.split("fn run_menu(").nth(1).expect("run_menu 存在")
+            .split("fn run_subcommand(").next().expect("结束锚点存在");
+        assert!(body.contains("do_upgrade_from_menu(cli)"), "菜单第 6 项必须真执行");
+        assert!(!body.contains("print_upgrade_help"), "不得退回只打印引导命令");
+        let arm = src.split("fn do_upgrade_from_menu(").nth(1).expect("执行函数存在")
+            .split("fn init_tracing(").next().expect("结束锚点存在");
+        assert_eq!(arm.matches("read_menu_choice(").count(), 1, "版本选择是子菜单");
+        assert!(arm.contains("is_upgrade_confirm("), "必须二次确认");
+        assert!(arm.contains("upgrade_version_input("), "版本须过校验");
+        assert!(arm.contains("Cmd::Upgrade"), "必须委派给真子命令");
+        assert!(src.contains("$TAG/deploy/get-panel.sh"), "发版守卫要求的钉版样板必须保留");
     }
 }
 
