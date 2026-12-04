@@ -40,9 +40,14 @@ fn path_layout_is_usable() {
     let os = adapter();
     let p = os.paths();
     for dir in [p.config_dir(), p.data_dir(), p.log_dir(), p.cache_dir(),
-                p.tmp_dir(), p.site_root(), p.backup_dir(), p.script_dir()] {
+                p.tmp_dir(), p.site_root(), p.backup_dir(), p.script_dir(),
+                p.site_log_dir()] {
         assert!(!dir.as_os_str().is_empty(), "path must not be empty");
     }
+    // 站点日志目录必须在数据根下：建站写入方与日志页读取方都从这里取，
+    // 任何实现把它放回 <log>/web 都会让日志页列不出建站生成的日志。
+    assert!(p.site_log_dir().starts_with(p.data_dir()),
+        "site_log_dir must live under data_dir");
     assert!(!p.default_web_user().is_empty());
     assert!(p.sqlite_path().ends_with("panel.db"));
 }

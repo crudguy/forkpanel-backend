@@ -23,7 +23,7 @@ impl LinuxLogs {
     /// 是否至少有一个可用日志源（journald 或站点日志文件）。能力位据此判定。
     pub fn available(&self) -> bool {
         if self.has_journal() { return true; }
-        std::fs::read_dir(self.paths.web_log_dir())
+        std::fs::read_dir(self.paths.site_log_dir())
             .map(|rd| rd.flatten().any(|e| {
                 let n = e.file_name().to_string_lossy().to_string();
                 n.ends_with(".access.log") || n.ends_with(".error.log")
@@ -36,7 +36,7 @@ impl LinuxLogs {
         let rest = id.strip_prefix("site:")?;
         let (stem, which) = rest.split_once('/')?;
         let ext = match which { "access" => "access.log", "error" => "error.log", _ => return None };
-        Some(self.paths.web_log_dir().join(format!("{stem}.{ext}")))
+        Some(self.paths.site_log_dir().join(format!("{stem}.{ext}")))
     }
 }
 
@@ -180,8 +180,8 @@ impl LogProvider for LinuxLogs {
             v.push(LogSource { id: "system".into(), label: "系统日志（journald）".into(), kind: LogSourceKind::System });
             v.push(LogSource { id: "panel".into(), label: "面板日志（journald）".into(), kind: LogSourceKind::Panel });
         }
-        // 站点访问/错误日志（扫描 web_log_dir；无需 DB）
-        let dir = self.paths.web_log_dir();
+        // 站点访问/错误日志（扫描 site_log_dir，与建站写入方同源；无需 DB）
+        let dir = self.paths.site_log_dir();
         if let Ok(rd) = std::fs::read_dir(&dir) {
             let mut items: Vec<(String, String, LogSourceKind)> = Vec::new();
             for e in rd.flatten() {
@@ -237,6 +237,64 @@ impl LogProvider for LinuxLogs {
             return Ok(rx);
         }
         unsupported!("logs.follow: 无 journald 且非文件源")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::PathLayout;
+
+    /// 真行为测试：日志页只能从「建站写入的那一个目录」发现站点日志。
+    ///
+    /// 曾经 provider 扫 `<log>/web`、`sites` 写 `<data>/log`：两边都不报错、
+    /// 编译与既有单测全绿，只是日志页永远列不出新建站点的日志。断言必须落在
+    /// "真建文件 → 真跑 sources/read"，只读源码字符串挡不住这种分叉。
+    #[tokio::test]
+    async fn site_log_sources_come_from_the_writers_directory_only() {
+        let root = std::env::temp_dir().join(format!(
+            "panel-site-log-sources-{}", std::process::id()));
+        let data = root.join("data");
+        let logs_root = root.join("log");
+        let writer_dir = data.join("log");
+        let legacy_dir = logs_root.join("web");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&writer_dir).unwrap();
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(writer_dir.join("demo.access.log"),
+            b"127.0.0.1 - - [x] \"GET / HTTP/1.1\" 200\n").unwrap();
+        std::fs::write(legacy_dir.join("legacy.access.log"), b"old path\n").unwrap();
+
+        let layout = LinuxPathLayout::default().with_overrides(
+            Some(root.join("etc")), Some(root.join("www")),
+            Some(data.clone()), Some(logs_root.clone()));
+        let provider = LinuxLogs { backend: None, paths: Arc::new(layout) };
+        assert_eq!(provider.paths.site_log_dir(), writer_dir,
+            "布局必须指向建站写入方使用的目录");
+
+        assert!(provider.available(), "站点日志文件存在即应判定日志能力可用");
+        let srcs = provider.sources().await.expect("sources 必须成功");
+        assert!(srcs.iter().any(|s| s.id == "site:demo/access"),
+            "必须发现建站写入的 demo 日志：{srcs:?}");
+        assert!(!srcs.iter().any(|s| s.id == "site:legacy/access"),
+            "不得再扫描旧的 <log>/web 目录：{srcs:?}");
+
+        let resolved = provider.site_file("site:demo/access")
+            .expect("应能解析站点日志路径");
+        assert_eq!(resolved, writer_dir.join("demo.access.log"));
+        assert!(!resolved.starts_with(&legacy_dir));
+
+        // 读得到内容才是闭环：只看 sources 会让「路径对、但 tail 读不到」漏网。
+        let src = srcs.iter().find(|s| s.id == "site:demo/access").unwrap().clone();
+        let q = LogQuery {
+            lines: 10, grep: None, level: None, follow: false,
+            since_unix: None, until_unix: None,
+        };
+        let lines = provider.read(&src, q).await.expect("站点日志必须可读");
+        assert!(lines.iter().any(|l| l.text.contains("GET /")),
+            "应读到刚写入的访问日志行：{lines:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

@@ -281,7 +281,7 @@ fn directory_groups(p: &dyn panel_os::PathLayout, ws_name: &str, bin: &str) -> s
             "title": "日志存放",
             "items": [
                 item("面板运行日志", "journalctl -u panel".to_string(), Some("服务日志由 journald 管理，不落文件日志")),
-                item("站点日志", data.join("log").display().to_string(),
+                item("站点日志", p.site_log_dir().display().to_string(),
                     Some("面板建站写入：<域名>.access.log / <域名>.error.log；未开启独立日志的站点沿用 Web 服务器全局日志")),
             ]
         },
@@ -748,9 +748,9 @@ mod tests {
         assert!(advice["desc"].as_str().unwrap().contains("本地文件系统"),
             "建议必须说明本地文件系统约束");
         // 站点日志：建站实际写 <data>/log，绝不能退回旧的 <log>/web。
-        assert_eq!(path_of("log", "站点日志"), p.data_dir().join("log").display().to_string());
-        let old_web_log = p.web_log_dir().display().to_string();
-        assert!(!rows("log").iter().any(|i| i["path"].as_str() == Some(old_web_log.as_str())),
+        assert_eq!(path_of("log", "站点日志"), p.site_log_dir().display().to_string());
+        let legacy_web_log = p.log_dir().join("web").display().to_string();
+        assert!(!rows("log").iter().any(|i| i["path"].as_str() == Some(legacy_web_log.as_str())),
             "日志组不得再显示旧的 <log>/web 路径");
         // 站点根目录只归 Web 组，别在「面板自身」里重复一份。
         assert!(!rows("panel").iter().any(|i| i["label"].as_str() == Some("站点根目录")));

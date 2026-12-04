@@ -471,9 +471,11 @@ pub(super) fn split_list(v: &Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// 站点独立日志目录（021）：面板数据目录下的 `log/`。
+/// 站点独立日志目录（021）：**唯一定义在 `PathLayout::site_log_dir()`**。
+/// 建站写入方（本模块）与日志页读取方（`LinuxLogs`）都必须经此；此前两边各拼
+/// 一份，写入落在 `<data>/log`、读取却扫 `<log>/web`，日志页列不出站点日志。
 pub(crate) fn site_log_dir(state: &Shared) -> std::path::PathBuf {
-    state.os.paths().data_dir().join("log")
+    state.os.paths().site_log_dir()
 }
 
 /// 该站点的 access / error 日志路径；未开启对应开关则为 None（沿用 nginx 全局日志）。

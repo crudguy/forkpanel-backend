@@ -17,7 +17,9 @@ pub trait PathLayout: Send + Sync {
     /// 与 `web_conf_dir`（nginx）并列：都是面板部署站点时**直写**的 /etc 落点，
     /// systemd 单元的 ReadWritePaths 必须放行，否则建站在官方单元下必然 EROFS。
     fn caddy_sites_dir(&self) -> PathBuf;
-    fn web_log_dir(&self) -> PathBuf;
+    /// 站点独立日志目录（`<data_dir>/log`）：建站时由 `sites` 写入，日志页也从
+    /// 这里发现与读取。**唯一事实源**，写入方与读取方都必须经此，不得各拼一份。
+    fn site_log_dir(&self) -> PathBuf;
     fn service_dir(&self) -> PathBuf;       // systemd unit / launchd plist / 无意义时返回空
     fn cron_dir(&self) -> PathBuf;
     fn script_dir(&self) -> PathBuf;        // 计划任务脚本（受限目录，防任意命令）
@@ -54,7 +56,7 @@ impl PathLayout for std::sync::Arc<dyn PathLayout> {
     fn site_root(&self) -> PathBuf { (**self).site_root() }
     fn web_conf_dir(&self) -> PathBuf { (**self).web_conf_dir() }
     fn caddy_sites_dir(&self) -> PathBuf { (**self).caddy_sites_dir() }
-    fn web_log_dir(&self) -> PathBuf { (**self).web_log_dir() }
+    fn site_log_dir(&self) -> PathBuf { (**self).site_log_dir() }
     fn service_dir(&self) -> PathBuf { (**self).service_dir() }
     fn cron_dir(&self) -> PathBuf { (**self).cron_dir() }
     fn script_dir(&self) -> PathBuf { (**self).script_dir() }
@@ -217,7 +219,7 @@ impl PathLayout for LinuxPathLayout {
         else { PathBuf::from("/etc/nginx/conf.d") }
     }
     fn caddy_sites_dir(&self) -> PathBuf { PathBuf::from("/etc/caddy/sites") }
-    fn web_log_dir(&self) -> PathBuf { self.log_dir.join("web") }
+    fn site_log_dir(&self) -> PathBuf { self.data_dir.join("log") }
     fn service_dir(&self) -> PathBuf { PathBuf::from("/etc/systemd/system") }
     fn cron_dir(&self) -> PathBuf { PathBuf::from("/etc/cron.d") }
     fn script_dir(&self) -> PathBuf { self.data_dir.join("scripts") }
