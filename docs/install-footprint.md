@@ -76,20 +76,23 @@ conf-backups/       覆盖站点配置前的自动备份
 htpasswd/           Basic Auth 口令文件
 scripts/            计划任务脚本（受限目录，防任意命令注入）
 uploads/            分片上传的临时块
-tmp/  cache/  log/  临时 / 缓存 / 内部日志
+log/                站点独立日志（<域名>.access.log / .error.log），建站时开启
+tmp/  cache/         临时 / 缓存
 ```
 
-### 2.2 站点内容与 Web 服务器（**不在面板自己的目录里**）
+### 2.2 站点内容、Web 服务器与站点日志
 
 ```
-/var/www/<站点名>/                  站点文件（web 用户可读）
-/etc/nginx/conf.d/panel-<slug>.conf  nginx drop-in 配置（不动系统主配置）
-/var/log/forkpanel/web/<slug>.access.log 站点访问日志
+/var/www/<站点名>/                         站点文件（Web 用户可读）
+/etc/nginx/conf.d/panel-<slug>.conf         nginx drop-in 配置（不动系统主配置）
+/var/lib/forkpanel/log/<slug>.access.log    站点独立日志（面板建站时指定）
 ```
 
-> ⚠️ 注意两个位置：**站点文件不在 `/var/lib/forkpanel` 里**；**nginx 也不是面板装的**。
-> 面板只往系统的 `nginx` 的 `conf.d` 里丢一个 drop-in 文件。所以装面板**之前**机器上
-> 必须有可用的 nginx（由系统包管理器安装），否则 Web 管理能力不可用。
+> ⚠️ 三个位置别混：**站点文件在 `/var/www`**、**nginx 配置在系统 `conf.d`**、
+> **站点日志在面板数据目录 `/var/lib/forkpanel/log`**，三者都不在 `/var/log/forkpanel`。
+> nginx 也不是面板装的，面板只往系统 `nginx` 的 `conf.d` 里丢一个 drop-in 文件。
+> 所以装面板**之前**机器上必须有可用的 nginx（由系统包管理器安装），否则 Web 管理能力不可用。
+> 站点日志目录由 `PathLayout::site_log_dir()` 唯一定义，建站写入方与「日志」页读取方共用。
 
 ### 2.3 安装**不会**创建的东西
 
@@ -128,7 +131,8 @@ tmp/  cache/  log/  临时 / 缓存 / 内部日志
 - **ForkPanel**：每类数据各在标准位置。日志走 journald（`journalctl -u panel`，
   安装器已配保留上限）、备份工具认 `/var/lib`、打成 deb 也顺理成章；代价是路径分散，
   新人需查本文。
-  ⚠ `/var/log/forkpanel` 目前**不落文件日志**（该目录保留给任务输出等）。历史文档
+  ⚠ `/var/log/forkpanel` 目前**不落文件日志**（该目录保留给任务输出等）；站点独立日志
+  落在 `/var/lib/forkpanel/log`。历史文档
   「`logrotate` 认 `/var/log`」与代码注释「stderr 已重定向进日志文件」都是不实描述，
   已废止；若确需文件日志 + logrotate，见 `docs/deployment.md` §5.2.2 的取舍说明。
 
