@@ -40,11 +40,12 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # e2e-restore 放最后：它是唯一**不起 HTTP**的域（自己在隔离目录 init/backup/restore），
 # 参数是 panel 二进制而非 base_url，且会临时独占一个端口。放在末尾既不影响前置域，
 # 也保证它失败时前面的结论仍然可信。
-SCRIPTS=(e2e-files e2e-backups e2e-containers e2e-cron e2e-databases e2e-sites e2e-firewall e2e-rbac e2e-security e2e-observe e2e-restore e2e-key-drill e2e-alert)
+SCRIPTS=(e2e-files e2e-backups e2e-containers e2e-cron e2e-databases e2e-sites e2e-firewall e2e-rbac e2e-notification e2e-security e2e-observe e2e-restore e2e-key-drill e2e-alert)
 declare -A LABEL=(
   [e2e-files]="文件" [e2e-backups]="备份" [e2e-containers]="容器"
   [e2e-cron]="计划任务" [e2e-databases]="数据库" [e2e-sites]="站点"
-  [e2e-firewall]="防火墙" [e2e-rbac]="权限与设置" [e2e-security]="WAF 与安全" [e2e-observe]="可观测"
+  [e2e-firewall]="防火墙" [e2e-rbac]="权限与设置" [e2e-notification]="通知已读隔离"
+  [e2e-security]="WAF 与安全" [e2e-observe]="可观测"
   [e2e-restore]="恢复链路(CLI)" [e2e-key-drill]="主密钥三方恢复(CLI)"
   [e2e-alert]="外部告警通道(CLI)"
 )

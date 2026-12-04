@@ -75,10 +75,14 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (42, include_str!("../../../migrations/042_user_preferences.sql")),
     // 043：概览「需要关注」的忽略记录——只影响提示显隐，带到期时间与内容指纹
     (43, include_str!("../../../migrations/043_todo_ignores.sql")),
+    // 044：通知「已读」按用户隔离——通知本身是服务器级事实，但「我看过没有」
+    // 是个人事实；关联表 (user_id, notification_id) 让同一条通知对不同用户
+    // 有不同已读态。存量全局 read=1 回填为「所有现有用户都已读」，避免升级即噪音
+    (44, include_str!("../../../migrations/044_notification_reads.sql")),
 ];
 
 /// 当前 schema 版本
-pub const LATEST: u32 = 43;
+pub const LATEST: u32 = 44;
 
 pub fn apply(conn: &mut Connection) -> Result<u32> {
     conn.execute_batch(
@@ -122,6 +126,54 @@ pub fn apply(conn: &mut Connection) -> Result<u32> {
     // 新迁移刚写入当期校验和；此处核对的是**旧版本**是否被改过
     warn_on_checksum_drift(conn);
     Ok(LATEST)
+}
+
+/// 迁移到**指定版本**（≤ [`LATEST`]），供测试构造「升级前」状态。
+///
+/// 用途：数据回填类迁移的正确性只能靠「先造旧库、再跑新迁移、验回填」来证明。
+/// 只提供 `apply()`（一步到最新）时，测试无法复现真实的升级路径——回填写错了
+/// 也测不出来（全新库没有存量数据可回填，回填语句根本不会执行）。
+///
+/// 语义：
+/// - `target < LATEST`：只跑到该版本为止，**不**执行更高版本的迁移；
+/// - `target >= LATEST`：等价于 [`apply`]。
+/// - 版本号非法（0 或 > LATEST）→ 报错，不静默夹取——夹取会让「我想测 v43」
+///   变成「我测了 v44」，测试意图被悄悄改写。
+pub fn apply_to(conn: &mut Connection, target: u32) -> Result<u32> {
+    if target == 0 || target > LATEST {
+        return Err(PanelError::Validation {
+            field: "migrate.target",
+            reason: format!("目标版本 {target} 非法（须在 1..={LATEST}）"),
+        });
+    }
+    if target >= LATEST {
+        return apply(conn);
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations(
+             version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL, checksum TEXT NOT NULL);",
+    ).map_err(|e| PanelError::Database(e.to_string()))?;
+
+    let current: u32 = match conn
+        .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_migrations", [], |r| r.get(0))
+    {
+        Ok(v) => v,
+        Err(e) => return Err(PanelError::Database(
+            format!("读取 schema 版本失败（数据库可能已损坏）: {e}"))),
+    };
+    for (version, sql) in MIGRATIONS {
+        if *version <= current { continue; }
+        if *version > target { break; }
+        let txn = conn.transaction().map_err(|e| PanelError::Database(e.to_string()))?;
+        txn.execute_batch(sql)
+            .map_err(|e| PanelError::Database(format!("migrate v{version}: {e}")))?;
+        txn.execute(
+            "INSERT OR REPLACE INTO schema_migrations(version, applied_at, checksum) VALUES(?1,?2,?3)",
+            rusqlite::params![version, now_unix(), checksum(sql)],
+        ).map_err(|e| PanelError::Database(e.to_string()))?;
+        txn.commit().map_err(|e| PanelError::Database(format!("commit v{version}: {e}")))?;
+    }
+    Ok(target)
 }
 
 /// 核对库存校验和；有漂移即向 stderr 打醒目告警。**不返回错误、不阻断启动**
@@ -235,6 +287,112 @@ use panel_core::now_unix;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 044：通知已读按用户隔离 —— **文件级**升级路径的判据。
+    ///
+    /// 为什么要在磁盘文件上验而不是只用内存库：内存库与磁盘库的 WAL、
+    /// 事务、连接复用行为有差异，而「升级存量库」恰恰是本迁移最容易翻车
+    /// 的场景（回填 SQL 在两种环境下行为可能不同）。这里造一个真实的
+    /// 043 状态库文件（含存量用户与已读/未读通知），跑 apply 升级，
+    /// 再断言回填结果——完整复现生产升级路径。
+    #[test]
+    fn v044_upgrades_existing_db_and_backfills_reads() {
+        let dir = std::env::temp_dir().join(format!("panel-mig044-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("panel.db");
+
+        // ① 造 043 状态的库（不含 044 的关联表）
+        {
+            let mut c = Connection::open(&path).unwrap();
+            c.pragma_update(None, "foreign_keys", "ON").unwrap();
+            apply_to(&mut c, 43).unwrap();
+            // 存量：两个用户、一条已读、一条未读
+            c.execute(
+                "INSERT INTO users(id, username, pwd_hash, role, allowed_roots, created_at) \
+                 VALUES(1, 'alice', 'x', 'owner', '[]', 100)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO users(id, username, pwd_hash, role, allowed_roots, created_at) \
+                 VALUES(2, 'bob', 'x', 'operator', '[]', 100)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO notifications(id, ts, level, source, title, body, dedup_key, read) \
+                 VALUES(10, 1000, 'warn', 'backup', '已读的那条', NULL, NULL, 1)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO notifications(id, ts, level, source, title, body, dedup_key, read) \
+                 VALUES(11, 1001, 'warn', 'backup', '未读的那条', NULL, NULL, 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // ② 升级到最新
+        {
+            let mut c = Connection::open(&path).unwrap();
+            c.pragma_update(None, "foreign_keys", "ON").unwrap();
+            let v = apply(&mut c).unwrap();
+            assert_eq!(v, LATEST, "升级后应到最新版本");
+        }
+
+        // ③ 断言回填结果
+        {
+            let c = Connection::open(&path).unwrap();
+            c.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+            let read_of = |uid: i64, nid: i64| -> bool {
+                let v: i64 = c
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM notification_reads \
+                         WHERE user_id = ?1 AND notification_id = ?2)",
+                        rusqlite::params![uid, nid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                v != 0
+            };
+
+            assert!(read_of(1, 10), "存量已读通知对 alice 应保持已读");
+            assert!(read_of(2, 10), "存量已读通知对 bob 也应保持已读");
+            assert!(!read_of(1, 11), "存量未读通知对 alice 仍是未读");
+            assert!(!read_of(2, 11), "存量未读通知对 bob 仍是未读");
+
+            // 每个用户各自的未读数：各剩 1 条
+            for uid in [1i64, 2i64] {
+                let n: i64 = c
+                    .query_row(
+                        "SELECT COUNT(*) FROM notifications n \
+                         WHERE NOT EXISTS(SELECT 1 FROM notification_reads r \
+                                          WHERE r.user_id = ?1 AND r.notification_id = n.id)",
+                        [uid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(n, 1, "用户 {uid} 的未读数应为 1（升级即噪音=回填口径错）");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `apply_to` 的非法目标版本必须报错，不得静默夹取。
+    ///
+    /// 夹取会把「我想测 v43」变成「我测了 v44」——测试意图被悄悄改写，
+    /// 制造出一个永远绿的假通过。
+    #[test]
+    fn apply_to_rejects_invalid_target() {
+        let mut c = Connection::open_in_memory().unwrap();
+        assert!(apply_to(&mut c, 0).is_err(), "版本 0 非法");
+        assert!(apply_to(&mut c, LATEST + 1).is_err(), "超过 LATEST 非法");
+        assert!(apply_to(&mut c, 1).is_ok(), "合法目标应放行");
+    }
 
     #[test]
     fn fast_path_when_up_to_date() {

@@ -8,7 +8,7 @@
 # （恒绿比没门禁更危险）。故 audit 单独成一个目标，CI 里单独一个 job——
 # advisory-db 托管在 GitHub，网络抖动时不该连带拖红主门禁。
 
-.PHONY: check guards audit test embed-fresh e2e-files e2e-backups e2e-containers e2e-cron e2e-databases e2e-sites e2e-firewall e2e-rbac e2e-security e2e-all e2e-ui e2e-observe e2e-restore e2e-key-drill e2e-install e2e-upgrade e2e-expose e2e-get-panel e2e-mirror mirror-sync
+.PHONY: check guards audit test embed-fresh e2e-files e2e-backups e2e-containers e2e-cron e2e-databases e2e-sites e2e-firewall e2e-rbac e2e-notification e2e-security e2e-all e2e-ui e2e-observe e2e-restore e2e-key-drill e2e-install e2e-upgrade e2e-expose e2e-get-panel e2e-mirror mirror-sync
 
 # E2E 用的后端地址与二进制路径（可按需覆盖：make e2e-files BASE=http://127.0.0.1:2084）
 BASE ?= http://127.0.0.1:2083
@@ -109,6 +109,10 @@ guards:
 	# 单实例锁（flock）+ 升级前一致快照必须三条入口都接线：漏一路就是
 	# 并发 DDL 或「升级后没有回退锚点」（025/029 是破坏性变更）。
 	python3 ci/check_migrate_safety.py
+	# 通知「已读」按用户隔离（044）：已读态存 notification_reads 关联表，
+	# 写侧不得退回全局 `UPDATE notifications SET read`（A 已读会清掉 B 的角标），
+	# 读侧不得绕过关联表读全局列。判据指向被检查的那份文件，剔注释后匹配。
+	python3 ci/check_notification_read_isolation.py
 	# G10：3 个「守卫存在但不在跑」的洞必须钉住接线——embed-fresh 在 CI 里
 	# 必然 [skip]（ci.yml 不构建前端）、check-frontend-loc 两处 CI 分支 exit 0、
 	# 前端 check:contract 是孤儿。判据一律剔注释（注释里就写着 exit 0 / [skip]）。
@@ -219,6 +223,14 @@ e2e-firewall:
 #   make e2e-rbac
 e2e-rbac:
 	bash ci/e2e-rbac.sh "$(BASE)"
+
+# 通知已读隔离 E2E（044）：两个真实会话验证「A 标记已读不影响 B」。
+# 造通知走真实生产路径（备份计划失败 → notifications.push），判据落在
+# 「本次这条通知」上而非未读总数（历史已读态按人独立，总数天然可不同）。
+# 不进 check（需两个账号会话，且会短暂造备份计划与连接）。
+#   make e2e-notification
+e2e-notification:
+	bash ci/e2e-notification.sh "$(BASE)"
 
 # WAF 与安全中心 E2E（模板/事件/告警 + 基线/在线会话）。⚠ 绝不用正确确认词调
 # baseline/apply（会写回 sshd）；告警只原值回写；只吊销本次新建的会话。不进 check。
