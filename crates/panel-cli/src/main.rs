@@ -1013,7 +1013,7 @@ fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
         println!("  2) 修改监听端口");
         println!("  3) 修改监听地址（含公网风险确认）");
         println!("  4) 修改用户口令（调用 panel passwd）");
-        println!("  5) 公网暴露（引导命令）");
+        println!("  5) 公网暴露（自动执行）");
         println!("  6) 升级面板");
         println!("  7) 卸载面板");
         println!("  8) 查看全部命令");
@@ -1075,7 +1075,11 @@ fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
                     eprintln!("panel: {e}");
                 }
             }
-            "5" => print_expose_help(),
+            "5" => {
+                if let Err(e) = do_expose_from_menu(cli) {
+                    eprintln!("panel: {e}");
+                }
+            }
             "6" => print_upgrade_help(),
             "7" => {
                 // 卸载不再回显菜单：成功时进程还在内存里（删文件不影响在跑的进程），
@@ -1116,11 +1120,39 @@ fn run_subcommand(cli: &Cli, cmd: Cmd) -> Result<()> {
     })
 }
 
-fn print_expose_help() {
-    println!("公网暴露（脚本做 nginx 反代 + 防火墙白名单，面板本身仍只绑回环）：");
-    println!("  sudo panel expose -d <域名> -a <出口IP>/32");
-    println!("撤销：");
-    println!("  sudo panel expose --uninstall");
+/// 出口 IP → 单一来源 CIDR。脚本的白名单只支持 IPv4，IPv6 或带掩码的输入
+/// 必须在这里挡住并说清原因，不能等脚本给一句难懂的校验失败。
+fn expose_allow_from_public_ip(raw: &str) -> std::result::Result<String, String> {
+    match panel_core::public_ip::parse_public_ip(raw) {
+        Some(std::net::IpAddr::V4(v4)) => Ok(format!("{v4}/32")),
+        Some(std::net::IpAddr::V6(_)) => {
+            Err("出口 IP 必须是 IPv4（公网白名单目前只支持 IPv4 CIDR）".into())
+        }
+        None => Err("出口 IP 必须是纯 IP 字面量（不要带掩码或多余字符）".into()),
+    }
+}
+
+/// 菜单第 5 项：问域名 + 出口 IP，校验后**真执行** `panel expose`。
+/// 不再只打印引导命令——老板输完信息就该自动完成暴露。
+fn do_expose_from_menu(cli: &Cli) -> Result<()> {
+    println!("公网暴露：面板仍只绑回环，由 nginx 反代 + 来源 IP 白名单对外开放。");
+    let domain = prompt_line("域名（如 panel.example.com）：")?;
+    if let Err(e) = validate_expose_domain(&domain) {
+        return Err(PanelError::Validation { field: "domain", reason: e });
+    }
+    let raw_ip = prompt_line("出口 IP（如 203.0.113.7）：")?;
+    let allow = expose_allow_from_public_ip(&raw_ip)
+        .map_err(|e| PanelError::Validation { field: "allow", reason: e })?;
+    println!("· 域名 {domain}，来源白名单 {allow}（脚本再做 fail-closed 复核）");
+    run_subcommand(cli, Cmd::Expose {
+        domain: Some(domain),
+        allow: vec![allow],
+        self_signed: false,
+        fullchain: None,
+        key: None,
+        no_firewall: false,
+        uninstall: false,
+    })
 }
 
 fn print_upgrade_help() {
@@ -1141,7 +1173,7 @@ fn init_tracing() {
 
 #[cfg(test)]
 mod menu_tests {
-    use super::{classify_menu_choice, MenuChoice};
+    use super::{classify_menu_choice, expose_allow_from_public_ip, MenuChoice};
 
     #[test]
     fn blank_or_quit_always_exits_the_command_line() {
@@ -1176,6 +1208,34 @@ mod menu_tests {
         assert_eq!(body.matches("after_action()").count(), 1,
             "所有执行分支共用一处收尾，不能漏");
         assert!(!body.contains("prompt_line(\"选择"), "不得退回空行重显菜单的旧读法");
+    }
+
+    #[test]
+    fn public_ip_becomes_single_host_cidr() {
+        assert_eq!(expose_allow_from_public_ip("203.0.113.7"), Ok("203.0.113.7/32".into()));
+        assert_eq!(expose_allow_from_public_ip(" 203.0.113.7 "), Ok("203.0.113.7/32".into()));
+    }
+
+    #[test]
+    fn non_ipv4_or_masked_input_is_rejected_before_script() {
+        for raw in ["203.0.113.7/24", "2001:db8::1", "not-an-ip", "", "1.2.3.4 x"] {
+            assert!(expose_allow_from_public_ip(raw).is_err(), "{raw:?} 应在脚本前被拒");
+        }
+    }
+
+    /// 菜单不能退化成只打印引导命令：判据剔注释后分别指向菜单分支与执行函数。
+    #[test]
+    fn expose_menu_item_really_invokes_expose() {
+        let src = panel_testutil::production_source(include_str!("main.rs"));
+        let body = src.split("fn run_menu(").nth(1).expect("run_menu 存在")
+            .split("fn run_subcommand(").next().expect("结束锚点存在");
+        assert!(body.contains("do_expose_from_menu(cli)"), "菜单第 5 项必须真执行");
+        assert!(!body.contains("print_expose_help"), "不得退回只打印引导命令");
+        let arm = src.split("fn do_expose_from_menu(").nth(1).expect("执行函数存在")
+            .split("fn print_upgrade_help(").next().expect("结束锚点存在");
+        assert!(arm.contains("validate_expose_domain("), "域名须过共享校验");
+        assert!(arm.contains("expose_allow_from_public_ip("), "出口 IP 须过共享校验");
+        assert!(arm.contains("Cmd::Expose"), "必须委派给真子命令");
     }
 }
 
