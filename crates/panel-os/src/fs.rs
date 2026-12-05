@@ -124,7 +124,12 @@ pub fn prune_keep_newest(dir: &Path, prefix: &str, keep: usize) -> usize {
 }
 
 pub fn read_password(prompt: &str) -> Result<String> {
+    use std::io::Write; // flush() 需要 Write trait 在作用域内
     eprint!("{prompt}");
+    // 必须 flush：stderr 在重定向/管道下是块缓冲，提示会滞留在缓冲区，
+    // 直到 read_hidden_unix 读完后那句 eprintln! 才一起吐出 ⇒ 看起来「没提示就成功」。
+    // 与 panel-cli::prompt_line 保持一致。
+    let _ = std::io::stderr().flush();
     read_hidden_unix()
 }
 
@@ -576,6 +581,23 @@ mod tests {
     #[test]
     fn mode_of_missing_file_is_none() {
         assert!(mode_of(Path::new("/definitely/not/here")).is_none());
+    }
+
+    /// 判据剔注释后指向 read_password 生产段：提示必须 flush，否则重定向下
+    /// 提示滞留缓冲区，用户看到「没让输入口令就直接成功」。
+    #[test]
+    fn password_prompt_is_flushed() {
+        let src = panel_testutil::production_source(include_str!("fs.rs"));
+        let body = src.split("pub fn read_password(").nth(1)
+            .expect("read_password 定义存在")
+            .split("fn read_hidden_unix(").next()
+            .expect("结束锚点存在");
+        assert!(body.contains(r#"eprint!("{prompt}")"#), "提示必须仍在");
+        assert!(body.contains("std::io::stderr().flush()"), "提示后必须显式 flush");
+        // 顺序也要对：flush 必须紧跟提示，不能在 read_hidden_unix 之后
+        let p = body.find(r#"eprint!("{prompt}")"#).unwrap();
+        let f = body.find("std::io::stderr().flush()").unwrap();
+        assert!(p < f, "flush 必须发生在提示写入之后、读口令之前");
     }
 
     #[test]
