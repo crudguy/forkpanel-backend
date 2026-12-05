@@ -282,9 +282,7 @@ async fn run_async(opts: Opts) -> Result<()> {
         println!("--dry-run：下载、验签、解包均通过，未安装。");
         return Ok(());
     }
-    if !panel_os::fs::is_root() {
-        return Err(PanelError::Internal("upgrade: 安装需要 root 权限".into()));
-    }
+    crate::cmd::require_root("upgrade: 安装需要 root，请用 sudo panel upgrade")?;
 
     // ── 备份 → 安装 → 判活（失败回滚） ──
     let bin = panel_os::paths::panel_bin_install_path();

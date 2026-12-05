@@ -145,11 +145,9 @@ pub(crate) fn capabilities(os: Arc<dyn panel_os::OsAdapter>, json: bool) -> Resu
 pub(crate) fn uninstall(os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
     // 删单元 / 删二进制都需要 root；非 root 一律提前报错，绝不半途留下
     // 「服务还指着已删二进制」的残态（与 uninstall.sh 同纪律）。
-    if !panel_os::fs::is_root() {
-        return Err(PanelError::Internal(
-            "uninstall: 需要 root 权限（停止/禁用 systemd 服务、移除单元、删除面板二进制都需 root）".into(),
-        ));
-    }
+    crate::cmd::require_root(
+        "uninstall: 需要 root（停服务/删单元/删二进制），请用 sudo panel uninstall",
+    )?;
 
     // 容错：这些命令在容器 / 非 systemd 环境可能不存在或报错，卸载仍要继续。
     // 子进程出口唯一收敛在 panel-os（cmd.rs）——业务层不得直接 spawn。

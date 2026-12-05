@@ -123,11 +123,9 @@ pub(crate) fn expose(
 ) -> Result<()> {
     // 写 /etc/nginx 反代、systemd 单元与防火墙规则都需要 root；非 root 提前报错，
     // 绝不半途留下「服务还指着未生效配置」的残态（与 uninstall 同纪律）。
-    if !panel_os::fs::is_root() {
-        return Err(PanelError::Internal(
-            "expose: 需要 root 权限（要写 /etc/nginx 反代、systemd 单元与防火墙规则）".into(),
-        ));
-    }
+    crate::cmd::require_root(
+        "expose: 需要 root（写 nginx 反代/systemd 单元/防火墙），请用 sudo panel expose",
+    )?;
 
     // 卸载模式：直接透传 --uninstall，无需域名/网段。
     if uninstall {

@@ -889,11 +889,9 @@ fn rollback_and_restart(cfgp: &std::path::Path, backup: &std::path::Path, why: &
 
 /// 修改监听端口（root 权限；快照 → 写 config.toml → 重启 → 验证可达 → 失败回滚）。
 fn do_set_port(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>, port: u16, yes: bool) -> Result<()> {
-    if !panel_os::fs::is_root() {
-        return Err(PanelError::Internal(
-            "set-port: 需要 root 权限（写 /etc/forkpanel/config.toml 并重启服务）".into(),
-        ));
-    }
+    crate::cmd::require_root(
+        "set-port: 需要 root（写配置并重启服务），请用 sudo panel config set port N --yes",
+    )?;
     if port == 0 {
         return Err(PanelError::Validation { field: "port", reason: "端口必须是 1-65535".into() });
     }
@@ -926,11 +924,9 @@ fn do_set_port(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>, port: u16, yes: boo
 /// 修改监听地址（root 权限）。回环地址设 `localhost_only=true`；非回环默认拒绝，需 `--yes`
 /// 并显式设 `localhost_only=false`（否则 bind 不生效，且会暴露 root 面板到网络）。
 fn do_set_bind(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>, addr: &str, yes: bool) -> Result<()> {
-    if !panel_os::fs::is_root() {
-        return Err(PanelError::Internal(
-            "set-bind: 需要 root 权限（写 /etc/forkpanel/config.toml 并重启服务）".into(),
-        ));
-    }
+    crate::cmd::require_root(
+        "set-bind: 需要 root（写配置并重启服务），请用 sudo panel config set bind ADDR --yes",
+    )?;
     let layout0 = build_layout(os, None);
     let cfgp = cli.config.clone().unwrap_or_else(|| layout0.config_dir().join("config.toml"));
     if !cfgp.exists() {
@@ -1035,6 +1031,9 @@ fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
     loop {
         println!();
         println!("==== ForkPanel 配置 ====");
+        if !panel_os::fs::is_root() {
+            println!("  ⚠ 当前非 root：2/3/5/6/7/9 项需 sudo panel 重新进入才能执行");
+        }
         println!("  1) 查看状态");
         println!("  2) 修改监听端口");
         println!("  3) 修改监听地址（含公网风险确认）");

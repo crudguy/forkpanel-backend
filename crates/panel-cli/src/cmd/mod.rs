@@ -21,6 +21,20 @@
 //! grep 得到就算过"，那会把"恰好一次""在 fallback 之后"这类次序/唯一性判据
 //! 退化成恒绿。详见各守卫自身的注释。
 
+use panel_core::{PanelError, Result};
+
+/// CLI 里所有需要 root 的操作共用的前置检查。
+///
+/// 统一抛 PermissionDenied（不是 Internal），报错不会顶着误导性的 `internal:` 前缀；
+/// 消息里给出可执行的 sudo 命令，用户不必猜「该用哪个身份重跑」。5 处 root 检查
+/// （改端口/改地址/卸载/公网暴露/升级）都走这里，靠守卫钉住不许回退。
+pub(crate) fn require_root(hint: &'static str) -> Result<()> {
+    if !panel_os::fs::is_root() {
+        return Err(PanelError::PermissionDenied(hint));
+    }
+    Ok(())
+}
+
 pub(crate) mod alert;
 pub(crate) mod db;
 pub(crate) mod init;
@@ -28,3 +42,48 @@ pub(crate) mod key;
 pub(crate) mod security;
 pub(crate) mod serve;
 pub(crate) mod system;
+
+#[cfg(test)]
+mod root_guard_tests {
+    /// 5 处需要 root 的操作必须全部走 require_root，且每处都给出 sudo 引导。
+    /// 判据剔注释后指向各生产文件的调用段，防止「把某个调用改回 Internal」退化成恒绿。
+    #[test]
+    fn all_root_gates_use_permission_denied_with_sudo_hint() {
+        let helper = panel_testutil::production_source(include_str!("mod.rs"));
+        let hb = helper.split("pub(crate) fn require_root(").nth(1)
+            .expect("require_root 定义存在")
+            .split("pub(crate) mod alert;").next()
+            .expect("结束锚点存在");
+        assert!(hb.contains("PermissionDenied"), "必须抛 PermissionDenied 而非 Internal");
+        assert!(!hb.contains("Internal("), "不得用 Internal 表达需要 root");
+
+        // 逐文件核对调用点：system / security / upgrade 各 1 处，main 有 2 处。
+        let files: &[(&str, &str, usize)] = &[
+            ("system.rs", include_str!("system.rs"), 1),
+            ("security.rs", include_str!("security.rs"), 1),
+            ("upgrade.rs", include_str!("../upgrade.rs"), 1),
+            ("main.rs", include_str!("../main.rs"), 2),
+        ];
+        for (name, raw, want) in files {
+            let src = panel_testutil::production_source(raw);
+            let n = src.matches("require_root(").count();
+            assert_eq!(n, *want, "{name} 应有 {want} 处 require_root，实得 {n}");
+            // 每处调用都带 sudo 引导：从调用点往后截到分号，检查含 sudo
+            let body = src.split("require_root(").skip(1)
+                .map(|part| part.split(';').next().unwrap_or(""))
+                .collect::<Vec<_>>().join(" ");
+            assert!(body.contains("sudo"), "{name} 的 root 报错须含 sudo 引导");
+            assert!(!body.contains("PanelError::Internal"), "{name} 不得回退到 Internal");
+        }
+    }
+
+    /// 菜单在非 root 下须提示哪些项要 sudo，否则用户又走到最后一步才被拒。
+    #[test]
+    fn menu_warns_non_root_before_privileged_items() {
+        let src = panel_testutil::production_source(include_str!("../main.rs"));
+        let body = src.split("fn run_menu(").nth(1).expect("run_menu 存在")
+            .split("fn run_subcommand(").next().expect("结束锚点存在");
+        assert!(body.contains("is_root()"), "菜单须判 root 决定提示");
+        assert!(body.contains("sudo panel 重新进入"), "非 root 须提示用 sudo 重进菜单");
+    }
+}
