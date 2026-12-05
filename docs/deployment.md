@@ -43,6 +43,11 @@ sudo ./deploy/install.sh                 # 缺省取 ./target/release/panel
 
 > **端口不再固定 2083**：新安装时 `install.sh` 会在 `[10000, 65535]` 随机分配一个监听端口并写进 `config.toml`，安装输出与首启横幅都会打印实际端口（降低被扫描概率）。升级（配置已存在）沿用既有端口。dev/test 默认值仍保留 2083（见 `config.rs` 的 `default_port`），不影响开发环境。
 
+> **关键命令会着色**：交互终端里，安装输出中需要你敲的命令（`ssh -L` / `journalctl` /
+> `sudo panel ...` / `panel init` 等）用加粗橙高亮；管道、CI、`sudo` 捕获输出时自动无色，
+> 不会把 ESC 序列写进日志。需要强制开关时设 `PANEL_COLOR=always|never`（安装脚本专用，
+> 不是面板运行期变量）。`make e2e-install` 同时守住「非交互零转义」与「always 真的着色」。
+
 ### 2.1.1 一键安装脚本 get-panel.sh（无需 Rust 工具链）
 
 不想自己编译的用户：官方提供一个「下载签名二进制 → 验签 → 安装」的脚本，等价于 §2.1 的

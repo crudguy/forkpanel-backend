@@ -70,6 +70,26 @@
 [ -n "${BASH_VERSION:-}" ] || { echo "get-panel: 请用 bash 执行（sudo bash get-panel.sh），不要用 sh" >&2; exit 1; }
 set -euo pipefail
 
+# 输出着色：与 tarball 内 install.sh 同一套（关键命令行加粗橙、非交互无色）。
+# ── 输出着色：只给"要人敲的命令"上色，且只在交互终端 ──────────────────
+# 非交互（CI / 管道 / sudo 捕获输出）必须完全无色：ESC 序列会污染日志，
+# 还会把按字符串匹配的 E2E 判据（"ssh -L" / "下一步｜"）从中间截断。
+# auto（默认）看 stdout/stderr 是否 TTY；PANEL_COLOR=always/never 可显式覆盖，
+# always 主要给 E2E 与"想把带色输出存档"的场景用。
+PANEL_COLOR="${PANEL_COLOR:-auto}"
+case "$PANEL_COLOR" in
+  always) use_color=1 ;;
+  never)  use_color=0 ;;
+  *)      use_color=0
+          if [ -t 1 ] || [ -t 2 ]; then use_color=1; fi ;;
+esac
+if [ "$use_color" -eq 1 ]; then
+  C_CMD=$'\033[1;38;5;208m'   # 加粗橙（品牌操作色）：仅命令行
+  C_OFF=$'\033[0m'
+else
+  C_CMD=''; C_OFF=''
+fi
+
 # 目标版本
 PANEL_VERSION="${PANEL_VERSION:-latest}"
 
@@ -203,11 +223,11 @@ diagnose_fetch_fail() {
   echo "  常见原因与对策：" >&2
   echo "  1) 网络（中国大陆最常见）：GitHub Release 资产走 release-assets.githubusercontent.com，" >&2
   echo "     CDN 直连常超时/被重置。请走代理并以 sudo -E 透传环境变量：" >&2
-  echo "       https_proxy=http://<代理>:port sudo -E bash get-panel.sh" >&2
+  echo "       ${C_CMD}https_proxy=http://<代理>:port sudo -E bash get-panel.sh${C_OFF}" >&2
   echo "  2) 若已设 PANEL_MIRRORS / PANEL_RELEASE_BASE 仍失败，确认镜像基址可达且含 $TARBALL 与 .sig；" >&2
   echo "  3) 手动下载后本地安装（绕过脚本下载）：" >&2
   echo "       在能访问 GitHub 的机器下载 panel-linux-$ARCH.tar.gz 与 .sig，" >&2
-  echo "       scp 到本机后：tar xzf panel-linux-$ARCH.tar.gz && sudo bash ./install.sh ./panel" >&2
+  echo "       scp 到本机后：${C_CMD}tar xzf panel-linux-$ARCH.tar.gz && sudo bash ./install.sh ./panel${C_OFF}" >&2
   echo "  4) 若脚本打印具体源的 404：检查 PANEL_VERSION（默认 latest）或源基址是否拼写错误。" >&2
   # 全部失败：所有源的半成品都已无用（无源可续传），清掉缓存避免堆积
   rm -f "$CACHE_DIR"/* 2>/dev/null

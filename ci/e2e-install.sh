@@ -61,6 +61,8 @@ say "  脚本：  $REPO/deploy/install.sh"
 unshare -rmn --propagation private bash -s -- "$BIN_SRC" "$REPO" <<'INNER'
 set -uo pipefail
 BIN_SRC="$1"; REPO="$2"
+# 可用 PANEL_INSTALL_SH 指向副本：颜色守卫的负向对照要改坏副本而不动仓库工作区。
+INSTALL_SH="${PANEL_INSTALL_SH:-$REPO/deploy/install.sh}"
 
 PASS=0; FAIL=0; SKIP=0
 say()  { printf '%s\n' "$*"; }
@@ -113,7 +115,7 @@ say "== 2. 安装脚本必须拒绝非 root =="
 # 要真验这条只能上真机用普通用户跑（见 docs/deployment.md 的人工清单）。
 if command -v setpriv >/dev/null 2>&1 && \
    setpriv --reuid=65534 --regid=65534 --clear-groups true >/dev/null 2>&1; then
-  out=$(setpriv --reuid=65534 --regid=65534 --clear-groups bash "$REPO/deploy/install.sh" "$BIN_SRC" 2>&1); rc=$?
+  out=$(setpriv --reuid=65534 --regid=65534 --clear-groups bash "$INSTALL_SH" "$BIN_SRC" 2>&1); rc=$?
   chk_rc "非 root 调用被拒" "$rc" "1"
   chk_has "拒绝原因是需要 root" "$out" "需要 root"
 else
@@ -122,14 +124,14 @@ fi
 
 # ── 3. 二进制不存在必须被拒 ──────────────────────────────────────────────
 say "== 3. 不存在的二进制必须被拒 =="
-out=$(bash "$REPO/deploy/install.sh" /nonexistent/panel 2>&1); rc=$?
+out=$(bash "$INSTALL_SH" /nonexistent/panel 2>&1); rc=$?
 chk_rc "不存在的二进制被拒" "$rc" "1"
 chk_has "拒绝原因指向二进制路径" "$out" "找不到二进制"
 
 # ── 4. 正式安装 ──────────────────────────────────────────────────────────
 say "== 4. 正式安装（install.sh）=="
 : > /tmp/e2e-install-shim/calls.log
-out=$(bash "$REPO/deploy/install.sh" "$BIN_SRC" 2>&1); rc=$?
+out=$(bash "$INSTALL_SH" "$BIN_SRC" 2>&1); rc=$?
 chk_rc "install.sh 退出码 0" "$rc" "0"
 if [ "$rc" -ne 0 ]; then
   say "--------- 安装输出 ---------"
@@ -148,6 +150,11 @@ chk_has "安装前打印非阻塞影响摘要" "$out" "将以 root 改动本机"
 chk_has "收尾给出下一步引导"        "$out" "下一步｜"
 chk_has "引导含 SSH 隧道命令"        "$out" "ssh -L"
 chk_has "引导含『从文件读取』令牌入口" "$out" "从文件读取"
+# 颜色：非交互输出必须零 ESC，否则污染 CI 日志并打断按字符串匹配的判据
+case "$out" in
+  *$'\033'*) bad "非交互安装输出含 ANSI 转义（CI 日志会被污染）" ;;
+  *) ok "非交互安装输出无 ANSI 转义" ;;
+esac
 
 # ── 5. 逐条核对 install-footprint.md 的声明 ──────────────────────────────
 say "== 5. 核对文件与权限（对照 docs/install-footprint.md）=="
@@ -304,9 +311,15 @@ fi
 say "== 9. 重跑 install.sh 必须保留既有配置（升级不覆盖）=="
 if [ -f "$CONF" ]; then
   before=$(grep -oE '^port = [0-9]+' "$CONF")
-  out2=$(bash "$REPO/deploy/install.sh" "$BIN_SRC" 2>&1); rc2=$?
+  out2=$(PANEL_COLOR=always bash "$INSTALL_SH" "$BIN_SRC" 2>&1); rc2=$?
   chk_rc "重跑退出码 0" "$rc2" "0"
   chk_has "重跑明确提示保留配置" "$out2" "保留"
+  # always 强制着色（E2E 捕获输出、非 TTY，只能靠显式开关验到着色分支）
+  case "$out2" in
+    *$'\033'*) ok "PANEL_COLOR=always 强制着色生效" ;;
+    *) bad "PANEL_COLOR=always 未产生任何 ANSI 色码（高亮失效）" ;;
+  esac
+  chk_has "着色后 ssh -L 仍连续（色码只包命令外层）" "$out2" "ssh -L"
   after=$(grep -oE '^port = [0-9]+' "$CONF")
   chk "重跑后端口未被改动" "$after" "$before"
 else
@@ -345,7 +358,7 @@ done
 
 # ── 11. 重装恢复后再验 uninstall.sh（两条卸载路径都必须"删程序、留数据"）──
 say "== 11. 重装恢复二进制与单元，再验 uninstall.sh：删程序、留数据 =="
-bash "$REPO/deploy/install.sh" "$BIN_SRC" >/dev/null 2>&1
+bash "$INSTALL_SH" "$BIN_SRC" >/dev/null 2>&1
 [ -e /usr/local/bin/panel ] && ok "重装后二进制恢复" || bad "重装后二进制未恢复"
 [ -e "$UNIT" ] && ok "重装后 systemd 单元恢复" || bad "重装后单元未恢复"
 # 重装必须把三入口都恢复，且薄壳仍与 panel 等价

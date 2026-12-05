@@ -36,6 +36,25 @@ die() { echo "install: $1" >&2; exit 1; }
 #   与其装出一个不可信的面板，不如当场说清原因。
 [ -n "${BASH_VERSION:-}" ] || die "请用 bash 执行（sudo bash deploy/install.sh），不要用 sh"
 
+# ── 输出着色：只给"要人敲的命令"上色，且只在交互终端 ──────────────────
+# 非交互（CI / 管道 / sudo 捕获输出）必须完全无色：ESC 序列会污染日志，
+# 还会把按字符串匹配的 E2E 判据（"ssh -L" / "下一步｜"）从中间截断。
+# auto（默认）看 stdout/stderr 是否 TTY；PANEL_COLOR=always/never 可显式覆盖，
+# always 主要给 E2E 与"想把带色输出存档"的场景用。
+PANEL_COLOR="${PANEL_COLOR:-auto}"
+case "$PANEL_COLOR" in
+  always) use_color=1 ;;
+  never)  use_color=0 ;;
+  *)      use_color=0
+          if [ -t 1 ] || [ -t 2 ]; then use_color=1; fi ;;
+esac
+if [ "$use_color" -eq 1 ]; then
+  C_CMD=$'\033[1;38;5;208m'   # 加粗橙（品牌操作色）：仅命令行
+  C_OFF=$'\033[0m'
+else
+  C_CMD=''; C_OFF=''
+fi
+
 # 发行版端口随机分配 ≥10000，避免固定 2083 被扫描
 # ⚠ 探测工具必须显式检查：`ss | awk` 里 awk 若不可用（精简镜像、路径被覆盖、
 #   alternatives 链断裂），管道**照样 exit 0**（退出码来自 awk，而 awk 根本没跑起来
@@ -238,8 +257,8 @@ fi
 if [ "$START_OK" != "true" ]; then
   RUN_STATE="failed"
   echo "· ⚠ 服务已安装，但本次自动启动失败。看真实原因（常见：端口 $PORT 被占用 / 配置有误）：" >&2
-  echo "      journalctl -u panel -n 50 --no-pager" >&2
-  echo "      systemctl status panel --no-pager" >&2
+  echo "      ${C_CMD}journalctl -u panel -n 50 --no-pager${C_OFF}" >&2
+  echo "      ${C_CMD}systemctl status panel --no-pager${C_OFF}" >&2
 elif wait_port_up "$PORT"; then
   echo "· 服务已自动启动（端口 $PORT 已在监听）"
 else
@@ -248,8 +267,8 @@ else
   echo "· 服务已安装、启动命令已下发，但端口 $PORT 尚未进入监听。" >&2
   echo "  （Type=simple 单元 fork 即算成功，起来又立刻退出的情况未必反映到退出码里。）" >&2
   echo "  请按下面第 1 步确认实际状态：" >&2
-  echo "      systemctl status panel --no-pager" >&2
-  echo "      journalctl -u panel -n 50 --no-pager" >&2
+  echo "      ${C_CMD}systemctl status panel --no-pager${C_OFF}" >&2
+  echo "      ${C_CMD}journalctl -u panel -n 50 --no-pager${C_OFF}" >&2
 fi
 
 # 外部探活：Restart=on-failure 只覆盖「进程死了」，不覆盖「活着但不服务」
@@ -276,8 +295,8 @@ fi
 
 case "$RUN_STATE" in
   up)      echo "· 服务已启动并在端口 $PORT 监听" ;;
-  unknown) echo "· ⚠ 启动命令已下发，但端口 $PORT 尚未监听：systemctl status panel --no-pager" >&2 ;;
-  *)       echo "· ⚠ 已安装但本次未启动：journalctl -u panel -n 50 --no-pager" >&2 ;;
+  unknown) echo "· ⚠ 启动命令已下发，但端口 $PORT 尚未监听：${C_CMD}systemctl status panel --no-pager${C_OFF}" >&2 ;;
+  *)       echo "· ⚠ 已安装但本次未启动：${C_CMD}journalctl -u panel -n 50 --no-pager${C_OFF}" >&2 ;;
 esac
 
 # ── 收尾：把"下一步做什么"按真实运行态说清 ────────────────────────────
@@ -301,16 +320,16 @@ case "$BOOTSTRAP_STATE:$RUN_STATE" in
   needed:up)
     INIT_GUIDE="  下一步｜首次初始化（必须完成才能登录）
     ① 本机浏览器打开  http://127.0.0.1:$PORT  → 自动进入「初始化面板」
-       远程先建隧道  ssh -L $PORT:127.0.0.1:$PORT <user>@<server>
-    ② 引导令牌：页面点「从文件读取」自动填入；或 journalctl -u panel -n 50 --no-pager
-    ③ 无人值守：sudo $BIN_DST --config $CONF_FILE init --owner <用户名> --owner-pass '<强口令>'" ;;
+       远程先建隧道  ${C_CMD}ssh -L $PORT:127.0.0.1:$PORT <user>@<server>${C_OFF}
+    ② 引导令牌：页面点「从文件读取」自动填入；或 ${C_CMD}journalctl -u panel -n 50 --no-pager${C_OFF}
+    ③ 无人值守：${C_CMD}sudo $BIN_DST --config $CONF_FILE init --owner <用户名> --owner-pass '<强口令>'${C_OFF}" ;;
   done:up)
     INIT_GUIDE="  下一步｜已初始化：打开 http://127.0.0.1:$PORT 用现有 owner 账号登录" ;;
   *)
     INIT_GUIDE="  下一步｜⚠ 未能确认服务在监听：先按上面的诊断确认服务，再完成初始化
     ① 本机浏览器打开  http://127.0.0.1:$PORT  → 无 owner 时自动进入「初始化面板」
-       远程先建隧道  ssh -L $PORT:127.0.0.1:$PORT <user>@<server>
-    ② 引导令牌：页面点「从文件读取」自动填入；或 journalctl -u panel -n 50 --no-pager" ;;
+       远程先建隧道  ${C_CMD}ssh -L $PORT:127.0.0.1:$PORT <user>@<server>${C_OFF}
+    ② 引导令牌：页面点「从文件读取」自动填入；或 ${C_CMD}journalctl -u panel -n 50 --no-pager${C_OFF}" ;;
 esac
 
 cat <<EOF
@@ -318,12 +337,12 @@ cat <<EOF
 ForkPanel 已安装（端口 $PORT，默认仅本机可访问）
   面板地址   http://127.0.0.1:$PORT
 $INIT_GUIDE
-  配置面板   sudo panel            # TTY 下直接进交互菜单；看状态用 panel config status
-  改端口/地址 sudo panel config set port <N> --yes   # 改监听地址用 set bind，非回环需 --yes；改前自动快照、失败回滚
-  公网访问   sudo panel expose -d <域名> -a <出口IP>/32
-  忘记口令   sudo panel passwd <user>
-  卸载       sudo panel uninstall   # 保留数据与配置
+  配置面板   ${C_CMD}sudo panel${C_OFF}            # TTY 下直接进交互菜单；看状态用 panel config status
+  改端口/地址 ${C_CMD}sudo panel config set port <N> --yes${C_OFF}   # 改监听地址用 set bind，非回环需 --yes；改前自动快照、失败回滚
+  公网访问   ${C_CMD}sudo panel expose -d <域名> -a <出口IP>/32${C_OFF}
+  忘记口令   ${C_CMD}sudo panel passwd <user>${C_OFF}
+  卸载       ${C_CMD}sudo panel uninstall${C_OFF}   # 保留数据与配置
 
 默认只监听 127.0.0.1 是刻意的安全默认（root 面板 + 无内置 HTTPS）。
-临时远程：ssh -L $PORT:127.0.0.1:$PORT <user>@<server>
+临时远程：${C_CMD}ssh -L $PORT:127.0.0.1:$PORT <user>@<server>${C_OFF}
 EOF
