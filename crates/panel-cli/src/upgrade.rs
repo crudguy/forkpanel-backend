@@ -192,6 +192,15 @@ async fn run_async(opts: Opts) -> Result<()> {
         return Ok(());
     }
 
+    // ── 权限前置 ──
+    // 真升级要写 /usr/local/bin、调 install.sh、重启服务，必须 root。
+    // 必须在下载/验签/解包**之前**挡住：否则非 root 白下载几 MB 才失败，
+    // 还会撞上沙箱 tar utimensat 限制等更早的解包错误，掩盖真正的权限问题。
+    // --check（只查版本）与 --dry-run（只验证下载/验签/解包）都不写系统，不要求 root。
+    if !opts.check && !opts.dry_run {
+        crate::cmd::require_root("upgrade: 安装需要 root，请用 sudo panel upgrade")?;
+    }
+
     // ── 目标版本 ──
     let tag = match opts.version.as_deref() {
         Some(v) => normalize_tag(v),
@@ -282,8 +291,6 @@ async fn run_async(opts: Opts) -> Result<()> {
         println!("--dry-run：下载、验签、解包均通过，未安装。");
         return Ok(());
     }
-    crate::cmd::require_root("upgrade: 安装需要 root，请用 sudo panel upgrade")?;
-
     // ── 备份 → 安装 → 判活（失败回滚） ──
     let bin = panel_os::paths::panel_bin_install_path();
     let bak = bin.with_extension("bak");

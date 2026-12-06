@@ -77,6 +77,24 @@ mod root_guard_tests {
         }
     }
 
+    /// 真升级的 root 检查必须在任何下载之前，否则非 root 白下载几 MB
+    /// 才被拒；--check/--dry-run 不写系统，可不带 root。判据用位置比较，
+    /// 剔注释后比较 require_root 与首个 download( 的先后。
+    #[test]
+    fn upgrade_root_gate_precedes_download() {
+        let src = panel_testutil::production_source(include_str!("../upgrade.rs"));
+        let body = src.split("async fn run_async(").nth(1)
+            .expect("run_async 存在")
+            .split("async fn download(").next()
+            .expect("结束锚点存在");
+        let gate = body.find("require_root(").expect("root 检查存在");
+        let first_download = body.find("download(").expect("下载调用存在");
+        assert!(gate < first_download,
+            "root 检查必须在下载之前（gate@{gate} download@{first_download}）");
+        assert!(body.contains("!opts.dry_run"), "dry-run 不写系统，不得要求 root");
+        assert!(body.contains("!opts.check"), "check 只查版本，不得要求 root");
+    }
+
     /// 菜单在非 root 下须提示哪些项要 sudo，否则用户又走到最后一步才被拒。
     #[test]
     fn menu_warns_non_root_before_privileged_items() {
