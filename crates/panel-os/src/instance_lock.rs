@@ -25,6 +25,53 @@ pub struct InstanceLock {
     file: File,
 }
 
+/// 锁文件里的 PID 是**持有者自己 PID 命名空间**里的编号。跨 PID namespace 时，
+/// 它在本命名空间可能根本不存在，甚至被复用给无关进程——照抄进报错会把排查带偏
+/// （真机上曾因锁文件写着一个不存在的 pid，让人以为是陈旧锁而想直接删掉）。
+#[derive(Debug, PartialEq, Eq)]
+enum HolderPid {
+    /// 锁文件内容不是合法 pid（空 / 非数字 / 负数 / 0）。
+    Unparseable(String),
+    /// 合法 pid，且在本命名空间可见、存活。
+    Visible(i32),
+    /// 合法 pid，但本命名空间查不到——持有者多半在另一个 PID namespace。
+    NotVisible(i32),
+}
+
+/// 把锁文件内容按"本命名空间能否看到这个 pid"分类。
+/// `is_alive` 由调用方注入真实 syscall，这里保持纯函数以便单测覆盖全部分支。
+fn classify_holder(raw: &str, is_alive: impl Fn(i32) -> bool) -> HolderPid {
+    let t = raw.trim();
+    match t.parse::<i32>() {
+        Ok(pid) if pid > 0 => {
+            if is_alive(pid) { HolderPid::Visible(pid) } else { HolderPid::NotVisible(pid) }
+        }
+        _ => HolderPid::Unparseable(t.to_string()),
+    }
+}
+
+/// 按分类生成诚实、不误导的诊断片段。
+fn describe_holder(h: &HolderPid) -> String {
+    match h {
+        HolderPid::Visible(pid) => format!("锁文件记录 pid={pid}（本命名空间可见且存活）"),
+        HolderPid::NotVisible(pid) => format!(
+            "锁文件记录 pid={pid}，但本命名空间查无此进程——持有者很可能运行在另一个 PID 命名空间（如容器），或该 pid 已被回收复用"
+        ),
+        HolderPid::Unparseable(raw) => format!("锁文件内容无法解析为 pid（原值 {raw:?}）"),
+    }
+}
+
+/// 进程是否存活。`kill(pid, 0)` 不发送信号只探测；EPERM 也代表进程存在（只是无权）。
+fn pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EPERM))
+}
+
 /// 尝试获取实例锁。已被占用时返回带持有者 PID 的明确错误，**不等待**。
 /// 调用方应把返回值保存在整个进程生命周期内（如 `let _lock = ...`）。
 pub fn acquire(data_dir: &Path) -> Result<InstanceLock> {
@@ -45,12 +92,14 @@ pub fn acquire(data_dir: &Path) -> Result<InstanceLock> {
     if rc != 0 {
         let e = std::io::Error::last_os_error();
         if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            let holder = std::fs::read_to_string(&path).unwrap_or_default();
+            let raw = std::fs::read_to_string(&path).unwrap_or_default();
+            let holder = classify_holder(&raw, pid_alive);
+            let p = path.display();
             return Err(PanelError::Internal(format!(
-                "已有 panel 实例持有 {}（锁文件记录 pid={}）。\
-                 同一数据目录只允许一个 serve / migrate / init 进程；\
-                 请确认已有实例在正常服务，或停掉它后再启动。",
-                path.display(), holder.trim()
+                "已有 panel 实例持有 {p}（{desc}）。同一数据目录只允许一个 serve / migrate / init 进程。\
+                 排查：`sudo fuser -v {p}` 或 `sudo ss -lntp | grep panel` 找真正持有者。\
+                 锁由内核持有，仍被占说明必有活进程；确认无活实例前不要删锁文件，否则双实例并发写 SQLite。",
+                desc = describe_holder(&holder),
             )));
         }
         return Err(PanelError::Internal(format!(
@@ -96,6 +145,67 @@ mod tests {
         drop(a);
         assert!(acquire(&d).is_ok(), "锁释放后应可再次获取");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    // ── 跨 PID namespace 诊断的分类逻辑（纯函数，注入 is_alive 覆盖全分支）──
+
+    #[test]
+    fn holder_classification_covers_all_three_cases() {
+        use HolderPid::*;
+        assert_eq!(classify_holder("1234\n", |_| true), Visible(1234), "存活 pid");
+        assert_eq!(classify_holder(" 4242 ", |_| false), NotVisible(4242), "跨 namespace / 不存在的 pid");
+        for raw in ["", "  ", "abc", "0", "-1", "12 34"] {
+            assert!(matches!(classify_holder(raw, |_| true), Unparseable(_)), "{raw:?} 应判为无法解析");
+        }
+    }
+
+    #[test]
+    fn not_visible_hint_names_namespace_and_warns_against_deleting_lock() {
+        let msg = describe_holder(&HolderPid::NotVisible(124332));
+        assert!(msg.contains("另一个 PID 命名空间"), "必须点明跨 namespace 而非暗示陈旧锁: {msg}");
+        assert!(msg.contains("回收复用"), "pid 复用也要说: {msg}");
+        // 完整报错还要给排查命令 + 别删锁的警告，否则运维仍可能直接 rm 锁文件。
+        let full = format!(
+            "已有 panel 实例持有 /x/panel.lock（{msg}）。排查：`sudo fuser -v /x/panel.lock` 或 `sudo ss -lntp | grep panel`。\
+             锁由内核持有，确认无活实例前不要删锁文件，否则双实例并发写 SQLite。"
+        );
+        assert!(full.contains("fuser") && full.contains("ss -lntp"), "要给可执行排查命令: {full}");
+        assert!(full.contains("不要删锁文件"), "必须警告别删锁: {full}");
+    }
+
+    #[test]
+    fn visible_hint_does_not_falsely_claim_cross_namespace() {
+        let msg = describe_holder(&HolderPid::Visible(4321));
+        assert!(msg.contains("可见且存活"), "{msg}");
+        assert!(!msg.contains("另一个 PID 命名空间"), "可见就别误导成跨 namespace: {msg}");
+    }
+
+    #[test]
+    fn pid_alive_detects_self_and_rejects_invalid() {
+        assert!(pid_alive(std::process::id() as i32), "自己的 pid 必然存活");
+        assert!(!pid_alive(0), "pid 0 不能当作存活");
+        assert!(!pid_alive(-1), "负 pid 不能当作存活");
+        // 一个极高但合法的 pid，正常系统不存在；探测它应判不可见。
+        assert!(!pid_alive(2_000_000_000), "不存在的 pid 应判不可见");
+    }
+
+    /// 纯函数若没人调用就是「测试自持实现」的假绿：判据剔注释后指向 acquire 的
+    /// EWOULDBLOCK 分支，确认它真的把存活探测结果拼进诊断。
+    #[test]
+    fn acquire_uses_holder_classification_in_diagnostic() {
+        let src = panel_testutil::production_source(include_str!("instance_lock.rs"));
+        let body = src.split("pub fn acquire(").nth(1).expect("acquire 存在")
+            .split("impl Drop for InstanceLock").next().expect("结束锚点存在");
+        let branch = body.split("libc::EWOULDBLOCK").nth(1).expect("EWOULDBLOCK 分支存在")
+            .split("获取实例锁").next().expect("分支体存在");
+        assert!(branch.contains("classify_holder("), "分支必须分类 holder: {branch}");
+        assert!(branch.contains("pid_alive"), "分类须基于真实存活探测: {branch}");
+        assert!(branch.contains("describe_holder("), "诊断须用分类结果: {branch}");
+        // 文案本身也要钉在生产段：排查命令 + 别删锁警告必须真在报错里，
+        // 不能只在另一个测试里自己拼一串来自说自话。
+        assert!(branch.contains("fuser") && branch.contains("ss -lntp"),
+            "生产报错须给可执行排查命令: {branch}");
+        assert!(branch.contains("不要删锁文件"), "生产报错须警告别删锁: {branch}");
     }
 
     #[test]
