@@ -567,13 +567,18 @@ components:
         cmd:   { type: string, description: 单行命令文本（同用户下唯一） }
         desc:  { type: string, description: 说明 }
 
-    # ───────────── 用户级界面偏好（042） ─────────────
+    # ───────────── 用户级界面偏好（042 / 043 / 045） ─────────────
     UserPreferences:
       type: object
-      description: 用户级界面偏好（042 / 043）。只含「怎么显示」，不含功能开关或安全配置。
+      description: 用户级界面偏好（042 / 043 / 045）。只含「怎么显示」，不含功能开关或安全配置。
       properties:
         time_mode: { type: [string, 'null'], enum: [local, utc, null], description: 绝对时间的显示时区；null = 该用户从未设置（前端回落到本机并在下次登录时回填一次） }
         todo_ignores: { type: array, items: { $ref: '#/components/schemas/TodoIgnore' }, description: 概览「需要关注」的忽略 / 延后记录（043）；空数组 = 没有忽略任何提示 }
+        theme: { type: [string, 'null'], enum: [dark, light, system, null], description: 明暗主题；null = 该用户从未设置（前端回填本机一次） }
+        density: { type: [string, 'null'], enum: [compact, default, comfy, null], description: 表格密度；null = 该用户从未设置 }
+        hidden_cols: { type: object, additionalProperties: { type: array, items: { type: string } }, description: 列显隐，按表 key 分桶，值为该表隐藏的列 id 集合；永不返回 null（未设置时为空对象） }
+        page_sizes: { type: object, additionalProperties: { type: [integer, string] }, description: 每页条数，按表 key 分桶，值为 10/20/50/100 或字符串 all；永不返回 null（未设置时为空对象） }
+        nav_collapsed: { type: [boolean, 'null'], description: 侧栏是否折叠；null = 该用户从未设置 }
 
     TodoIgnore:
       type: object
@@ -596,6 +601,11 @@ components:
       properties:
         time_mode: { type: string, enum: [local, utc], description: 绝对时间的显示时区 }
         todo_ignores: { type: array, items: { $ref: '#/components/schemas/TodoIgnore' }, description: '整体替换忽略记录；显式空数组 = 清空，缺省 / null = 不改。最多 64 条' }
+        theme: { type: string, enum: [dark, light, system], description: 明暗主题 }
+        density: { type: string, enum: [compact, default, comfy], description: 表格密度 }
+        hidden_cols: { type: object, additionalProperties: { type: array, items: { type: string } }, description: '整体替换列显隐的对象；key 为表 key，值为隐藏列 id 数组。最多 128 张表，列名 ≤64 字符' }
+        page_sizes: { type: object, additionalProperties: { type: [integer, string] }, description: '整体替换每页条数的对象；value 只能是 10/20/50/100 或字符串 all。最多 128 张表' }
+        nav_collapsed: { type: boolean, description: 侧栏是否折叠 }
 
     # ───────────── WAF 策略模板（026） ─────────────
     WafTemplate:
@@ -2265,15 +2275,15 @@ paths:
     get:
       operationId: get_user_preferences
       tags: [prefs]
-      summary: 用户级界面偏好（042 / 043，按登录用户隔离；time_mode 为 null = 该用户从未设置）
+      summary: 用户级界面偏好（042 / 043 / 045，按登录用户隔离；可空字段为 null = 该用户从未设置）
       responses: { '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/Envelope', properties: { data: { $ref: '#/components/schemas/UserPreferences' } } } } } } }
     patch:
       operationId: patch_user_preferences
       tags: [prefs]
-      summary: 更新用户级界面偏好（042 / 043；字段缺省 = 不改，未知字段 → 400；非安全相关，不写审计）
+      summary: 更新用户级界面偏好（042 / 043 / 045；字段缺省 = 不改，未知字段 → 400；非安全相关，不写审计）
       security: [cookieAuth, csrfHeader]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/UserPreferencesPatch' } } } }
-      responses: { '200': { description: ok }, '400': { description: 未知字段或取值非法（只接受 local / utc） }, '401': { description: 未登录 } }
+      responses: { '200': { description: ok }, '400': { description: 未知字段或取值非法（各字段取值见 UserPreferencesPatch） }, '401': { description: 未登录 } }
   /api/v1/waf/templates:
     get:
       operationId: get_waf_templates

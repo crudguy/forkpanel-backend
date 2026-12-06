@@ -79,10 +79,14 @@ const MIGRATIONS: &[(u32, &str)] = &[
     // 是个人事实；关联表 (user_id, notification_id) 让同一条通知对不同用户
     // 有不同已读态。存量全局 read=1 回填为「所有现有用户都已读」，避免升级即噪音
     (44, include_str!("../../../migrations/044_notification_reads.sql")),
+    // 045：5 项纯显示偏好从 localStorage 收进 user_preferences——theme/density/
+    // hidden_cols/page_sizes/nav_collapsed。NULL = 该用户从未表态，前端据此回填
+    // 本机一次；非 NULL 服务端优先。map 型字段存 JSON，后端白名单校验。
+    (45, include_str!("../../../migrations/045_display_preferences.sql")),
 ];
 
 /// 当前 schema 版本
-pub const LATEST: u32 = 44;
+pub const LATEST: u32 = 45;
 
 pub fn apply(conn: &mut Connection) -> Result<u32> {
     conn.execute_batch(

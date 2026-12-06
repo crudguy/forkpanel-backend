@@ -1,4 +1,4 @@
-//! 用户级界面偏好（042 / 043）。
+//! 用户级界面偏好（042 / 043 / 045）。
 //!
 //! 与 039 的 `user_quick_commands` 同一口径：按 `user_id` 隔离，**所有**读写只作用
 //! 于当前登录用户；不需要 `system.manage`——改的是「自己怎么看」，不是服务器状态，
@@ -42,6 +42,102 @@ impl TimeMode {
             TimeMode::Utc => "utc",
         }
     }
+}
+
+/// 明暗主题。三档与前端 `ThemeMode` 一一对应：`system` 随系统，不是二态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    Dark,
+    Light,
+    System,
+}
+impl ThemeMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+            ThemeMode::System => "system",
+        }
+    }
+}
+
+/// 表格密度。三档与前端 `TableDensity` 一一对应。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Density {
+    Compact,
+    Default,
+    Comfy,
+}
+impl Density {
+    fn as_str(self) -> &'static str {
+        match self {
+            Density::Compact => "compact",
+            Density::Default => "default",
+            Density::Comfy => "comfy",
+        }
+    }
+}
+
+/// map 型偏好的规模上限。列显隐/每页条数按表 key 分桶，表数量有限；设上限防止
+/// 被脚本写坏的值让 GET 返回无限大的响应，同时逼迫「写超了」变成明确 400。
+const MAX_PREF_MAP_KEYS: usize = 128;
+const MAX_PREF_KEY_LEN: usize = 64;
+const MAX_PREF_STR_LEN: usize = 64;
+
+/// 校验「表 key → 隐藏列 id 数组」JSON：只接受 object<string, string[]>，
+/// 每个 key / 列 id 限长、数组去重。返回规范化后的 JSON 串供入库。
+fn validate_hidden_cols(v: &Value) -> Result<String, String> {
+    let obj = v.as_object().ok_or_else(|| "列显隐偏好须是对象".to_string())?;
+    if obj.len() > MAX_PREF_MAP_KEYS {
+        return Err(format!("列显隐偏好最多 {MAX_PREF_MAP_KEYS} 张表"));
+    }
+    let mut out = serde_json::Map::new();
+    for (k, val) in obj {
+        if k.is_empty() || k.len() > MAX_PREF_KEY_LEN {
+            return Err(format!("列显隐的表 key 须为 1..={MAX_PREF_KEY_LEN} 字符"));
+        }
+        let arr = val.as_array().ok_or_else(|| format!("表 {k} 的隐藏列须是数组"))?;
+        let mut ids: Vec<String> = Vec::new();
+        for item in arr {
+            let id = item.as_str().ok_or_else(|| format!("表 {k} 的列名须是字符串"))?;
+            if id.is_empty() || id.len() > MAX_PREF_STR_LEN {
+                return Err(format!("表 {k} 的列名须为 1..={MAX_PREF_STR_LEN} 字符"));
+            }
+            if !ids.iter().any(|x| x == id) {
+                ids.push(id.to_string());
+            }
+        }
+        out.insert(k.clone(), json!(ids));
+    }
+    serde_json::to_string(&Value::Object(out)).map_err(|e| e.to_string())
+}
+
+/// 校验「表 key → 每页条数」JSON：只接受 object<string, number|"all">。
+/// 前端的 `Number.MAX_SAFE_INTEGER` 哨兵跨 JSON 不稳妥，用字符串 "all" 表示全部；
+/// 数值只接受 10/20/50/100（与前端 TABLE_PAGE_SIZES 一致）。
+fn validate_page_sizes(v: &Value) -> Result<String, String> {
+    let obj = v.as_object().ok_or_else(|| "每页条数偏好须是对象".to_string())?;
+    if obj.len() > MAX_PREF_MAP_KEYS {
+        return Err(format!("每页条数偏好最多 {MAX_PREF_MAP_KEYS} 张表"));
+    }
+    let mut out = serde_json::Map::new();
+    for (k, val) in obj {
+        if k.is_empty() || k.len() > MAX_PREF_KEY_LEN {
+            return Err(format!("每页条数的表 key 须为 1..={MAX_PREF_KEY_LEN} 字符"));
+        }
+        let ok = match val {
+            Value::String(s) => s == "all",
+            Value::Number(n) => n.as_u64().is_some_and(|x| matches!(x, 10 | 20 | 50 | 100)),
+            _ => false,
+        };
+        if !ok {
+            return Err(format!("表 {k} 的每页条数只能是 10/20/50/100 或 all"));
+        }
+        out.insert(k.clone(), val.clone());
+    }
+    serde_json::to_string(&Value::Object(out)).map_err(|e| e.to_string())
 }
 
 /// 「需要关注」条目的类别。与前端 `TodoKind` 一一对应；后端做白名单校验，
@@ -131,38 +227,99 @@ pub struct PrefsPatch {
     pub time_mode: Option<TimeMode>,
     #[serde(default)]
     pub todo_ignores: Option<Vec<TodoIgnore>>,
+    // 045 显示偏好：全部 Option，缺省 = 不改（与 time_mode 同一口径）。
+    #[serde(default)]
+    pub theme: Option<ThemeMode>,
+    #[serde(default)]
+    pub density: Option<Density>,
+    /// JSON object<string, string[]>，只存隐藏列集合。
+    #[serde(default)]
+    pub hidden_cols: Option<Value>,
+    /// JSON object<string, number|"all">。
+    #[serde(default)]
+    pub page_sizes: Option<Value>,
+    #[serde(default)]
+    pub nav_collapsed: Option<bool>,
 }
 
-/// 读当前用户的完整偏好。无记录返回 `(None, 空数组)`（不是报错）：新用户本来
-/// 就没表态过。损坏的 `todo_ignores` 一律回落空数组——显示偏好坏了不该让概览报错，
-/// 更不能让整页的「需要关注」消失。
-async fn read_prefs(
-    state: &Shared,
-    uid: i64,
-) -> Result<(Option<String>, Vec<TodoIgnore>), ApiError> {
-    let row = state
+impl PrefsPatch {
+    fn is_empty(&self) -> bool {
+        self.time_mode.is_none() && self.todo_ignores.is_none()
+            && self.theme.is_none() && self.density.is_none()
+            && self.hidden_cols.is_none() && self.page_sizes.is_none()
+            && self.nav_collapsed.is_none()
+    }
+}
+
+/// 一行偏好的原始值。map 型字段在库里是 JSON 文本，读出来解析失败一律回落
+/// 「空对象」——显示偏好损坏不该让整页 500（与 todo_ignores 回落空数组同口径）。
+#[derive(Default)]
+struct PrefsRow {
+    time_mode: Option<String>,
+    theme: Option<String>,
+    density: Option<String>,
+    hidden_cols: Option<String>,
+    page_sizes: Option<String>,
+    nav_collapsed: Option<i64>,
+    todo_ignores: Option<String>,
+}
+
+impl PrefsRow {
+    fn to_json(&self) -> Value {
+        let ignores = self.todo_ignores.as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<TodoIgnore>>(s).ok())
+            .unwrap_or_default();
+        let hidden_cols = self.hidden_cols.as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({}));
+        let page_sizes = self.page_sizes.as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({}));
+        json!({
+            "time_mode": self.time_mode,
+            "theme": self.theme,
+            "density": self.density,
+            "hidden_cols": hidden_cols,
+            "page_sizes": page_sizes,
+            "nav_collapsed": self.nav_collapsed.map(|v| v != 0),
+            "todo_ignores": ignores,
+        })
+    }
+}
+
+/// 读当前用户的完整偏好。无记录返回全 None 的默认值（不是报错）：新用户本来
+/// 就没表态过。所有 045 新列可为 NULL（升级前的老用户尚未表态）。
+async fn read_prefs(state: &Shared, uid: i64) -> Result<PrefsRow, ApiError> {
+    Ok(state
         .pool
         .with(move |conn| {
             conn.query_row(
-                "SELECT time_mode, todo_ignores FROM user_preferences WHERE user_id = ?1",
+                "SELECT time_mode, theme, density, hidden_cols, page_sizes, nav_collapsed, \
+                        todo_ignores FROM user_preferences WHERE user_id = ?1",
                 [uid],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+                |r| Ok(PrefsRow {
+                    time_mode: r.get(0)?,
+                    theme: r.get(1)?,
+                    density: r.get(2)?,
+                    hidden_cols: r.get(3)?,
+                    page_sizes: r.get(4)?,
+                    nav_collapsed: r.get(5)?,
+                    todo_ignores: r.get(6)?,
+                }),
             )
             .optional()
+            .map(|o| o.unwrap_or_default())
             .map_err(|e| PanelError::Database(e.to_string()))
         })
-        .await?;
-    let (mode, raw) = row.unwrap_or((None, None));
-    let ignores = raw
-        .and_then(|s| serde_json::from_str::<Vec<TodoIgnore>>(&s).ok())
-        .unwrap_or_default();
-    Ok((mode, ignores))
+        .await?)
 }
 
-/// GET /api/v1/user/preferences —— 只返回当前用户的偏好，`time_mode` 可为 null。
+/// GET /api/v1/user/preferences —— 只返回当前用户的偏好；表示"从未表态"的字段为 null。
 pub async fn get_prefs(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<Json<Value>> {
-    let (time_mode, todo_ignores) = read_prefs(&state, s.user_id).await?;
-    Ok(ok(json!({ "time_mode": time_mode, "todo_ignores": todo_ignores })))
+    let row = read_prefs(&state, s.user_id).await?;
+    Ok(ok(row.to_json()))
 }
 
 /// PATCH /api/v1/user/preferences —— 部分更新，回写更新后的完整值（前端可直接采用，
@@ -173,15 +330,28 @@ pub async fn patch_prefs(
     PanelJson(req): PanelJson<PrefsPatch>,
 ) -> ApiResult<Json<Value>> {
     let uid = s.user_id;
-    // 空体（`{}`）＝什么也没改：不写库，否则每次打开菜单都刷一次 updated_at，
-    // 「什么时候真的改过」就再也读不出来了。
-    if req.time_mode.is_none() && req.todo_ignores.is_none() {
-        let (time_mode, todo_ignores) = read_prefs(&state, uid).await?;
-        return Ok(ok(json!({ "time_mode": time_mode, "todo_ignores": todo_ignores })));
+    // 空体（`{}`）＝什么也没改：不写库，否则每次打开菜单都刷一次 updated_at。
+    if req.is_empty() {
+        let row = read_prefs(&state, uid).await?;
+        return Ok(ok(row.to_json()));
     }
 
     let now = now_unix();
+    // 先做全部校验，任一非法字段当场 400，绝不部分写入。
     let new_mode = req.time_mode.map(|m| m.as_str().to_string());
+    let new_theme = req.theme.map(|m| m.as_str().to_string());
+    let new_density = req.density.map(|m| m.as_str().to_string());
+    let new_hidden_cols = match req.hidden_cols {
+        Some(v) => Some(validate_hidden_cols(&v)
+            .map_err(|e| ApiError::bad_request("hidden_cols", e))?),
+        None => None,
+    };
+    let new_page_sizes = match req.page_sizes {
+        Some(v) => Some(validate_page_sizes(&v)
+            .map_err(|e| ApiError::bad_request("page_sizes", e))?),
+        None => None,
+    };
+    let new_nav_collapsed = req.nav_collapsed;
     let new_ignores = match req.todo_ignores {
         Some(list) => {
             validate_ignores(&list, now).map_err(|e| ApiError::bad_request("todo_ignores", e))?;
@@ -193,34 +363,52 @@ pub async fn patch_prefs(
     state
         .db
         .exec(move |conn| {
-            // 读旧值再合并：只改一个字段时不能把另一个冲成 NULL（否则用户调个时区
-            // 就把所有忽略记录清空，反之亦然）。读与写在同一个写事务里，避免
-            // 两个标签页的 PATCH 交错时互相覆盖。
-            let cur: Option<(Option<String>, Option<String>)> = conn
+            // 读旧值再合并：只改一个字段不能把其他字段冲成 NULL。读与写在同一个
+            // 写事务里，避免两个标签页的 PATCH 交错时互相覆盖。
+            let mut cur = conn
                 .query_row(
-                    "SELECT time_mode, todo_ignores FROM user_preferences WHERE user_id = ?1",
+                    "SELECT time_mode, theme, density, hidden_cols, page_sizes, nav_collapsed, \
+                            todo_ignores FROM user_preferences WHERE user_id = ?1",
                     [uid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok(PrefsRow {
+                        time_mode: r.get(0)?,
+                        theme: r.get(1)?,
+                        density: r.get(2)?,
+                        hidden_cols: r.get(3)?,
+                        page_sizes: r.get(4)?,
+                        nav_collapsed: r.get(5)?,
+                        todo_ignores: r.get(6)?,
+                    }),
                 )
                 .optional()
-                .map_err(|e| PanelError::Database(e.to_string()))?;
-            let (cur_mode, cur_ignores) = cur.unwrap_or((None, None));
-            let mode = new_mode.or(cur_mode);
-            let ignores = new_ignores.or(cur_ignores);
+                .map_err(|e| PanelError::Database(e.to_string()))?
+                .unwrap_or_default();
+            if new_mode.is_some() { cur.time_mode = new_mode; }
+            if new_theme.is_some() { cur.theme = new_theme; }
+            if new_density.is_some() { cur.density = new_density; }
+            if new_hidden_cols.is_some() { cur.hidden_cols = new_hidden_cols; }
+            if new_page_sizes.is_some() { cur.page_sizes = new_page_sizes; }
+            if let Some(v) = new_nav_collapsed { cur.nav_collapsed = Some(i64::from(v)); }
+            if new_ignores.is_some() { cur.todo_ignores = new_ignores; }
             conn.execute(
-                "INSERT INTO user_preferences(user_id, time_mode, todo_ignores, updated_at) \
-                 VALUES(?1, ?2, ?3, ?4) \
-                 ON CONFLICT(user_id) DO UPDATE SET time_mode = excluded.time_mode, \
-                 todo_ignores = excluded.todo_ignores, updated_at = excluded.updated_at",
-                rusqlite::params![uid, mode, ignores, now],
+                "INSERT INTO user_preferences(user_id, time_mode, theme, density, hidden_cols, \
+                        page_sizes, nav_collapsed, todo_ignores, updated_at) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) \
+                 ON CONFLICT(user_id) DO UPDATE SET \
+                     time_mode=excluded.time_mode, theme=excluded.theme, \
+                     density=excluded.density, hidden_cols=excluded.hidden_cols, \
+                     page_sizes=excluded.page_sizes, nav_collapsed=excluded.nav_collapsed, \
+                     todo_ignores=excluded.todo_ignores, updated_at=excluded.updated_at",
+                rusqlite::params![uid, cur.time_mode, cur.theme, cur.density, cur.hidden_cols,
+                    cur.page_sizes, cur.nav_collapsed, cur.todo_ignores, now],
             )
             .map_err(|e| PanelError::Database(e.to_string()))?;
             Ok(panel_db::WriteAck { rows_changed: 1 })
         })
         .await?;
 
-    let (time_mode, todo_ignores) = read_prefs(&state, uid).await?;
-    Ok(ok(json!({ "time_mode": time_mode, "todo_ignores": todo_ignores })))
+    let row = read_prefs(&state, uid).await?;
+    Ok(ok(row.to_json()))
 }
 
 #[cfg(test)]
@@ -404,6 +592,75 @@ mod tests {
             .map(|i| ig(&format!("cert-{i}"), TodoKind::Cert, 0, "warn|1"))
             .collect();
         assert!(validate_ignores(&many, now).is_err(), "超过条数上限");
+    }
+
+    // ── 045 显示偏好 ──
+
+    #[test]
+    fn hidden_cols_and_page_sizes_validate_shape_and_bounds() {
+        // 合法：去重 + 规范化
+        let h = validate_hidden_cols(&json!({"sites.main": ["a", "a", "b"], "x": []})).unwrap();
+        let hv: Value = serde_json::from_str(&h).unwrap();
+        assert_eq!(hv["sites.main"], json!(["a", "b"]), "重复列 id 应去重");
+        // 非法：非对象 / 数组值非字符串 / 列名过长
+        assert!(validate_hidden_cols(&json!([])).is_err());
+        assert!(validate_hidden_cols(&json!({"t": [1]})).is_err());
+        assert!(validate_hidden_cols(&json!({"t": ["x".repeat(65)]})).is_err());
+
+        let p = validate_page_sizes(&json!({"sites.list": 50, "cron.jobs": "all"})).unwrap();
+        let pv: Value = serde_json::from_str(&p).unwrap();
+        assert_eq!(pv["sites.list"], json!(50));
+        assert_eq!(pv["cron.jobs"], json!("all"));
+        // 非法：档位不在白名单 / 值类型不对
+        assert!(validate_page_sizes(&json!({"t": 33})).is_err(), "33 不是允许档位");
+        assert!(validate_page_sizes(&json!({"t": true})).is_err());
+        assert!(validate_page_sizes(&json!("nope")).is_err());
+    }
+
+    #[test]
+    fn prefs_row_serializes_all_seven_fields_and_falls_back_on_corrupt_maps() {
+        let row = PrefsRow {
+            time_mode: Some("utc".into()),
+            theme: Some("light".into()),
+            density: Some("compact".into()),
+            hidden_cols: Some("{corrupt".into()),
+            page_sizes: Some(json!({"t": 20}).to_string()),
+            nav_collapsed: Some(1),
+            todo_ignores: None,
+        };
+        let v = row.to_json();
+        assert_eq!(v["theme"], json!("light"));
+        assert_eq!(v["density"], json!("compact"));
+        assert_eq!(v["nav_collapsed"], json!(true));
+        assert_eq!(v["hidden_cols"], json!({}), "损坏的 map 回落空对象，不能让 GET 500");
+        assert_eq!(v["page_sizes"]["t"], json!(20));
+        assert_eq!(v["todo_ignores"], json!([]));
+        // 新用户全 None：map 仍是空对象，nav_collapsed 是 null（前端据此回填本机一次）
+        let fresh = PrefsRow::default().to_json();
+        assert!(fresh["theme"].is_null());
+        assert!(fresh["nav_collapsed"].is_null());
+        assert_eq!(fresh["hidden_cols"], json!({}));
+    }
+
+    #[test]
+    fn display_pref_columns_exist_and_partial_update_keeps_them() {
+        let c = mem_db();
+        mk_user(&c, 1);
+        // 045 新列必须真的建出来了（防"字段在 struct 里但没列"的假控制）
+        c.execute(
+            "INSERT INTO user_preferences(user_id, theme, density, hidden_cols, page_sizes, nav_collapsed, updated_at) \
+             VALUES(1, ?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params!["dark", "comfy", r#"{"a":["x"]}"#, r#"{"a":100}"#, 1, 0],
+        ).unwrap();
+        // 只改 time_mode（模拟老客户端或只调一个偏好的 PATCH），5 个新列不能被冲掉
+        c.execute(
+            "UPDATE user_preferences SET time_mode='utc', updated_at=1 WHERE user_id=1", [],
+        ).unwrap();
+        let (theme, density, nav): (String, String, i64) = c.query_row(
+            "SELECT theme, density, nav_collapsed FROM user_preferences WHERE user_id=1", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!((theme.as_str(), density.as_str(), nav), ("dark", "comfy", 1));
     }
 
     /// 部分更新不互相踩：只写 time_mode 时保留已有忽略记录，只写忽略记录时
