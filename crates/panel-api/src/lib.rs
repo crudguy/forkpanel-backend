@@ -39,6 +39,9 @@
 // 由 ci/check-blocking-calls.sh 钉住。见该文件的模块文档。
 mod blocking;
 pub mod auth;
+/// 公网访问「一次开启全自动」共享编排（Web 任务中心与 CLI 共用同一份四步流程）。
+/// 必须 `pub`：`panel-cli` 直接复用 `run()`，不是 panel-api 内部实现细节。
+pub mod expose_acme;
 pub mod compress;
 pub mod ratelimit;
 pub mod extract;

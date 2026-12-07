@@ -270,6 +270,39 @@ sudo ./deploy/expose-public.sh --uninstall          # 撤下反代，面板仍�
 
 脚本本身有 E2E（`make e2e-expose`）：在 user namespace 里用 tmpfs + systemctl/nginx/ss/ufw/curl 的 shim 真跑一遍，把上面四条拒绝与配置逐条钉住（含「未初始化必须拒绝」「引导端点块内必须 deny」的负向场景）；不具备 `unshare` 时 `[skip]` 退出 2，不冒充通过。
 
+**方式四（首次接入推荐）：一次开启全自动申请 CA 可信证书**
+
+不必先到「网站」建站、再到「证书」申请、最后回来配置公网访问。下面两条入口走的是
+**同一份四步编排**（装反代并预留 80 端口挑战路径 → 登记 certbot 续期钩子 →
+HTTP-01 签发 → 覆盖 nginx 引用的证书并重载），点一次 / 跑一条命令即完成：
+
+| 入口 | 操作 |
+| --- | --- |
+| 网页 | 【公网访问】页选「自动申请证书」，填域名、来源网段、通知邮箱后开启（任务进度可见） |
+| 命令行 | `sudo panel expose --acme -d panel.example.com -a 203.0.113.0/24 --email admin@example.com` |
+
+前置条件：
+
+- 域名已解析到本机，公网可访问 **80**（HTTP-01 验证；来源白名单不作用于挑战路径）。
+- 本机已装 **certbot**。面板不代装，按系统包管理器选一条，也可在面板
+  【服务 / 软件包】页安装：
+
+```bash
+sudo apt update && sudo apt install -y certbot      # Debian / Ubuntu
+sudo dnf install -y certbot                        # RHEL / Fedora
+sudo apk add certbot                               # Alpine
+```
+
+**装完必须重启面板服务**，再回到页面或重试命令：
+
+```bash
+sudo systemctl restart panel
+```
+
+网页显示「自动申请证书不可用」、命令行打印安装指引时，按上面三步处理即可。
+`--no-tls` 是另一条独立路径（真·明文 HTTP，仅限可信网络）；
+`--self-signed` 与 `--fullchain + --key` 不需要 certbot。
+
 **方式三：纯手写 nginx（供裁剪参考）**
 
 ```nginx

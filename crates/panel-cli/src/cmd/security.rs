@@ -9,9 +9,11 @@
 //!    进程都能给自己开账号，等于绕过首启引导令牌。
 //! 2. `expose` 拒绝开「无来源限制」的反代：`-a/--allow` 为空直接报错。脚本侧还有
 //!    一次 fail-closed 校验，两层都保留（纵深防御，别因为"脚本也会拦"就删前端这层）。
-//! 3. 调脚本一律经 `crate::invoke_expose`（它走 `panel_os::paths` 定位脚本、
+//! 3. 同步臂调脚本一律经 `crate::invoke_expose`（它走 `panel_os::paths` 定位脚本、
 //!    用 `panel_os::run_sync(Bin::Bash, &argv)` 直传 argv）。**不得**在这里拼
-//!    shell 字符串或硬编码 `/usr/local/bin/expose-public.sh`——分层门禁会红。
+//!    shell 字符串或硬编码安装路径——分层门禁会红。
+//!    「一次开启全自动」不走这里：它整段委派给 `panel_api::expose_acme::run()`，
+//!    与网页【公网访问】页共用同一份四步编排，不许 CLI 另写一遍。
 use std::io::IsTerminal;
 use std::sync::Arc;
 
@@ -23,6 +25,25 @@ use crate::{
     bootstrap, build_layout, detect_tier, invoke_expose, load_cfg, prompt_line,
     validate_expose_cidr, validate_expose_domain, Cli,
 };
+
+use panel_api::expose_acme::{self, TlsChoice};
+
+/// `panel expose` 的全部入参。收成具名结构体有两个理由：
+/// ① 十个位置参数会撞 clippy `too_many_arguments`（本项目 lint 是 -D warnings，
+///    不放宽）；② arm 里逐个位置传布尔，接错顺序就是静默的安全档位错位。
+#[derive(Debug, Default)]
+pub(crate) struct ExposeOpts {
+    pub domain: Option<String>,
+    pub allow: Vec<String>,
+    pub self_signed: bool,
+    pub fullchain: Option<String>,
+    pub key: Option<String>,
+    pub no_firewall: bool,
+    pub uninstall: bool,
+    pub acme: bool,
+    pub email: Option<String>,
+    pub no_tls: bool,
+}
 
 
 /// 两次输入的口令必须一致；抽纯函数便于负向测试（错配绝不能落库）。
@@ -108,19 +129,16 @@ pub(crate) fn passwd(
     Ok(())
 }
 
-/// 开通公网访问：校验域名/来源网段后透传给 `expose-public.sh`。
+/// 开通公网访问：校验域名/来源网段后透传给 `expose-public.sh`；
+/// `--acme` 则改走与网页【公网访问】页共用的四步自动证书编排。
 ///
 /// `--uninstall` 时直接透传，不需要域名与网段（撤销不该被参数校验挡住）。
 /// 注意这只撤反代、面板仍绑回环；卸载面板本体是 `panel uninstall`。
-pub(crate) fn expose(
-    domain: Option<String>,
-    allow: Vec<String>,
-    self_signed: bool,
-    fullchain: Option<String>,
-    key: Option<String>,
-    no_firewall: bool,
-    uninstall: bool,
-) -> Result<()> {
+pub(crate) fn expose(opts: ExposeOpts) -> Result<()> {
+    let ExposeOpts {
+        domain, mut allow, mut self_signed, fullchain, key,
+        no_firewall, uninstall, acme, email, no_tls,
+    } = opts;
     // 写 /etc/nginx 反代、systemd 单元与防火墙规则都需要 root；非 root 提前报错，
     // 绝不半途留下「服务还指着未生效配置」的残态（与 uninstall 同纪律）。
     crate::cmd::require_root(
@@ -132,13 +150,25 @@ pub(crate) fn expose(
         return invoke_expose(&["--uninstall".to_string()]);
     }
 
-    // 证书二选一：给了 fullchain 就必须给 key（反之亦然）；都不给则脚本默认自签。
-    if fullchain.is_some() != key.is_some() {
-        return Err(PanelError::Validation {
-            field: "cert",
-            reason: "--fullchain 与 --key 必须成对提供（要么都给，要么都不给用自签）".into(),
-        });
+    // 历史默认：一个 TLS 开关都不给 → 自签 HTTPS（脚本 usage 也是这么写的）。
+    // 但必须**显式**把这一档补进共享判据并告诉用户，不让脚本替用户猜。
+    if !acme && !no_tls && !self_signed && fullchain.is_none() && key.is_none() {
+        self_signed = true;
+        println!("未指定 HTTPS 方式，按默认使用自签证书（浏览器会告警）。");
     }
+
+    // 五档互斥与「证书链/私钥必须成对」交给共享判据，与网页侧同一条规则；
+    // CLI 没有「从证书列表选」这一档，故 existing_cert 恒 false。
+    let pair = fullchain.is_some() || key.is_some();
+    let choice = expose_acme::choose_tls(expose_acme::TlsFlags {
+        no_tls,
+        self_signed,
+        custom: pair,
+        custom_pair_valid: fullchain.is_some() && key.is_some(),
+        existing_cert: false,
+        acme,
+    })
+    .map_err(|e| PanelError::Validation { field: "tls", reason: e })?;
 
     // 收集域名：命令行优先，省略则交互询问（非 TTY 直接报错，不放过）。
     let domain = match domain {
@@ -157,7 +187,6 @@ pub(crate) fn expose(
         .map_err(|e| PanelError::Validation { field: "domain", reason: e })?;
 
     // 收集来源网段（可重复）：命令行优先，省略则交互询问，至少要有一个。
-    let mut allow = allow;
     if allow.is_empty() {
         if !std::io::stdin().is_terminal() {
             return Err(PanelError::Validation {
@@ -181,6 +210,11 @@ pub(crate) fn expose(
             .map_err(|e| PanelError::Validation { field: "allow", reason: e })?;
     }
 
+    // 「一次开启全自动」：整段委派给共享编排，CLI 只负责收参数、查 certbot、打进度。
+    if choice == TlsChoice::Acme {
+        return expose_acme_once(&domain, &allow, email, no_firewall);
+    }
+
     // 组装透传给脚本的参数（脚本再做一次 fail-closed 校验，纵深防御）。
     let mut args: Vec<String> = Vec::new();
     args.push("-d".into());
@@ -189,13 +223,104 @@ pub(crate) fn expose(
         args.push("-a".into());
         args.push(c.clone());
     }
-    if self_signed { args.push("--self-signed".into()); }
-    if let Some(f) = fullchain { args.push("--fullchain".into()); args.push(f); }
-    if let Some(k) = key { args.push("--key".into()); args.push(k); }
+    match choice {
+        TlsChoice::NoTls => args.push("--no-tls".into()),
+        TlsChoice::SelfSigned => args.push("--self-signed".into()),
+        TlsChoice::Custom => {
+            if let (Some(f), Some(k)) = (fullchain, key) {
+                args.push("--fullchain".into());
+                args.push(f);
+                args.push("--key".into());
+                args.push(k);
+            }
+        }
+        // CLI 没有证书列表；acme 已在上方返回。
+        TlsChoice::ExistingCert | TlsChoice::Acme => unreachable!("CLI 不支持的档位"),
+    }
     if no_firewall { args.push("--no-firewall".into()); }
     invoke_expose(&args)?;
     println!("（已通过 `panel expose` 调用 expose-public.sh 完成。若需撤销：sudo panel expose --uninstall）");
     Ok(())
+}
+
+/// 一次开启全自动：与网页【公网访问】页「自动申请证书」完全同一份编排。
+///
+/// 命令行是同步 `fn main()`，而共享编排是 async（certbot 走受控异步子进程），
+/// 故与 `upgrade` / `db` / `alert` 同款建一个 runtime 再 `block_on`。
+fn expose_acme_once(
+    domain: &str,
+    allow: &[String],
+    email: Option<String>,
+    no_firewall: bool,
+) -> Result<()> {
+    // 能力位不撒谎：certbot 不在就别让编排跑起来，给可复制的安装命令 + 重启步骤。
+    if !panel_os::tls::acme_available() {
+        return Err(PanelError::Validation {
+            field: "acme",
+            reason: certbot_install_hint(),
+        });
+    }
+
+    let email = match email {
+        Some(e) => e,
+        None => {
+            if !std::io::stdin().is_terminal() {
+                return Err(PanelError::Validation {
+                    field: "email",
+                    reason: "非交互环境请提供 --email <邮箱>（CA 用它发送证书到期通知）".into(),
+                });
+            }
+            prompt_line("证书通知邮箱（CA 用它发送到期 / 找回通知）: ")?
+        }
+    };
+    let email = email.trim().to_string();
+    expose_acme::validate_email(&email)
+        .map_err(|e| PanelError::Validation { field: "email", reason: e.into() })?;
+
+    println!("一次开启全自动：装反代 → 申请 CA 可信证书 → 切换 → 登记自动续期。");
+    println!("前置条件：域名 {domain} 已解析到本机，且公网可访问 80 端口（HTTP-01 验证）。");
+
+    let plan = expose_acme::Plan {
+        domain: domain.to_string(),
+        allow: allow.to_vec(),
+        email,
+        no_firewall,
+    };
+    let rt = tokio::runtime::Runtime::new()
+        .map_err(|e| PanelError::Internal(format!("tokio runtime: {e}")))?;
+    let cert_path = rt.block_on(expose_acme::run(&plan, &CliReporter))?;
+
+    println!("完成：可信证书已生效，证书链 {}", cert_path.display());
+    println!("（若需撤销：sudo panel expose --uninstall）");
+    Ok(())
+}
+
+/// certbot 缺失时的可复制安装指引。**必须包含重启面板服务这一步**：
+/// 装完不重启，网页侧仍会显示「自动申请证书不可用」，用户会以为没装成功。
+fn certbot_install_hint() -> String {
+    [
+        "自动申请证书需要本机安装 certbot，当前未找到。",
+        "按系统包管理器安装（也可在面板【服务 / 软件包】页安装）：",
+        "  Debian / Ubuntu : sudo apt update && sudo apt install -y certbot",
+        "  RHEL / Fedora   : sudo dnf install -y certbot",
+        "  Alpine          : sudo apk add certbot",
+        "装完必须重启面板服务再重试：sudo systemctl restart panel",
+        "也可改用 --self-signed / --fullchain + --key / --no-tls，或在网页【公网访问】页操作。",
+    ]
+    .join("\n")
+}
+
+/// CLI 侧的进度出口：把共享编排的逐步事件打到终端（Web 侧转发给 SSE 任务进度）。
+struct CliReporter;
+
+#[async_trait::async_trait]
+impl expose_acme::Reporter for CliReporter {
+    async fn set(&self, pct: u8, msg: &str) {
+        println!("[{pct:3}%] {msg}");
+    }
+    async fn log(&self, line: &str) {
+        println!("  {line}");
+    }
 }
 
 #[cfg(test)]
@@ -217,11 +342,59 @@ mod passwd_tests {
     #[test]
     fn interactive_passwd_really_asks_twice() {
         let src = panel_testutil::production_source(include_str!("security.rs"));
+        // ⚠ 结束锚点必须是**真实代码**：production_source 会剔掉所有 `//` 开头的
+        //   行，旧版拿 `/// 开通公网访问` 当锚点从来没命中过（split 找不到时把整段
+        //   当唯一元素返回，expect 恒通过），body 一路吃到文件末尾——假绿守卫。
         let body = src.split("pub(crate) fn passwd(").nth(1).expect("passwd 定义存在")
-            .split("/// 开通公网访问").next().expect("结束锚点存在");
+            .split("pub(crate) fn expose(").next().expect("结束锚点存在");
         assert_eq!(body.matches("bootstrap::read_password(").count(), 2, "交互路径必须读两次");
         assert_eq!(body.matches("confirm_password(").count(), 1, "两次输入必须经过比对");
         assert!(body.contains("不能包含常见弱口令片段"),
             "提示必须把子串黑名单这条规则说清，否则按提示输入仍会被反复拒绝");
+    }
+}
+
+#[cfg(test)]
+mod expose_tests {
+    use super::*;
+
+    /// CLI 必须把五档判定委派给共享判据，不能自己另写一套。
+    #[test]
+    fn cli_uses_shared_tls_rule() {
+        let src = panel_testutil::production_source(include_str!("security.rs"));
+        assert!(src.contains("expose_acme::choose_tls(expose_acme::TlsFlags {"),
+            "CLI 的五档必须走共享判据，否则与网页侧会分叉");
+        assert!(!src.contains("if fullchain.is_some() != key.is_some()"),
+            "不许再留一份独立的证书成对判定");
+    }
+
+    /// `--acme` 必须真的走共享四步编排，而不是只打印一句「请用网页」。
+    #[test]
+    fn cli_acme_really_invokes_shared_orchestrator() {
+        let src = panel_testutil::production_source(include_str!("security.rs"));
+        assert!(src.contains("rt.block_on(expose_acme::run(&plan, &CliReporter))"),
+            "CLI 必须调共享编排 run()，不许自己拼 certbot 命令或只打印引导");
+        assert!(src.contains("panel_os::tls::acme_available()"),
+            "跑之前必须查 certbot，缺了要给安装指引而不是让子进程报找不到命令");
+        assert!(!src.contains("issue_acme_with_hook(") && !src.contains("--deploy-hook"),
+            "CLI 不许自己重写签发 / 续期钩子逻辑");
+    }
+
+    /// `--no-tls` 必须真的下发（否则又是「选了不启用、脚本仍强制自签」的假控制）。
+    #[test]
+    fn cli_no_tls_is_really_forwarded() {
+        let src = panel_testutil::production_source(include_str!("security.rs"));
+        assert_eq!(src.matches("TlsChoice::NoTls => args.push(\"--no-tls\".into())").count(), 1,
+            "no_tls 档必须恰好一处把 --no-tls 拼进 argv");
+    }
+
+    /// certbot 指引要能直接复制执行，且必须包含「装完重启面板」。
+    #[test]
+    fn certbot_hint_is_actionable() {
+        let hint = certbot_install_hint();
+        for needle in ["apt install -y certbot", "dnf install -y certbot",
+                       "apk add certbot", "systemctl restart panel"] {
+            assert!(hint.contains(needle), "安装指引缺 {needle}");
+        }
     }
 }

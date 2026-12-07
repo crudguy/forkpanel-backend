@@ -255,6 +255,20 @@ enum Cmd {
         /// 撤销暴露：撤下反代，面板恢复只绑回环。
         #[arg(long)]
         uninstall: bool,
+        /// 一次开启全自动：装反代 → HTTP-01 申请 CA 可信证书 → 切换 → 登记自动续期。
+        ///
+        /// 与网页【公网访问】页的「自动申请证书」走**同一份四步编排**（见
+        /// `panel_api::expose_acme::run`）：本机要有 certbot，域名要已解析到本机，
+        /// 且公网可访问 80 端口（HTTP-01 验证）。命令行里不必先建站再到证书页申请。
+        #[arg(long)]
+        acme: bool,
+        /// --acme 时的 ACME 账户邮箱（CA 用它发送到期 / 找回通知）。
+        #[arg(long, requires = "acme")]
+        email: Option<String>,
+        /// 真·明文 HTTP 反代：不生成证书、不监听 443。
+        /// 账号口令与会话 Cookie 会明文传输，仅限可信网络。
+        #[arg(long)]
+        no_tls: bool,
     },
         /// 升级面板：下载签名发行包 → 验签 → 解包 → 调用包内 install.sh → 失败回滚
         ///
@@ -448,8 +462,12 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Upgrade { check, dry_run, ref version, ref base_url, ref pubkey_file } =>
             cmd::system::upgrade(&cli, os.clone(), check, dry_run, version, base_url, pubkey_file),
 
-        Cmd::Expose { domain, allow, self_signed, fullchain, key, no_firewall, uninstall } =>
-            cmd::security::expose(domain, allow, self_signed, fullchain, key, no_firewall, uninstall),
+        Cmd::Expose { domain, allow, self_signed, fullchain, key, no_firewall, uninstall,
+                      acme, email, no_tls } =>
+            cmd::security::expose(cmd::security::ExposeOpts {
+                domain, allow, self_signed, fullchain, key, no_firewall, uninstall,
+                acme, email, no_tls,
+            }),
 
         Cmd::Config { action } => run_config(&cli, &os, action),
         Cmd::Menu => run_menu(&cli, &os),
@@ -1196,6 +1214,9 @@ fn do_expose_from_menu(cli: &Cli) -> Result<()> {
         key: None,
         no_firewall: false,
         uninstall: false,
+        acme: false,
+        email: None,
+        no_tls: false,
     })
 }
 
@@ -1712,6 +1733,28 @@ mod cli_flags_tests {
             "-a", "203.0.113.0/24", "-a", "198.51.100.0/24",
         ]);
         assert!(multi.is_ok(), "expose 必须允许重复 -a");
+
+        // A+B：三个新参数必须真的被 clap 收下并落到 Cmd::Expose 的字段上
+        //（只断言「解析成功」挡不住字段接错/没接的假控制）。
+        let parsed = Cli::try_parse_from([
+            "panel", "expose", "-d", "panel.example.com", "-a", "203.0.113.0/24",
+            "--acme", "--email", "ops@example.com",
+        ]).expect("--acme / --email 必须能解析");
+        match parsed.cmd {
+            Some(Cmd::Expose { acme, email, no_tls, .. }) => {
+                assert!(acme, "--acme 必须落到 Cmd::Expose.acme");
+                assert_eq!(email.as_deref(), Some("ops@example.com"), "--email 值必须原样带到编排层");
+                assert!(!no_tls);
+            }
+            _ => panic!("解析出了别的子命令"),
+        }
+        let plain = Cli::try_parse_from([
+            "panel", "expose", "-d", "panel.example.com", "-a", "203.0.113.0/24", "--no-tls",
+        ]).expect("--no-tls 必须能解析");
+        assert!(matches!(plain.cmd, Some(Cmd::Expose { no_tls: true, .. })),
+            "--no-tls 必须落到 Cmd::Expose.no_tls，否则又是只改文案的假控制");
+        assert!(Cli::try_parse_from(["panel", "expose", "--email", "ops@example.com"]).is_err(),
+            "--email 离开 --acme 必须被 clap 拒绝（requires 绑死两者）");
     }
 }
 

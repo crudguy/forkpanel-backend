@@ -15,6 +15,8 @@ panel-task = { path = "../panel-task" }
 
 axum       = { version = "0.8", default-features = false, features = ["http1", "json", "macros"] }
 tokio      = { workspace = true }
+# `panel expose --acme` 要实现共享编排的 Reporter（async trait），与 panel-api 同款
+async-trait = { workspace = true }
 clap       = { version = "4", features = ["derive"] }
 serde      = { workspace = true }
 serde_json = { workspace = true }

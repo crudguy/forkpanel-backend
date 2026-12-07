@@ -46,7 +46,8 @@ CRATES = ROOT / "crates"
 # sanitize；扫描实得 85、sanitize 调用仍 46、0 违例。只更新账本，不放宽违例检查。
 # 2026-12-07 公网访问「一次开启全自动」：+3 个构造点
 #   · panel-os/tls.rs 的 issue_acme_with_hook（certbot 失败，detail 已过 external_output）
-#   · panel-api/expose.rs 的 switch_to_ca_cert 两处 nginx -t / reload 失败（detail 已过 stderr）
+#   · panel-api/expose_acme.rs 的 switch_to_ca_cert 两处 nginx -t / reload 失败（detail 已过 stderr）
+#   （2026-12-07 A+B：这两处随四步编排从 routes/expose.rs 搬到共享层，构造点数量不变）
 # 扫描实得 88、sanitize 调用 49、0 违例；只更新账本，不放宽违例检查。
 TOTAL_PIN = 88
 # 2026-12-02 校正：实测 45 处（与上面新增构造点同一批接线），此前钉在 44 会让

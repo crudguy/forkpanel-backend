@@ -73,8 +73,12 @@ usage() {
   ★ 前置条件：必须**先完成 owner 初始化**再跑本脚本。脚本会向面板的
     /api/v1/auth/status 确认 needs_bootstrap=false；尚未初始化、服务不可达或响应
     异常一律拒绝。请先经 SSH 隧道或本机完成首启向导（或 panel init --owner）。
-  生产环境推荐用面板【公网访问】页选「自动申请证书」：一次开启即完成反代、
-  CA 证书签发与续期登记，不必先建站点再申请证书。本脚本是命令行侧的等价路径。
+  本脚本只负责反代本身（自签 / 已有证书 / 不启用 HTTPS）。**自动申请 CA 可信证书**
+  请用下面两条入口之一，它们共用同一份四步编排（装反代 → 登记续期钩子 →
+  HTTP-01 签发 → 切换证书并重载），不必先建站点再申请证书：
+    网页    ：面板【公网访问】页选「自动申请证书」，填域名 / 来源网段 / 邮箱
+    命令行  ：sudo panel expose --acme -d <域名> -a <CIDR> --email <邮箱>
+  两条入口都要求本机有 certbot；缺了会给出安装命令与「重启面板服务」提示。
 EOF
 }
 
@@ -641,7 +645,7 @@ cat <<EOF
   1. DNS：$DOMAIN 必须解析到本机           dig +short $DOMAIN
   2. 本地可达（先绕开外网）                curl -k $SCHEME://127.0.0.1/ --resolve $DOMAIN:$VERIFY_PORT:127.0.0.1
   3. 白名单内应 200、名单外应 403         换一台不在网段的机器试一下必须为 403
-  4. 证书可续期                            用【公网访问】页「自动申请证书」会登记 certbot deploy-hook，续期后自动同步并重载
+  4. 证书可续期                            用【公网访问】页或 sudo panel expose --acme 会登记 certbot deploy-hook，续期后自动同步并重载
   5. 云安全组放行 $VERIFY_PORT                     云服务器这一层脚本碰不到，务必去控制台确认
   6. 应急后门仍在                          ssh -L $PORT:127.0.0.1:$PORT <user>@<server>
 
