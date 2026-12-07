@@ -68,23 +68,108 @@ pub async fn guard_write(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-/// 安全响应头（设计方案 §1.3）。CSP 为静态 `script-src 'self'`（不使用 nonce）。
+/// 每个 HTML 响应生成的一次性 style nonce（hex，128 bit，取自 CSPRNG）。
+///
+/// 为什么需要：xterm 5.x 的 DOM renderer 靠 `document.createElement('style')` 动态注入
+/// 光标 / ANSI 颜色 / 字体样式。CSP `style-src 'self'`（无 unsafe-inline）会拒绝这类
+/// 内联样式（实测 style 元素 `sheet === null`），表现为终端「没光标、没颜色」。
+/// 给 style-src 下发一次性 nonce，并把同一个 nonce 注入到 HTML 的 `<html>` 属性上，
+/// 前端读它挂到 xterm 创建的 style 元素，即可在不放宽 `script-src`、不开
+/// `unsafe-inline` 的前提下让终端正常渲染。
+///
+/// nonce 逐响应随机：重放旧 nonce 无效；且只出现在本次 HTML + 本次 CSP 头中。
+pub(crate) fn new_style_nonce() -> String {
+    use rand::RngCore;
+    let mut b = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// 构造带一次性 style nonce 的 CSP 头值。抽成纯函数供守卫直接断言，
+/// 避免「常量写了没人用」的假绿。
+pub(crate) fn csp_header_value(nonce: &str) -> String {
+    format!(
+        "default-src 'self'; script-src 'self'; style-src 'self' 'nonce-{nonce}'; \
+         img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; \
+         base-uri 'none'; form-action 'self'",
+    )
+}
+
+/// 把 nonce 注入 HTML 的 `<html>` 开标签：`<html` → `<html data-csp-nonce="...">`。
+/// 只替换第一处且要求存在 `<html`，找不到则原样返回（不让 CSP 与页面值不匹配：
+/// 调用方仅在注入成功时才把 nonce 写进 CSP 头）。
+pub(crate) fn inject_nonce_into_html(html: &str, nonce: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let pos = lower.find("<html")?;
+    let mut out = String::with_capacity(html.len() + nonce.len() + 24);
+    out.push_str(&html[..pos + 5]);
+    out.push_str(" data-csp-nonce=\"");
+    out.push_str(nonce);
+    out.push('"');
+    out.push_str(&html[pos + 5..]);
+    Some(out)
+}
+
+/// 对 HTML 响应把 nonce 注入 `<html>` 属性，返回（新响应, 是否成功注入）。
+/// 非 HTML 响应原样返回。抽成独立 async fn，避免 `into_parts` 移动在调用方引发的借用检查问题。
+async fn inject_html_nonce(res: Response) -> (Response, Option<String>) {
+    let is_html = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().starts_with("text/html"))
+        .unwrap_or(false);
+    if !is_html {
+        return (res, None);
+    }
+
+    let nonce = new_style_nonce();
+    let (parts, body) = res.into_parts();
+    // 内嵌 index.html 约 1KB；8MB 上限足够且防止异常大 body 被整体读进内存。
+    let bytes = match axum::body::to_bytes(body, 8 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return (Response::from_parts(parts, axum::body::Body::empty()), None),
+    };
+    let html = match std::str::from_utf8(&bytes) {
+        Ok(h) => h,
+        Err(_) => return (Response::from_parts(parts, axum::body::Body::from(bytes)), None),
+    };
+    let injected = match inject_nonce_into_html(html, &nonce) {
+        Some(s) => s,
+        None => return (Response::from_parts(parts, axum::body::Body::from(bytes)), None),
+    };
+
+    let new_len = injected.len().to_string();
+    let mut out = Response::from_parts(parts, axum::body::Body::from(injected));
+    // 重算长度：body 变长了，陈旧的 Content-Length 会让浏览器截断 HTML。
+    out.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&new_len).unwrap_or_else(|_| HeaderValue::from_static("0")),
+    );
+    (out, Some(nonce))
+}
+
+/// 安全响应头（设计方案 §1.3）。script-src 静态 `self`（不使用 nonce，不给内联脚本开口子）；
+/// style-src 逐响应下发一次性 nonce，仅供 xterm 动态样式使用。
 pub async fn security_headers(req: Request, next: Next) -> Response {
-    let mut res = next.run(req).await;
+    let res = next.run(req).await;
+    // nonce_applied 只在「HTML 响应 + 成功把 nonce 写进 <html>」时为 Some。
+    // CSP 头必须与之一致：绝不下发一个页面里不存在的 nonce（那样 xterm 挂了也对不上）。
+    let (mut res, nonce_applied) = inject_html_nonce(res).await;
+
     let h = res.headers_mut();
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     h.insert("Permissions-Policy", HeaderValue::from_static("geolocation=(), microphone=(), camera=()"));
-    // 静态 CSP：index.html 只有外链 module script，不含 inline script / nonce；
-    // API 响应同样下发（不执行脚本，但保持全站策略一致）。
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
-             connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-        ),
-    );
+    // 只对成功注入 nonce 的 HTML 下发带 nonce 的 CSP；其余响应（API / 静态资源 / 异常 HTML）
+    // 用不含 nonce 的同款策略，绝不下发一个页面里不存在的 nonce。
+    let csp = match nonce_applied.as_deref() {
+        Some(n) => csp_header_value(n),
+        None => "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+                 connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".to_string(),
+    };
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&csp).unwrap());
     if req_uses_https() {
         h.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000; includeSubDomains"));
     }
@@ -301,6 +386,44 @@ mod tests {
         assert!(!auth::csrf_ok(Some("abc"), None));
     }
 
+    // ═══════════════ style nonce（终端 CSP） ═══════════════
+
+    /// nonce 必须是 128bit hex（32 个 [0-9a-f]），且逐次不同。
+    /// 抽成辅助函数是为了让「长度/字符集/随机性」可直接断言（不依赖中间件框架）。
+    #[test]
+    fn style_nonce_is_random_128bit_hex() {
+        let a = new_style_nonce();
+        let b = new_style_nonce();
+        assert_eq!(a.len(), 32, "16 字节 → 32 位 hex");
+        assert!(a.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+            "nonce 只能含 hex 字符，否则不满足 CSP nonce-source 语法");
+        assert_ne!(a, b, "两次 nonce 必须不同（逐响应随机）");
+    }
+
+    /// CSP 头规格锁：style-src 带 nonce，script-src 仍静态 self（绝不给内联脚本开口子）。
+    #[test]
+    fn csp_header_carries_nonce_only_on_style() {
+        let csp = csp_header_value("aabbcc");
+        assert!(csp.contains("style-src 'self' 'nonce-aabbcc'"), "style-src 必须带 nonce");
+        assert!(csp.contains("script-src 'self'"), "script-src 必须保持静态 self");
+        assert!(!csp.contains("script-src 'self' 'nonce-"), "nonce 绝不能进 script-src");
+        assert!(!csp.contains("unsafe-inline"), "不许出现 unsafe-inline");
+        assert!(csp.contains("default-src 'self'"), "默认策略不能被放宽");
+    }
+
+    /// HTML 注入规格锁：只改第一个 <html>，属性格式精确，缺 <html> 时返回 None。
+    #[test]
+    fn inject_nonce_into_html_replaces_first_html_tag_only() {
+        let html = "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head></head><body><p>hi</p></body></html>";
+        let out = inject_nonce_into_html(html, "deadbeef").unwrap();
+        assert!(out.starts_with("<!DOCTYPE html>\n<html data-csp-nonce=\"deadbeef\" lang=\"zh-CN\">"),
+            "nonce 属性必须插在第一个 <html> 开标签上");
+        assert_eq!(out.matches("data-csp-nonce").count(), 1, "只能注入一次");
+        assert!(out.contains("<p>hi</p>"), "注入不能破坏 body 内容");
+        // 没有 <html>（如 API 误标 text/html）→ 返回 None，调用方据此不下发 nonce
+        assert!(inject_nonce_into_html("plain text", "x").is_none());
+    }
+
     // ⚠ 这是**常量规格锁**（改常量即红），不是恒真断言：clippy 的
     // `assertions_on_constants` 对"两个 const 比较"一律报警，但它看不出我们
     // 恰恰要锁住这些常量不被悄悄改掉。
@@ -467,4 +590,73 @@ mod tests {
     // `wiring_guard_tests`——生产 serve 链在 main.rs 里又设了一次 SPA fallback
     // （`.fallback(embed::static_handler)`），日志层挂在本库 build_router 上罩不住
     // 它；完整论述见 routes.rs 接线段注释。
+
+    /// 中间件端到端（真 Router + 真 Next）：HTML 响应被注入 nonce，且 CSP 头的
+    /// nonce 与 HTML `<html data-csp-nonce>` 上的**完全一致**——这是整条方案的关键：
+    /// 二者不一致时 xterm 挂了 nonce 也对不上，等于没修。
+    /// 负向对照：把 CSP 头改成静态常量、或注入用另一个 nonce，本测试立刻红。
+    #[tokio::test]
+    async fn security_headers_injects_matching_nonce_into_html() {
+        use axum::body::Body;
+        use axum::{routing::get, Router};
+        use tower::ServiceExt;
+
+        async fn html() -> ([(header::HeaderName, &'static str); 1], &'static str) {
+            ([(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+             "<!DOCTYPE html><html lang=\"zh-CN\"><body>app</body></html>")
+        }
+
+        let app = Router::new()
+            .route("/", get(html))
+            .layer(axum::middleware::from_fn(security_headers));
+        let res = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+
+        let csp = res.headers().get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok()).unwrap().to_string();
+        assert!(csp.contains("style-src 'self' 'nonce-"),
+            "HTML 响应的 CSP 必须带 nonce：{csp}");
+        // 从 CSP 头抠出 nonce
+        let nonce = csp.split("nonce-").nth(1).and_then(|s| s.split('\'').next()).unwrap();
+        assert_eq!(nonce.len(), 32);
+
+        let len_hint: usize = res.headers().get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()).unwrap().parse().unwrap();
+        let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        assert_eq!(body.len(), len_hint, "Content-Length 必须与注入后的 body 一致，否则浏览器截断 HTML");
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains(&format!("<html data-csp-nonce=\"{nonce}\"")),
+            "HTML 里的 nonce 必须与 CSP 头一致：{body}");
+        assert!(body.contains("<body>app</body>"), "inject 不能破坏 HTML 内容");
+        // 其他安全头仍在（注入逻辑没把 headers 弄丢）
+    }
+
+    /// 非 HTML 响应：CSP 不得带 nonce（没有注入点，带了也没用），但仍要有安全头。
+    /// 负向对照：把 nonce 无条件写进 CSP，本测试红。
+    #[tokio::test]
+    async fn security_headers_no_nonce_on_non_html() {
+        use axum::body::Body;
+        use axum::{routing::get, Router};
+        use tower::ServiceExt;
+
+        async fn api() -> ([(header::HeaderName, &'static str); 1], &'static str) {
+            ([(header::CONTENT_TYPE, "application/json")], "{\"data\":1}")
+        }
+        let app = Router::new()
+            .route("/api/v1/x", get(api))
+            .layer(axum::middleware::from_fn(security_headers));
+        let res = app
+            .oneshot(Request::builder().uri("/api/v1/x").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let csp = res.headers().get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok()).unwrap();
+        assert!(!csp.contains("nonce-"), "非 HTML 响应不该下发无用 nonce：{csp}");
+        assert!(csp.contains("style-src 'self'"));
+        assert_eq!(res.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+        let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        assert_eq!(&body[..], b"{\"data\":1}", "JSON body 不能被改写");
+    }
 }
