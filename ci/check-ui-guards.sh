@@ -17,6 +17,19 @@ set -uo pipefail
 
 FE="${PANEL_FRONTEND_ROOT:-../forkpanel-frontend}"
 
+# ⭐ 后端仓根由本脚本自身位置推出，显式传给前端跨仓守卫。
+# 三种 checkout 布局里后端仓与前端仓的相对位置都不同：本地是兄弟目录，本仓 CI
+# 里前端仓是**子目录**（后端仓是它的父目录），前端仓 CI 里后端仓又是子目录。
+# 写死任何一种相对路径，都会在另外两种布局下 ENOENT 或静默跳过。
+# 前端 scripts/backend-root.mjs 也做候选探测；这里给的是「显式事实源」，
+# 指错时那边会判红而不是悄悄回退，避免 CI 配置写错被探测掩盖。
+BACKEND_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PANEL_BACKEND_ROOT="$BACKEND_ROOT"
+if [ ! -f "$PANEL_BACKEND_ROOT/Cargo.toml" ]; then
+  echo "✗ 后端仓根推导失败：$PANEL_BACKEND_ROOT 没有 Cargo.toml"
+  exit 1
+fi
+
 # 与 check-api-contract.sh 同口径：**前端仓缺失判红，不是跳过**。
 # 「这批守卫一个都没跑」被当成通过，正是本脚本存在的理由——它的缺失分支
 # 没有资格再犯同一个错。
