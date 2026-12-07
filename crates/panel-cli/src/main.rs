@@ -507,7 +507,7 @@ fn create_owner(
                     reason: "非交互环境请提供 --owner-pass".into(),
                 });
             }
-            bootstrap::read_password("请输入 owner 口令（≥10 位，含两类字符）：")?
+            bootstrap::read_password("请输入 owner 口令（≥10 位，含两类字符，不能包含常见弱口令片段）：")?
         }
     };
     panel_api::auth::check_password_policy(&password)?;

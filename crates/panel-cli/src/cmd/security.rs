@@ -79,7 +79,7 @@ pub(crate) fn passwd(
                 });
             }
             // 交互改密读两次：手输错一个字符却不知情，等于把用户锁在外面。
-            let first = bootstrap::read_password("请输入新口令（≥10 位，含两类字符）：")?;
+            let first = bootstrap::read_password("请输入新口令（≥10 位，含两类字符，不能包含常见弱口令片段）：")?;
             let second = bootstrap::read_password("请再输入一次新口令：")?;
             confirm_password(&first, &second)?
         }
@@ -221,5 +221,7 @@ mod passwd_tests {
             .split("/// 开通公网访问").next().expect("结束锚点存在");
         assert_eq!(body.matches("bootstrap::read_password(").count(), 2, "交互路径必须读两次");
         assert_eq!(body.matches("confirm_password(").count(), 1, "两次输入必须经过比对");
+        assert!(body.contains("不能包含常见弱口令片段"),
+            "提示必须把子串黑名单这条规则说清，否则按提示输入仍会被反复拒绝");
     }
 }

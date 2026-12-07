@@ -66,8 +66,16 @@ pub fn check_password_policy(pwd: &str) -> Result<()> {
     }
     let lower = pwd.to_lowercase();
     const WEAK: &[&str] = &["password", "123456789", "qwertyuiop", "admin1234", "iloveyou", "letmein"];
-    if WEAK.iter().any(|w| lower.contains(w)) {
-        return Err(PanelError::Validation { field: "password", reason: "too common".into() });
+    // 把命中的片段写进错误：黑名单是**子串**匹配，`Qwertyuiop@2026!` 这类
+    // 自以为复杂的口令也会中招。只回一句 "too common" 时，用户按提示
+    // （长度 + 字符类）反复换口令都会被同一个片段挡回去无从下手。
+    for w in WEAK {
+        if lower.contains(w) {
+            return Err(PanelError::Validation {
+                field: "password",
+                reason: format!("too common：口令含常见弱口令片段 {w}，请换一个不含该片段的口令"),
+            });
+        }
     }
     let classes = (pwd.chars().any(|c| c.is_ascii_lowercase()) as u8)
         + (pwd.chars().any(|c| c.is_ascii_uppercase()) as u8)
@@ -911,6 +919,14 @@ mod tests {
         assert!(check_password_policy("password12345").is_err());
         assert!(check_password_policy("aaaaaaaaaaaa").is_err(), "单一字符类应拒绝");
         assert!(check_password_policy("Tr0ub4dor&3xy").is_ok());
+    }
+
+    #[test]
+    fn weak_substring_error_names_the_offending_fragment() {
+        let err = check_password_policy("Qwertyuiop@2026!").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("too common"), "保留既有错误码文案，避免调用方按字符串匹配时失配");
+        assert!(msg.contains("qwertyuiop"), "必须点名命中的弱片段，否则用户无从调整：{msg}");
     }
 
     #[test]
