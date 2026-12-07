@@ -14,7 +14,7 @@ jobs:
     name: 静态门禁 + 全量测试
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.98.1"
@@ -28,7 +28,7 @@ jobs:
       #   所以「CI 要求前端仓必须检出」是既有约束，不是本 job 新增的。
       - name: 检出前端仓
         id: frontend
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         continue-on-error: true
         with:
           repository: crudguy/forkpanel-frontend
@@ -41,6 +41,15 @@ jobs:
       #   「改了前端却发出旧前端、编译/类型/测试全绿」这条唯一防线在 CI 上是空的
       #   （报告 §3.9 P1，仅靠 release.yml 单点兜底）。这里补上构建+同步，
       #   步骤与 release.yml 逐字对齐，保证「CI / 发版 / 本地」同一套口径。
+      # ⭐ Node 版本同样要对齐：此前该步骤吃 runner 自带 Node（移动靶），
+      #   与前端仓 CI / release.yml 的显式版本不一致；embed-fresh 比的是
+      #   本次构建产物与同步副本，构建运行时不钉死就可能出现同源码不同产物。
+      - name: 钉住 Node 26（与前端仓 CI / 发版同口径）
+        if: steps.frontend.outcome == 'success'
+        uses: actions/setup-node@v5
+        with:
+          node-version: 26
+
       - name: 构建前端并同步内嵌产物（embed-fresh 真检查的前提）
         if: steps.frontend.outcome == 'success'
         run: |
@@ -86,7 +95,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.98.1"
@@ -114,7 +123,7 @@ jobs:
     name: 依赖安全审计（cargo audit）
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.98.1"

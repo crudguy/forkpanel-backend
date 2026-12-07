@@ -30,13 +30,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: 检出后端
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # 前端是独立仓库（现已公开）。发布构建必须拷真实 dist，不能用 CI 那次
       # 占位的 index.html——没有前端就不能发版，故这一步失败即中止（不 continue-on-error）。
       # 仓库公开后不再需要 token；仍保留 token 字段以便将来若改回私有可直接配 secret。
       - name: 检出前端仓
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: crudguy/forkpanel-frontend
           path: forkpanel-frontend
@@ -70,9 +70,10 @@ jobs:
           version: "0.16.0"
 
       - name: Node + pnpm
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
-          node-version: 22
+          # 26 = 当前 Active LTS；与前端仓 CI、后端仓 ci.yml 三处同口径。
+          node-version: 26
       - name: 构建前端
         working-directory: forkpanel-frontend
         run: |
