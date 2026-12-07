@@ -20,6 +20,10 @@ set -euo pipefail
 BIN_SRC="${1:-./target/release/panel}"
 PREFIX="${PREFIX:-/usr/local}"
 BIN_DST="$PREFIX/bin/panel"
+# sudo 的 secure_path 未必包含 $PREFIX/bin（管理员改过 sudoers / 精简镜像常见），
+# 否则安装输出里的 `sudo panel` 会报 command not found。再放三个软链到 sudo
+# 一定搜得到的目录；E2E 用这个变量指到隔离目录，避免碰宿主 /usr/bin。
+SUDO_BIN_DIR="${SUDO_BIN_DIR:-/usr/bin}"
 
 CONF_DIR=/etc/forkpanel
 CONF_FILE="$CONF_DIR/config.toml"
@@ -114,7 +118,7 @@ command -v systemctl >/dev/null 2>&1 || die "未检测到 systemd（请用 --con
 # 需要的其实是"知道它要动我机器哪里"，所以把清单一次摊开，取消靠 Ctrl-C。
 cat <<EOF
 install: 将以 root 改动本机（现在按 Ctrl-C 可取消）：
-  · 命令入口   $BIN_DST、$PREFIX/bin/forkpanel、$PREFIX/bin/fp
+  · 命令入口   $BIN_DST、$PREFIX/bin/forkpanel、$PREFIX/bin/fp（另在 $SUDO_BIN_DIR 放 sudo 软链）
   · 配置/单元   $CONF_FILE（已存在则保留）、/etc/systemd/system/panel*.service|timer
   · 日志策略   /etc/systemd/journald.conf.d/forkpanel.conf，并重启 systemd-journald
   · 目录       $CONF_DIR(0750) $DATA_DIR(0700) $LOG_DIR(0750) $SITE_ROOT(0755)
@@ -136,6 +140,30 @@ EOF
 chmod 0755 "$PREFIX/bin/forkpanel"
 ln -sf forkpanel "$PREFIX/bin/fp"
 echo "· 命令入口 → $PREFIX/bin/panel / forkpanel / fp（三者等价）"
+
+# `sudo panel` 走 sudo 自己的 secure_path，可能不含 /usr/local/bin；这里补三个
+# 软链让安装输出里的 sudo 命令真的可用。只认 symlink，不覆盖别人放的同一个名字。
+if [ -d "$SUDO_BIN_DIR" ] && [ -w "$SUDO_BIN_DIR" ]; then
+  for n in panel forkpanel fp; do
+    link="$SUDO_BIN_DIR/$n"
+    if [ -L "$link" ]; then
+      current=$(readlink "$link" 2>/dev/null || true)
+      [ "$current" = "$PREFIX/bin/$n" ] && continue
+      echo "· ⚠ $link 已指向 $current，跳过（请改用 sudo $PREFIX/bin/$n）" >&2
+      continue
+    elif [ -e "$link" ]; then
+      echo "· ⚠ $link 已存在且不是软链，跳过（请改用 sudo $PREFIX/bin/$n）" >&2
+      continue
+    fi
+    if ln -s "$PREFIX/bin/$n" "$link" 2>/dev/null; then
+      echo "· sudo 入口 → $link → $PREFIX/bin/$n"
+    else
+      echo "· ⚠ 无法创建 $link：sudo 下请写全路径 sudo $PREFIX/bin/$n" >&2
+    fi
+  done
+else
+  echo "· ⚠ $SUDO_BIN_DIR 不可写：sudo 下请写全路径 sudo $PREFIX/bin/$n" >&2
+fi
 
 # 公网暴露脚本（面板仍绑回环，由它做 nginx 反代 + 防火墙白名单，绝不裸奔到公网）
 SHARE_DIR="${PREFIX}/share/forkpanel"

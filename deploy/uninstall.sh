@@ -32,6 +32,15 @@ rm -f /etc/systemd/system/panel.service \
 rm -f /var/lib/forkpanel/scripts/healthcheck.sh
 systemctl daemon-reload 2>/dev/null || true
 rm -f /usr/local/bin/panel /usr/local/bin/forkpanel /usr/local/bin/fp
+# 只清 install.sh 为 sudo secure_path 补的软链；同名真文件是别的包的，别误删。
+SUDO_BIN_DIR="${SUDO_BIN_DIR:-/usr/bin}"
+for n in panel forkpanel fp; do
+  link="$SUDO_BIN_DIR/$n"
+  [ -L "$link" ] || continue
+  case "$(readlink "$link" 2>/dev/null || true)" in
+    /usr/local/bin/$n) rm -f "$link" ;;
+  esac
+done
 rm -f /usr/local/share/forkpanel/expose-public.sh
 rmdir /usr/local/share/forkpanel 2>/dev/null || true
 

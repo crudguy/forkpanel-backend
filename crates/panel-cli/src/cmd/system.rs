@@ -199,6 +199,19 @@ pub(crate) fn uninstall(os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
         }
     }
 
+    // install.sh 为绕过 sudo secure_path 建的软链：只删 symlink，绝不碰同名
+    // 真文件（可能是系统里别的包放的）。目录可用 SUDO_BIN_DIR 覆盖，与
+    // install.sh 同一环境变量，E2E 才能指到隔离目录而不动宿主 /usr/bin。
+    let sudo_bin_dir = panel_os::paths::sudo_bin_dir();
+    for name in ["panel", "forkpanel", "fp"] {
+        let p = sudo_bin_dir.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&p) {
+            if meta.file_type().is_symlink() && std::fs::remove_file(&p).is_ok() {
+                println!("· 已移除 sudo 入口 {}", p.display());
+            }
+        }
+    }
+
     // 公网暴露脚本（`panel expose` 的依赖）与它的空目录。与 install.sh 的
     // EXPOSE_DST 同源（panel-os 提供路径），避免「删了单元却留下脚本」。
     let expose = panel_os::paths::panel_expose_script_path();
@@ -244,4 +257,23 @@ pub(crate) fn upgrade(
         pubkey: pubkey_file.clone(),
         data_dir: layout.data_dir(),
     })
+}
+
+#[cfg(test)]
+mod sudo_entry_tests {
+    /// 卸载必须清掉 install.sh 为 sudo secure_path 补的软链，否则卸载后
+    /// `sudo panel` 仍指向已删的入口——用户看到的是"敲了没反应"的坏命令。
+    /// 判据指向被检查的 uninstall 函数体，剔注释后扫描（纯函数写没人用是假绿）。
+    #[test]
+    fn uninstall_removes_sudo_symlinks_only() {
+        let src = panel_testutil::production_source(include_str!("system.rs"));
+        let body = src.split("pub(crate) fn uninstall(").nth(1).expect("uninstall 定义存在")
+            .split("pub(crate) fn upgrade(").next().expect("结束锚点存在");
+        assert!(body.contains("panel_os::paths::sudo_bin_dir()"), "目录默认值须在 OS 层，业务层不许硬编码 /usr/bin");
+        assert!(body.contains("file_type().is_symlink()"), "只删软链，不能误删同名真文件");
+        assert!(body.contains("remove_file(&p)"), "软链必须真删，不是打日志");
+        for name in ["panel", "forkpanel", "fp"] {
+            assert!(body.contains(name), "三个等价入口都要清：{name}");
+        }
+    }
 }

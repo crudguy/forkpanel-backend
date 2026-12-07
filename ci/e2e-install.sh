@@ -88,6 +88,10 @@ for d in /usr/local /etc /var/lib /var/log /var/www /run/systemd/system; do
   mount -t tmpfs none "$d" 2>/dev/null || { say "  ✗ 无法挂载 tmpfs 到 $d"; exit 1; }
 done
 mkdir -p /usr/local/bin /etc/alternatives
+# sudo 软链的落点必须在隔离区内：默认 /usr/bin 不在 tmpfs 里，真写会污染宿主。
+SUDO_BIN_DIR=/usr/local/sudo-bin
+export SUDO_BIN_DIR
+mkdir -p "$SUDO_BIN_DIR"
 ln -sf /usr/bin/mawk /etc/alternatives/awk 2>/dev/null || \
   ln -sf "$(command -v gawk 2>/dev/null || echo /usr/bin/awk)" /etc/alternatives/awk 2>/dev/null || true
 if echo "a b" | awk '{print $1}' >/dev/null 2>&1; then :; else
@@ -176,6 +180,13 @@ for n in forkpanel fp; do
       "$("/usr/local/bin/$n" --version 2>&1)" \
       "$(/usr/local/bin/panel --version 2>&1)"
   chk_has "$n config --help 含 status" "$("/usr/local/bin/$n" config --help 2>&1)" "status"
+done
+# sudo 的 secure_path 可能不含 /usr/local/bin：安装必须补软链，否则输出里
+# 教用户的 `sudo panel` / `sudo fp` / `sudo forkpanel` 全是 command not found。
+for n in panel forkpanel fp; do
+  chk "sudo 入口 $SUDO_BIN_DIR/$n 指向真实入口" \
+      "$(readlink "$SUDO_BIN_DIR/$n" 2>/dev/null || echo MISSING)" \
+      "/usr/local/bin/$n"
 done
 chk "/etc/forkpanel 权限 0750"  "$(stat -c '%a' /etc/forkpanel 2>/dev/null)" "750"
 chk "/var/lib/forkpanel 权限 0700" "$(stat -c '%a' /var/lib/forkpanel 2>/dev/null)" "700"
@@ -355,6 +366,11 @@ for n in panel forkpanel fp; do
     ok "panel uninstall 后 $n 已移除"
   fi
 done
+for n in panel forkpanel fp; do
+  [ -L "$SUDO_BIN_DIR/$n" ] \
+    && bad "panel uninstall 后 sudo 软链 $n 仍在（sudo 会敲到一个坏入口）" \
+    || ok "panel uninstall 后 sudo 软链 $n 已移除"
+done
 
 # ── 11. 重装恢复后再验 uninstall.sh（两条卸载路径都必须"删程序、留数据"）──
 say "== 11. 重装恢复二进制与单元，再验 uninstall.sh：删程序、留数据 =="
@@ -390,6 +406,11 @@ for n in panel forkpanel fp; do
   else
     ok "uninstall.sh 后 $n 已移除"
   fi
+done
+for n in panel forkpanel fp; do
+  [ -L "$SUDO_BIN_DIR/$n" ] \
+    && bad "uninstall.sh 后 sudo 软链 $n 仍在" \
+    || ok "uninstall.sh 后 sudo 软链 $n 已移除"
 done
 
 say ""

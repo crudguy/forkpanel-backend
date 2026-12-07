@@ -76,6 +76,16 @@ pub fn panel_bin_install_path() -> PathBuf {
     PathBuf::from("/usr/local/bin/panel")
 }
 
+/// install.sh 为绕过 sudo `secure_path` 补的软链目录（默认 `/usr/bin`）。
+/// 管理员改过 sudoers 时 `/usr/local/bin` 可能不在 secure_path 里，安装输出里的
+/// `sudo panel` 就会报 command not found；软链让这条命令一定可用。
+/// `SUDO_BIN_DIR` 只给隔离 E2E 用，避免测试写到宿主 /usr/bin。
+pub fn sudo_bin_dir() -> PathBuf {
+    std::env::var_os("SUDO_BIN_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/bin"))
+}
+
 /// 公网暴露脚本安装路径（与 `deploy/install.sh` 的 `EXPOSE_DST` 对齐：
 /// `$SHARE_PREFIX/expose-public.sh`，`SHARE_PREFIX` 默认 `/usr/local/share/forkpanel`）。
 ///
