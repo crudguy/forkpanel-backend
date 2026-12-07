@@ -340,6 +340,8 @@ components:
       description: |
         开启公网访问的入参。校验规则与 CLI `panel expose` 及 expose-public.sh 同源
         （panel_core::expose）：域名至少两级且顶级域不含数字；CIDR 只收 IPv4、掩码 0 被拒。
+        HTTPS 五档互斥且必须显式选一档（后端 tls_choice 是唯一判定点）；一档都不给返回 400，
+        不再让脚本默认值替用户决定 http 还是 https。
       properties:
         domain:     { type: string, description: 对外域名，如 panel.example.com }
         allow:
@@ -351,12 +353,18 @@ components:
         fullchain:   { type: string, nullable: true, description: 已有证书链路径（与 key 成对） }
         key:         { type: string, nullable: true, description: 证书私钥路径（与 fullchain 成对） }
         no_firewall: { type: boolean, description: "true=不自动放行防火墙端口" }
+        no_tls:      { type: boolean, description: "true=真正的明文 HTTP 反代（脚本 --no-tls：不生成证书、不监听 443）" }
+        acme:        { type: boolean, description: "true=一次开启全自动：反代安装 + CA 证书签发 + 自动续期登记（异步任务）" }
+        email:       { type: string, nullable: true, description: acme=true 时的 ACME 账户邮箱 }
+        cert_id:     { type: integer, nullable: true, description: 从证书列表选中的证书 id，后端据此反查落盘路径 }
 
     ExposeApplyResp:
       type: object
       properties:
-        domain: { type: string, description: 已生效的域名 }
-        output: { type: string, description: 脚本 stdout（逐步结果，原样展示给用户） }
+        domain:  { type: string, description: 已生效的域名 }
+        output:  { type: string, description: 同步档的脚本 stdout（逐步结果，原样展示给用户） }
+        mode:    { type: string, enum: [sync, task], description: "sync=本次请求已跑完；task=后端提交了异步任务" }
+        task_id: { type: integer, nullable: true, description: mode=task 时的任务 id }
 
     ExposeRemoveResp:
       type: object

@@ -65,7 +65,9 @@ mod conf;
 pub use conf::*;
 
 // ─── SSL 证书 / ACME（拆至 sites/ssl.rs；pub use 重导出端点供 routes.rs） ───
-mod ssl;
+/// `pub(crate)`：公网访问向导要从 `ssl_certs.id` 反查证书落盘路径，
+/// 路径规则的唯一事实源仍是本模块下的 `ssl::cert_paths_for`，不另起一份。
+pub(crate) mod ssl;
 pub use ssl::*;
 
 // ─── Cloudflare DNS API 客户端（P2-10：ACME dns-01 的前提） ───

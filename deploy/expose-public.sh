@@ -38,7 +38,7 @@ TLS_DROPIN_DIR=/etc/systemd/system/panel.service.d
 TLS_DROPIN="$TLS_DROPIN_DIR/panel-tls.conf"
 WEBROOT=/var/www/html
 
-DOMAIN=""; UNINSTALL=0; NO_FIREWALL=0; SELF_SIGNED=0
+DOMAIN=""; UNINSTALL=0; NO_FIREWALL=0; SELF_SIGNED=0; NO_TLS=0
 FULLCHAIN=""; KEY=""
 ALLOW=()
 
@@ -59,6 +59,7 @@ usage() {
       --fullchain <文件>   已有证书链
       --key <文件>         证书私钥
       --self-signed        现场生成自签证书（浏览器会告警，仅临时 / 内网自用）
+      --no-tls             不启用 HTTPS：80 端口直接反代面板（口令与 Cookie 明文传输，仅限可信网络）
 
 其他：
       --no-firewall        不自动放行防火墙端口
@@ -72,8 +73,8 @@ usage() {
   ★ 前置条件：必须**先完成 owner 初始化**再跑本脚本。脚本会向面板的
     /api/v1/auth/status 确认 needs_bootstrap=false；尚未初始化、服务不可达或响应
     异常一律拒绝。请先经 SSH 隧道或本机完成首启向导（或 panel init --owner）。
-  生产环境更推荐用面板 UI 自建反代站点（站点→新建→反向代理），那样证书由面板签发
-  并随 010_cert_auto_renew 自动续期；本脚本是不走面板站点模型时的轻量路径。
+  生产环境推荐用面板【公网访问】页选「自动申请证书」：一次开启即完成反代、
+  CA 证书签发与续期登记，不必先建站点再申请证书。本脚本是命令行侧的等价路径。
 EOF
 }
 
@@ -93,6 +94,7 @@ while [ $# -gt 0 ]; do
     --fullchain)   need_val $# "${2:-}" "--fullchain"; FULLCHAIN="$2"; shift 2 ;;
     --key)         need_val $# "${2:-}" "--key";       KEY="$2";       shift 2 ;;
     --self-signed) SELF_SIGNED=1;     shift ;;
+    --no-tls)       NO_TLS=1;          shift ;;
     --no-firewall) NO_FIREWALL=1;     shift ;;
     --uninstall)   UNINSTALL=1;       shift ;;
     -h|--help)     usage; exit 0 ;;
@@ -233,7 +235,10 @@ for c in "${ALLOW[@]}"; do
   validate_cidr "$c" || die "来源网段 [$c] 不合法（本版只支持 IPv4 CIDR；掩码 0 覆盖整个 IPv4 空间、等于不设限制，已拒绝；IPv6 请在生成的 nginx 配置里自行加 allow）"
 done
 
-if [ -n "$FULLCHAIN" ] || [ -n "$KEY" ]; then
+if [ "$NO_TLS" -eq 1 ]; then
+  # 真·无 TLS：不生成证书、不写 443 块、80 直接反代。此时给证书参数是自相矛盾的。
+  [ -z "$FULLCHAIN" ] && [ -z "$KEY" ] || die "--no-tls 不能与 --fullchain/--key 同时使用"
+elif [ -n "$FULLCHAIN" ] || [ -n "$KEY" ]; then
   [ -n "$FULLCHAIN" ] && [ -n "$KEY" ] || die "--fullchain 与 --key 必须成对给出"
   [ -f "$FULLCHAIN" ] || die "证书链不存在：$FULLCHAIN"
   [ -f "$KEY" ]       || die "私钥不存在：$KEY"
@@ -431,6 +436,9 @@ map \$http_upgrade \$forkpanel_panel_ws {
     ''      close;
 }
 
+NGINX
+  if [ "$NO_TLS" -eq 0 ]; then
+    cat <<NGINX
 server {
     listen 80;
     server_name $DOMAIN;
@@ -446,8 +454,30 @@ server {
         return 301 https://\$host\$request_uri;
     }
 }
-
+NGINX
+  fi
+  cat <<NGINX
 server {
+NGINX
+  if [ "$NO_TLS" -eq 1 ]; then
+    cat <<NGINX
+    listen 80;
+    server_name $DOMAIN;
+
+    # 无 TLS：80 直接承载面板反代。挑战路径仍保留 —— 将来换 CA 证书不必改配置。
+    location /.well-known/acme-challenge/ {
+        # server 级的 deny all 对本 location 同样生效；ACME 验证来自 CA 的 IP
+        # （不可能在用户白名单里），故这里必须显式放行，否则上面那句注释是空话。
+        # 只放开 WEBROOT 下的静态挑战文件，不触及面板反代。
+        allow all;
+        root $WEBROOT;
+        try_files \$uri =404;
+    }
+
+    add_header X-Content-Type-Options nosniff always;
+NGINX
+  else
+    cat <<NGINX
     # 刻意不启用 HTTP/2：http2 on 指令需要 nginx >= 1.25.1，而旧写法
     # listen 443 ssl http2 又在 1.25+ 报弃用告警，两者都无法通吃所有版本。
     # 这里宁可用 HTTP/1.1 —— HTTPS 的安全性来自 TLS，不来自 HTTP/2。
@@ -460,6 +490,9 @@ server {
 
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
     add_header X-Content-Type-Options nosniff always;
+NGINX
+  fi
+  cat <<NGINX
 
     # ── 来源白名单（fail-closed：名单外一律拒绝）──
 NGINX
@@ -541,50 +574,77 @@ fi
 
 # ── ⑥ 防火墙：只在检测到活跃防火墙时才动 ───────────────────────────────
 if [ "$NO_FIREWALL" -eq 1 ]; then
-  note "已跳过防火墙放行（--no-firewall）：请自行确认 443 可达"
+  note "已跳过防火墙放行（--no-firewall）：请自行确认 HTTP 端口可达"
 else
   # 云厂商安全组是另一层，脚本碰不到 ⇒ 必须显式提醒，别让人以为"跑完就通了"
   # 80 也必须放行：上面生成的 80 server 块里就有 HTTP-01 续期挑战的路径。
   # 只开 443 的表现是"一切正常"，等三个月后证书续不上才炸——延迟爆炸型故障。
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-    ufw allow 80/tcp >/dev/null 2>&1 && ufw allow 443/tcp >/dev/null 2>&1 \
-      && echo "· ufw 已放行 80/tcp 与 443/tcp" \
-      || note "ufw 放行失败，请手动执行：ufw allow 80/tcp && ufw allow 443/tcp"
+    if [ "$NO_TLS" -eq 1 ]; then
+      ufw allow 80/tcp >/dev/null 2>&1 \
+        && echo "· ufw 已放行 80/tcp" \
+        || note "ufw 放行失败，请手动执行：ufw allow 80/tcp"
+    else
+      ufw allow 80/tcp >/dev/null 2>&1 && ufw allow 443/tcp >/dev/null 2>&1 \
+        && echo "· ufw 已放行 80/tcp 与 443/tcp" \
+        || note "ufw 放行失败，请手动执行：ufw allow 80/tcp && ufw allow 443/tcp"
+    fi
   elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-    firewall-cmd --permanent --add-service=http >/dev/null 2>&1 \
-      && firewall-cmd --permanent --add-service=https >/dev/null 2>&1 \
-      && firewall-cmd --reload >/dev/null 2>&1 && echo "· firewalld 已放行 http 与 https" \
-      || note "firewalld 放行失败，请手动执行：firewall-cmd --permanent --add-service=http --add-service=https && firewall-cmd --reload"
+    if [ "$NO_TLS" -eq 1 ]; then
+      firewall-cmd --permanent --add-service=http >/dev/null 2>&1 \
+        && firewall-cmd --reload >/dev/null 2>&1 && echo "· firewalld 已放行 http" \
+        || note "firewalld 放行失败，请手动执行：firewall-cmd --permanent --add-service=http && firewall-cmd --reload"
+    else
+      firewall-cmd --permanent --add-service=http >/dev/null 2>&1 \
+        && firewall-cmd --permanent --add-service=https >/dev/null 2>&1 \
+        && firewall-cmd --reload >/dev/null 2>&1 && echo "· firewalld 已放行 http 与 https" \
+        || note "firewalld 放行失败，请手动执行：firewall-cmd --permanent --add-service=http --add-service=https && firewall-cmd --reload"
+    fi
   else
-    note "未检测到活跃防火墙，443 是否可达取决于你的云厂商安全组 —— 请去控制台确认"
+    note "未检测到活跃防火墙，端口是否可达取决于你的云厂商安全组 —— 请去控制台确认"
   fi
 fi
 
 # ── ⑦ 告诉 panel 它跑在 HTTPS 后面（否则 cookie 不带 Secure）────────────
 # panel-api/src/routes/auth.rs 读 PANEL_TLS 环境变量决定是否给会话 cookie 加 Secure。
 # 页面走 https 而 cookie 没 Secure ⇒ 降级的第一块骨牌，必须补。
-mkdir -p "$TLS_DROPIN_DIR"
-printf '[Service]\nEnvironment=PANEL_TLS=1\n' > "$TLS_DROPIN"
-if command -v systemctl >/dev/null 2>&1; then
-  systemctl daemon-reload >/dev/null 2>&1 || true
-  systemctl restart panel >/dev/null 2>&1 \
-    && echo "· 已设置 PANEL_TLS=1 并重启面板（当前会话会断开，重登即可）" \
-    || note "PANEL_TLS=1 已写入 $TLS_DROPIN，但重启 panel 失败（请手动 systemctl restart panel）"
+if [ "$NO_TLS" -eq 1 ]; then
+  rm -f "$TLS_DROPIN"
+  # 从 HTTPS 改回 HTTP 时，旧的 drop-in 会让 cookie 继续带 Secure ⇒ 必须重启才生效
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl restart panel >/dev/null 2>&1 \
+      && note "已移除 PANEL_TLS drop-in 并重启面板（cookie 不再带 Secure）" \
+      || note "已移除 PANEL_TLS drop-in，但重启 panel 失败（请手动 systemctl restart panel）"
+  else
+    note "已移除 PANEL_TLS drop-in（无 systemd，请自行重启面板进程）"
+  fi
 else
-  note "PANEL_TLS=1 已写入 $TLS_DROPIN（无 systemd，请自行重启面板进程）"
+  mkdir -p "$TLS_DROPIN_DIR"
+  printf '[Service]\nEnvironment=PANEL_TLS=1\n' > "$TLS_DROPIN"
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl restart panel >/dev/null 2>&1 \
+      && echo "· 已设置 PANEL_TLS=1 并重启面板（当前会话会断开，重登即可）" \
+      || note "PANEL_TLS=1 已写入 $TLS_DROPIN，但重启 panel 失败（请手动 systemctl restart panel）"
+  else
+    note "PANEL_TLS=1 已写入 $TLS_DROPIN（无 systemd，请自行重启面板进程）"
+  fi
 fi
+
+if [ "$NO_TLS" -eq 1 ]; then SCHEME=http; VERIFY_PORT=80; else SCHEME=https; VERIFY_PORT=443; fi
 
 cat <<EOF
 
 完成。验收清单（逐条确认，别只看"跑完了"）：
 
   1. DNS：$DOMAIN 必须解析到本机           dig +short $DOMAIN
-  2. 本地可达（先绕开外网）                curl -k https://127.0.0.1/ --resolve $DOMAIN:443:127.0.0.1
+  2. 本地可达（先绕开外网）                curl -k $SCHEME://127.0.0.1/ --resolve $DOMAIN:$VERIFY_PORT:127.0.0.1
   3. 白名单内应 200、名单外应 403         换一台不在网段的机器试一下必须为 403
-  4. 证书可续期                            生产建议改用面板站点 SSL（有 010_cert_auto_renew 自动续期）
-  5. 云安全组放行 443                      云服务器这一层脚本碰不到，务必去控制台确认
+  4. 证书可续期                            用【公网访问】页「自动申请证书」会登记 certbot deploy-hook，续期后自动同步并重载
+  5. 云安全组放行 $VERIFY_PORT                     云服务器这一层脚本碰不到，务必去控制台确认
   6. 应急后门仍在                          ssh -L $PORT:127.0.0.1:$PORT <user>@<server>
 
-  浏览器打开： https://$DOMAIN
+  浏览器打开： $SCHEME://$DOMAIN
   撤下反代：   ./deploy/expose-public.sh --uninstall
 EOF

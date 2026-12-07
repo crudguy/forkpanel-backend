@@ -645,10 +645,12 @@ mod tests {
             ([(header::CONTENT_TYPE, "application/json")], "{\"data\":1}")
         }
         let app = Router::new()
-            .route("/api/v1/x", get(api))
+            // 假 URI 刻意不带 /api/v1 前缀：ci/check-api-contract.sh 的 [J] 会把源码里
+            // 的 "/api/v1/..." 字面量当成真实路由反查契约，测试探针用真前缀会误报。
+            .route("/__nonce_probe__", get(api))
             .layer(axum::middleware::from_fn(security_headers));
         let res = app
-            .oneshot(Request::builder().uri("/api/v1/x").body(Body::empty()).unwrap())
+            .oneshot(Request::builder().uri("/__nonce_probe__").body(Body::empty()).unwrap())
             .await
             .unwrap();
         let csp = res.headers().get(header::CONTENT_SECURITY_POLICY)

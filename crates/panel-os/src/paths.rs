@@ -112,6 +112,25 @@ pub fn expose_tls_dropin_path() -> PathBuf {
     PathBuf::from("/etc/systemd/system/panel.service.d/panel-tls.conf")
 }
 
+/// 公网暴露脚本使用的证书目录（与脚本 `CERT_DIR` 严格对齐）。
+///
+/// nginx 配置固定引用这里的 `fullchain.pem` / `privkey.pem`，因此 CA 证书签发后
+/// **覆盖这两个文件即可完成切换**，无需重跑脚本或改 nginx 配置。
+pub fn expose_cert_dir() -> PathBuf {
+    PathBuf::from("/var/lib/forkpanel/ssl/public-access")
+}
+
+/// 公网暴露脚本的 HTTP-01 挑战根目录（与脚本 `WEBROOT` 严格对齐）。
+pub fn expose_acme_webroot() -> PathBuf {
+    PathBuf::from("/var/www/html")
+}
+
+/// certbot deploy-hook 脚本路径。必须是**固定路径**：certbot 会把它写进
+/// `/etc/letsencrypt/renewal/*.conf`，续期时按这个绝对路径回调；带随机数会失效。
+pub fn expose_cert_deploy_hook_path() -> PathBuf {
+    PathBuf::from("/var/lib/forkpanel/ssl/expose-cert-deploy-hook.sh")
+}
+
 /// 站点标识的文件名安全化：仅保留 `[A-Za-z0-9._-]`，其余替换为 `_`，空串回退 `site`。
 ///
 /// 站点配置文件（`panel-<slug>.conf`）与站点日志文件（`<slug>.access.log`）都由此派生，

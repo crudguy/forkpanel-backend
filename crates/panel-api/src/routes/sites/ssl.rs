@@ -15,7 +15,7 @@ fn ca_dir(state: &Shared) -> PathBuf {
 }
 
 /// 由首个域名派生该站点证书的 (crt, key) 落盘路径（与 provider 配置文件名同源命名）。
-pub(super) fn cert_paths_for(state: &Shared, domains: &[String]) -> (PathBuf, PathBuf) {
+pub(crate) fn cert_paths_for(state: &Shared, domains: &[String]) -> (PathBuf, PathBuf) {
     let stem = slug(domains.first().map(|s| s.as_str()).unwrap_or("site"));
     let dir = ssl_dir(state);
     (dir.join(format!("{stem}.crt")), dir.join(format!("{stem}.key")))

@@ -131,6 +131,62 @@ pub async fn issue_acme(
     read_acme_pair(primary)
 }
 
+/// 带 `--deploy-hook` 的 http-01 argv：**专供「公网访问自动申请证书」**。
+///
+/// 为什么单独一份而不给 `acme_http01_args` 加参数：站点证书不需要 hook，且
+/// `acme_http01_args_single_domain_keeps_original_shape` 精确钉死了原 argv，
+/// 加可选参数会让那条守卫失去意义。
+///
+/// hook 由调用方预先写到一个**固定绝对路径**（见 `paths::expose_cert_deploy_hook_path`）：
+/// certbot 会把它记进 `/etc/letsencrypt/renewal/*.conf`，之后无论系统 certbot timer
+/// 还是面板自己的 `certbot renew` 续期，都会回调它把新证书同步到 nginx 引用的路径
+/// 并重载 nginx。没有这一步，90 天后证书会静默过期——nginx 读的是复制件，
+/// 光更新 `/etc/letsencrypt/live/` 不会生效。
+pub fn acme_http01_args_with_hook<'a>(
+    domains: &'a [String],
+    email: &'a str,
+    webroot: &'a str,
+    hook: &'a str,
+) -> Vec<&'a str> {
+    let mut args = acme_http01_args(domains, email, webroot);
+    args.extend(["--deploy-hook", hook]);
+    args
+}
+
+/// 以 http-01 签发并挂上续期 hook。返回 `(fullchain, privkey)` PEM 文本。
+pub async fn issue_acme_with_hook(
+    domains: &[String],
+    email: &str,
+    webroot: &Path,
+    hook: &Path,
+) -> Result<(String, String)> {
+    let w = webroot
+        .to_str()
+        .ok_or_else(|| PanelError::Internal("webroot 路径非 UTF-8".into()))?;
+    let h = hook
+        .to_str()
+        .ok_or_else(|| PanelError::Internal("deploy hook 路径非 UTF-8".into()))?;
+    let primary = domains
+        .first()
+        .ok_or_else(|| PanelError::Internal("ACME 域名列表为空".into()))?;
+    let args = acme_http01_args_with_hook(domains, email, w, h);
+    let out = crate::cmd::run(
+        Bin::Certbot,
+        &args,
+        CmdOpt { timeout: Duration::from_secs(600), ..Default::default() },
+    )
+    .await?;
+    if out.code != Some(0) {
+        return Err(PanelError::Command {
+            bin: "certbot".into(),
+            detail: panel_core::sanitize::external_output(
+                &out.stderr, &[email], panel_core::sanitize::EXTERNAL_OUTPUT_MAX,
+            ),
+        });
+    }
+    read_acme_pair(primary)
+}
+
 /// 续期：`certbot renew` 后重读该域名的证书对。
 /// 未到续期窗口时 certbot 会跳过（--keep-until-expiring），读到的仍是当前有效证书。
 pub async fn renew_acme(domain: &str) -> Result<(String, String)> {
@@ -447,6 +503,28 @@ pub async fn issue_leaf_signed_by_ca(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 「公网访问自动申请证书」必须把 deploy-hook 传进 certbot argv：
+    /// 少了它，90 天后 /etc/letsencrypt/live/ 更新了，nginx 读的复制件却没更新。
+    #[test]
+    fn acme_http01_args_with_hook_appends_hook_without_changing_original() {
+        let domains: Vec<String> = vec!["panel.example.com".into()];
+        let hook = "/var/lib/forkpanel/ssl/expose-cert-deploy-hook.sh";
+        let args = acme_http01_args_with_hook(&domains, "ops@example.com", "/var/www/html", hook);
+        let base = acme_http01_args(&domains, "ops@example.com", "/var/www/html");
+        assert_eq!(&args[..base.len()], &base[..], "hook 只能追加，不许改动原 argv 形状");
+        assert_eq!(&args[base.len()..], &["--deploy-hook", hook], "末尾必须恰好是 --deploy-hook <固定路径>");
+        assert_eq!(args.iter().filter(|a| **a == "--deploy-hook").count(), 1);
+    }
+
+    /// hook 路径必须固定且绝对：certbot 会把它写进 renewal/*.conf 长期回调，
+    /// 带随机数的临时路径在续期那天必然失效。
+    #[test]
+    fn acme_hook_path_is_fixed_and_absolute() {
+        let p = crate::paths::expose_cert_deploy_hook_path();
+        assert!(p.is_absolute(), "renewal 配置里必须是绝对路径");
+        assert_eq!(p.to_string_lossy(), "/var/lib/forkpanel/ssl/expose-cert-deploy-hook.sh");
+    }
 
     #[test]
     fn acme_http01_args_emits_one_dash_d_per_domain() {

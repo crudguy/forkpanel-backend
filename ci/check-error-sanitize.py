@@ -44,13 +44,18 @@ CRATES = ROOT / "crates"
 # 2026-12-03 校正：e70fcc2（容器 docker exec 接入终端）在 containers.rs 新增
 # 1 个 Command 构造点，detail 是固定失败文案、不带外部 stderr/stdout，无需接线
 # sanitize；扫描实得 85、sanitize 调用仍 46、0 违例。只更新账本，不放宽违例检查。
-TOTAL_PIN = 85
+# 2026-12-07 公网访问「一次开启全自动」：+3 个构造点
+#   · panel-os/tls.rs 的 issue_acme_with_hook（certbot 失败，detail 已过 external_output）
+#   · panel-api/expose.rs 的 switch_to_ca_cert 两处 nginx -t / reload 失败（detail 已过 stderr）
+# 扫描实得 88、sanitize 调用 49、0 违例；只更新账本，不放宽违例检查。
+TOTAL_PIN = 88
 # 2026-12-02 校正：实测 45 处（与上面新增构造点同一批接线），此前钉在 44 会让
 # 门禁恒红。
 # 2026-12-02 连通性自检：`test_connection` 把 ping 失败原因回显给前端前过
 # `sanitize::external_output`（+1 → 46）。这条**必须**接线：psql/mysql 的 stderr
 # 原样回显会带出主机名与连接串细节。
-SANITIZE_PIN = 46
+# 2026-12-07：公网访问自动证书新增 3 处接线（external_output 1 + stderr 2）→ 49。
+SANITIZE_PIN = 49
 
 HEAD = re.compile(r"(?:PanelError::)?(Command|ConfigInvalid)\s*\{")
 FIELD = re.compile(r"\bdetail\s*:")
