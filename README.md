@@ -54,6 +54,145 @@ cd forkpanel-backend
 
 ---
 
+## 换仓库 / 自建分发（迁移到新 GitHub 组织或 fork）
+
+> 两仓在彼此的 CI 里按**固定 `owner/repo`** 检出，安装器与 `panel upgrade` 又把下载源
+> 硬编码成字符串；因此换仓库**不只是改 git remote**。Actions secrets 也不会随 fork
+> 或新建仓库继承，必须在目标仓重新配置。
+
+### 1. 先定两件事
+
+1. **签名密钥**：沿用现密钥（把私钥文件从你自己的安全备份恢复到新仓 secret 即可，
+   公钥三处都不用动），或轮换（见下文第 4 节）。
+2. **可见性**：两仓都公开时，`FRONTEND_REPO_TOKEN` 可不配（用 `github.token` 兜底）；
+   任一仓改回私有，就要在**对方仓**配一个有读取权限的 PAT。
+
+### 2. 代码中的硬编码替换清单
+
+下文统一用 `<OWNER>/<REPO>` 占位，请替换成你自己的 GitHub 路径。
+
+**后端仓**
+
+| 位置 | 改什么 |
+|---|---|
+| `.github/workflows/ci.yml` | `repository: crudguy/forkpanel-frontend` → 新前端仓 |
+| `.github/workflows/release.yml` | 同上；文件头注释里的安装 URL 一并改 |
+| `deploy/get-panel.sh` | `GITHUB_BASE` 两处（latest / 指定版本）与文件头示例 URL |
+| `deploy/mirror-sync.sh` | `PANEL_RELEASE_BASE` 默认值两处 |
+| `crates/panel-cli/src/upgrade.rs` | `DEFAULT_BASE`、`API_LATEST` 两个常量 |
+| `crates/panel-api/src/routes/system.rs` | 最新版本检查用的 `api.github.com/repos/...` URL |
+| `crates/panel-cli/src/main.rs` | `upgrade` 帮助文案里的示例 URL |
+| `ci/check_release_verify_wired.py` | `BAD_URL` 负向判据（它专门抓「从 main 实时取脚本」，旧路径不更新就永远抓不到新泄露） |
+| `README.md`、`docs/deployment.md`、`docs/building-from-source.md`、`docs/distribution.md` | 所有安装 / 克隆 URL |
+
+**前端仓**
+
+| 位置 | 改什么 |
+|---|---|
+| `.github/workflows/ci.yml` | `repository: crudguy/forkpanel-backend` → 新后端仓；若后端私有，再加 `token: ${{ secrets.BACKEND_REPO_TOKEN }}` |
+| `scripts/check-cross-repo-paths.mjs` | 断言 CI 检出后端仓的那条 `repository:` 正则（不改会假红） |
+| `README.md` | 指向后端仓的三个链接 |
+
+改完用这条命令复查残留（输出应为空；上面提到的负向判据本身就是一条 `BAD_URL`，属于预期命中）：
+
+```bash
+grep -RInE 'crudguy/(forkpanel-backend|forkpanel-frontend)' \
+  forkpanel-backend --exclude-dir=.git --exclude-dir=target --exclude-dir=dist --exclude-dir=node_modules
+```
+
+> 仓库根的 `get-panel.sh`（不在 `deploy/` 下）是本地未跟踪副本，按约定不入库；
+> 换仓后直接删掉，从新 `deploy/get-panel.sh` 重新取即可，别把它当成事实源去改。
+
+### 3. GitHub 仓库设置与 Secrets（手动网页 或 命令行）
+
+**Secrets 属于仓库，不属于组织，也不会被 fork 继承。**
+
+| 仓 | Secret | 是否必需 | 用途 |
+|---|---|---|---|
+| 后端 | `PANEL_RELEASE_KEY` | **必需** | ed25519 私钥 PEM，给 tarball 签名；绝不入库 |
+| 后端 | `FRONTEND_REPO_TOKEN` | 两仓公开时可省 | 私有前端仓的读取 PAT |
+| 前端 | `BACKEND_REPO_TOKEN` | 后端私有时必需 | 私有后端仓的读取 PAT（同时要改上面那行 CI） |
+| 两仓 | `GITHUB_TOKEN` | 无需配置 | GitHub 自动注入；后端 `release.yml` 已有 `contents: write` |
+
+**网页操作**：目标仓库 → `Settings` → 左侧 `Secrets and variables` → `Actions` →
+`New repository secret` → 填名字与值（注意是**仓库**的 Settings，不是个人账户设置）。
+
+**命令行**（已 `gh auth login`，避免多行私钥粘贴出错）：
+
+```bash
+gh secret set PANEL_RELEASE_KEY -R <OWNER>/forkpanel-backend < /path/to/release.key
+# 私有仓交叉检出时：
+gh secret set FRONTEND_REPO_TOKEN -R <OWNER>/forkpanel-backend < /path/to/pat.txt
+gh secret set BACKEND_REPO_TOKEN  -R <OWNER>/forkpanel-frontend < /path/to/pat.txt
+gh secret list -R <OWNER>/forkpanel-backend     # 核对是否落在目标仓
+```
+
+### 4. 签名密钥：位置与轮换
+
+- **沿用旧密钥**：私钥从你自己的安全备份恢复到新后端仓 secret；三处公钥
+  （`deploy/get-panel.sh` 的 `RELEASE_PUBKEY`、`deploy/release-pubkey.pub`、
+  `deploy/mirror-sync.sh` 内嵌 PEM）**保持原样**，不用改。
+- **轮换密钥**（私钥泄露或无法确认保管历史时）：用下面命令生成新对，然后同步
+  **4 处**，漏一处发版前就会被守卫判红：
+
+```bash
+openssl genpkey -algorithm ed25519 -out release.key && chmod 600 release.key
+openssl pkey -in release.key -pubout          # 输出替换三处公钥
+gh secret set PANEL_RELEASE_KEY -R <OWNER>/forkpanel-backend < release.key
+```
+
+  `ci/check-docs-consistency.sh` 与 `ci/verify-release-assets.sh` 会逐字节比对三处公钥；
+  `deploy/release-pubkey.pub` 由 `panel upgrade` 以 `include_str!` 内嵌，改它必须重新构建二进制。
+  轮换后需重发版本并替换历史 Release 资产，否则旧包仍由旧私钥签名。
+
+### 5. 推送顺序与发版步骤
+
+**代码推送：先后端 `main`，再前端 `main`。** 前端 CI 会检出后端仓 `main` 执行跨仓源码守卫，
+后端没先推时那些守卫 fail-closed 判红；反过来后端 CI 的契约检查在前端未推时可能临时红，
+前端推完重跑即可。两仓都推完再打 tag。
+
+```bash
+# 后端仓
+git remote set-url origin https://github.com/<OWNER>/forkpanel-backend.git
+git push origin main          # ① 先推后端
+
+# 前端仓
+git remote set-url origin https://github.com/<OWNER>/forkpanel-frontend.git
+git push origin main          # ② 再推前端
+```
+
+等两仓 Actions 全绿后，**只在后端仓打 tag**（前端没有 Release workflow）：
+
+```bash
+# 后端仓
+git tag -a v0.1.0 -m 'ForkPanel v0.1.0'
+git push origin v0.1.0        # ③ 触发后端 Release workflow
+```
+
+也可以在后端仓 `Actions → Release → Run workflow` 手动触发并填 `version`（如 `0.1.0`），
+workflow 会自动补 `v` 前缀。`release.yml` 的完整链路是：
+检出两仓 → 构建前端 → 同步 `web/dist` → `make check` → 版本对齐 → 签名 → `SHA256SUMS`
+→ **用安装器内嵌公钥回验** → 产物新鲜度 → 上传草稿 → 发布后冒烟 → 转正。
+任一步失败 Release 都停在草稿（用户不可见）。
+
+**版本规则**：`vMAJOR.MINOR.PATCH`（如 `v0.1.0`）；tag 含 `-`（如 `v0.2.0-rc1`）自动标预发布。
+`Cargo.toml` 的版本在构建时被替换成 tag 版本（不提交），`/api/v1/version` 的 `build` 字段取 commit SHA。
+资产名固定为 `panel-linux-{amd64,arm64}.tar.gz(.sig)` + `SHA256SUMS`，不要改名（安装器按名下载）。
+
+用户侧安装 URL 同步换成新仓：
+
+```bash
+TAG=v0.1.0
+wget -O get-panel.sh https://raw.githubusercontent.com/<OWNER>/forkpanel-backend/$TAG/deploy/get-panel.sh
+sudo bash get-panel.sh
+```
+
+> 不要从 `main` 实时 `curl | sh`：验签公钥就内嵌在被取回的脚本里，取脚本即取信任根。
+
+详细发布/验签/回滚说明：[docs/distribution.md](docs/distribution.md)。
+
+---
+
 ## 本仓库职责（与前端彻底分离）
 
 | 关注点 | 归属 |

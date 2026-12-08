@@ -109,6 +109,10 @@ openssl genpkey -algorithm ed25519 -out release.key && chmod 600 release.key
    改成你的前端仓；`PANEL_RELEASE_KEY` secret 存你自己的私钥。
 4. **换 import 路径**（仅 Rust 侧改名时）：若改了 crate 名，需同步全部 `use panel_*::`。
 
+> 上面是最小项，**完整清单见后端 [`README.md`](../README.md) 的「换仓库 / 自建分发」一节**：
+> 还包括 `panel upgrade` 的下载源、跨仓守卫断言、负向判据 URL、Secrets 的网页/CLI 配置，
+> 以及「先后端再前端推送、最后只在后端打 tag」的发版顺序。
+
 ## 常见坑
 
 | 现象 | 原因 | 处理 |
