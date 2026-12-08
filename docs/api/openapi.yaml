@@ -508,8 +508,12 @@ components:
       type: object
       description: |
         改端口结果。**`next_steps` 是本功能的重点**：改端口的真实风险不是语法，
-        而是改完连不上（防火墙没放行 / 端口被占用 / 旧端口已关无回退通道）。
-        所以必须把「还要做什么」逐条给出，而不是塞一句「请注意防火墙」让用户猜。
+        而是改完连不上（新端口没放行 / 端口被占用 / 旧端口已关无回退通道）。
+        当 `firewall.manage` 与 `service.manage` 都可用时，面板会在写配置成功后
+        自动放行新端口并重载 sshd，此时 `auto_allowed` / `reloaded` 为 true，
+        手工放行与重启的提示会从 `next_steps` 移除；能力不足时二者为 false，
+        相应手工动作仍留在 `next_steps`。`next_steps` 只放**用户还要做的事**，
+        不放"面板已经做了什么"。
       properties:
         changed:          { type: boolean }
         effective:        { type: integer, description: 改后的生效端口 }
@@ -518,6 +522,8 @@ components:
         validated:        { type: boolean, description: "是否通过 `sshd -t` 校验" }
         listening_ports:  { type: array, items: { type: integer }, description: "改后应监听的端口（keep_old 时含旧端口）" }
         next_steps:       { type: array, items: { type: string }, description: "需要用户执行的动作；空数组=无额外动作" }
+        auto_allowed:     { type: boolean, description: "面板是否已自动放行新端口；需 firewall.manage 与 service.manage 同时可用" }
+        reloaded:         { type: boolean, description: "面板是否已重载 sshd 让新端口真正监听" }
 
     # ───────────── 进程 ─────────────
     Process:

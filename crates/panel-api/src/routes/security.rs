@@ -178,10 +178,31 @@ pub async fn ssh_port(
     Ok(ok(st))
 }
 
+/// 自动放行新端口的前提：防火墙能力与 systemd 服务管理都可用。
+///
+/// 为什么两个都要：放行规则靠 `firewall.apply`（要 `firewall.manage`），
+/// 让新端口真正监听靠 `reload sshd`（要 `service.manage`）。只放行不 reload
+/// = 规则写了但新端口没在听；只 reload 不放行 = 监听了但被防火墙挡住——
+/// 两种半吊子都会让用户以为"改成功却连不上"。能力位缺失时退回手工
+/// `next_steps`，诚实说明，绝不假装成功。
+///
+/// 纯函数（只吃能力映射），便于单测钉住四种组合。
+pub(crate) fn auto_allow_supported(caps: &panel_core::CapabilityMap) -> bool {
+    let fw = caps.get(cap_keys::FIREWALL_MANAGE).map(|c| c.supported).unwrap_or(false);
+    let svc = caps.get(cap_keys::SERVICE_MANAGE).map(|c| c.supported).unwrap_or(false);
+    fw && svc
+}
+
 /// 修改 SSH 端口（**高危写**：改错即失联，需 root + 二次确认）。
 ///
-/// 安全网全在 provider（`linux/ssh_port.rs`）：端口占用预检 → 备份 → 写 drop-in
-/// → `sshd -t` 校验 → 失败回滚。这里只做权限、确认词与审计。
+/// 安全网分两层：
+/// - provider（`linux/ssh_port.rs`）：端口占用预检 → 备份 → 写 drop-in →
+///   `sshd -t` 校验 → 失败回滚；
+/// - 本 handler：写成功后**自动放行新端口**（老板 2026-12-08 拍板：
+///   22→22222 应自动放行 22222，而不是让用户先去防火墙手工放行）。
+///   顺序与封禁迁移同款：改前快照 → 写配置 → 放行 → reload；放行/reload
+///   失败恢复防火墙快照（此时新端口已写进配置但 sshd 未重载，旧端口仍在听，
+///   用户不会立刻失联）。能力位不足则退回 `next_steps` 手工指引，不制造假成功。
 pub async fn ssh_port_set(
     State(state): State<Shared>,
     Auth(s): Auth,
@@ -195,17 +216,86 @@ pub async fn ssh_port_set(
         ));
     }
     let keep_old = keep_old_default(req.keep_old);
-    let r = state
+
+    // 快照必须在**任何变更之前**取：放在 set_ssh_port 之后，一旦快照自身失败，
+    // SSH 配置已改却没有回滚点（firewall.rs 迁移流程踩过同一个坑）。
+    let auto = auto_allow_supported(&state.capabilities);
+    let snapshot = if auto {
+        Some(state.os.firewall().snapshot().await.map_err(ApiError::from)?)
+    } else {
+        None
+    };
+
+    let mut r = state
         .os
         .security()
         .set_ssh_port(req.port, keep_old)
         .await
         .map_err(ApiError::from)?;
+
+    let mut allowed = false;
+    let mut reloaded = false;
+    if auto && r.changed {
+        // 放行规则与封禁迁移用同一套字段语义（panel_managed，可被用户后续删除）。
+        // 所有失败路径都恢复快照，避免"SSH 改了但防火墙没放行"的半应用态。
+        let rule = panel_os::FirewallRule {
+            id: crate::routes::firewall::auto_allow_rule_id(req.port),
+            ports: panel_os::PortSpec::Single(req.port),
+            protocol: panel_os::Protocol::Tcp,
+            action: panel_os::Action::Allow,
+            direction: panel_os::Direction::Inbound,
+            source_cidr: None,
+            comment: Some(format!("panel ssh port auto-allow {}", req.port)),
+            panel_managed: true,
+        };
+        let applied = state.os.firewall()
+            .apply(panel_os::RulePlan { rules: vec![rule] })
+            .await;
+        if let Err(e) = applied {
+            if let Some(snap) = snapshot.as_deref() {
+                if let Err(rb) = state.os.firewall().restore_snapshot(snap).await {
+                    eprintln!("[warn] 自动放行失败后恢复防火墙快照也失败：{rb}");
+                }
+            }
+            return Err(ApiError::from(e));
+        }
+        allowed = true;
+
+        // reload 让新端口真正监听。失败时配置已写但 sshd 仍用旧配置——
+        // keep_old=true 时旧端口仍在听，用户没失联；恢复快照并如实报错。
+        let unit = panel_core::unit_name("sshd")
+            .map_err(|_| ApiError::bad_request("sshd", "invalid unit name"))?;
+        if let Err(e) = state.os.services().reload(&unit).await {
+            if let Some(snap) = snapshot.as_deref() {
+                if let Err(rb) = state.os.firewall().restore_snapshot(snap).await {
+                    eprintln!("[warn] reload 失败后恢复防火墙快照也失败：{rb}");
+                }
+            }
+            return Err(ApiError::from(e));
+        }
+        reloaded = true;
+
+        // 已自动放行 + 已 reload：从 next_steps 里去掉这两条手工动作。
+        // "面板做了什么"是既成事实而不是待办——写进显式字段，别塞进 next_steps
+        // 让前端显示成「还需：面板已…」（旧版就是这么被用户吐槽的）。
+        r.next_steps.retain(|s| !s.starts_with("防火墙/安全组放行 TCP")
+            && !s.starts_with("重启 SSH 服务"));
+        r.auto_allowed = true;
+        r.reloaded = true;
+        // 无论是否保留旧端口，都要给用户一条"用新端口验一下"的动作。
+        // provider 在 keep_old=true 时已经写了 ssh -p <port>，别重复堆文案。
+        let probe = format!("ssh -p {}", req.port);
+        let probe_cn = format!("用新端口 {} 登录", req.port);
+        if !r.next_steps.iter().any(|s| s.contains(&probe) || s.contains(&probe_cn)) {
+            r.next_steps.push(format!("用新端口 {} 登录确认能连上", req.port));
+        }
+    }
+
     audit(
         &state,
         &s,
         "security.ssh_port.set",
-        &format!("port={} keep_old={keep_old}", req.port),
+        &format!("port={} keep_old={keep_old} auto_allow={allowed} reloaded={reloaded}", req.port),
         if r.changed { "changed" } else { "unchanged" },
     )
     .await;
@@ -344,6 +434,130 @@ mod tests {
         let l = line[0];
         assert!(l.contains("get(security::ssh_port)"), "必须挂 GET：{l}");
         assert!(l.contains("put(security::ssh_port_set)"), "必须挂 PUT：{l}");
+    }
+
+    /// 自动放行的能力位判据：firewall.manage 与 service.manage 缺一不可。
+    /// 只放行不 reload（或反过来）都是"改成功却连不上"的半吊子，宁可退回手工指引。
+    #[test]
+    fn auto_allow_needs_both_firewall_and_service_capabilities() {
+        use panel_core::{Capability, CapabilityMap, cap_keys};
+        let mut caps = CapabilityMap::new();
+        assert!(!auto_allow_supported(&caps), "能力位为空不得自动放行");
+
+        caps.insert(cap_keys::FIREWALL_MANAGE.into(), Capability::yes("nft"));
+        assert!(!auto_allow_supported(&caps), "缺 service.manage：新端口不会监听");
+
+        caps.insert(cap_keys::SERVICE_MANAGE.into(), Capability::no("binary_missing"));
+        assert!(!auto_allow_supported(&caps), "service.manage 明确不支持时不得自动放行");
+
+        caps.insert(cap_keys::SERVICE_MANAGE.into(), Capability::yes("systemd"));
+        assert!(auto_allow_supported(&caps), "两者都支持时才能自动放行 + reload");
+
+        // firewall 不支持、service 支持同样不行
+        caps.insert(cap_keys::FIREWALL_MANAGE.into(), Capability::no("unsupported_os"));
+        assert!(!auto_allow_supported(&caps), "缺 firewall.manage：新端口被挡住");
+    }
+
+    /// 自动放行规则的 id 必须按端口确定性生成：重复改同一端口时 provider 幂等
+    /// 认出"已存在"，不会每次插一条新规则（F-20 追加语义的硬约束）。
+    #[test]
+    fn auto_allow_rule_id_is_port_deterministic() {
+        let a = crate::routes::firewall::auto_allow_rule_id(22222);
+        let b = crate::routes::firewall::auto_allow_rule_id(22222);
+        assert_eq!(a, b, "同一端口必须得到同一 id，否则重复改端口会堆积规则");
+        assert_ne!(a, crate::routes::firewall::auto_allow_rule_id(2222), "不同端口 id 不得撞车");
+    }
+
+    /// 接线守卫：改端口写成功后必须真的"放行 + reload + 失败恢复快照"。
+    /// 下面的行为测试走 mock 成功路径，但放行/reload **失败分支** mock 造不出来；
+    /// 只有源码断言挡得住"为了省事把放行删掉"这种退化——否则用户又得手工放行新端口。
+    #[test]
+    fn ssh_port_set_auto_allows_and_rolls_back() {
+        let src = panel_testutil::production_source(include_str!("security.rs"));
+        let start = src.find("pub async fn ssh_port_set").expect("ssh_port_set 必须定义");
+        let rest = &src[start..];
+        let end = rest[1..].find("pub async fn ").map(|i| i + 1).unwrap_or(rest.len());
+        let body = &rest[..end];
+
+        for (needle, why) in [
+            ("auto_allow_supported(&state.capabilities)", "必须按能力位决定是否自动放行"),
+            (".firewall().snapshot()", "任何变更之前必须取防火墙快照"),
+            (".firewall()\n            .apply(", "必须真的下发放行规则"),
+            (".services().reload(&unit)", "必须 reload 让新端口真正监听"),
+            (".restore_snapshot(snap)", "放行/reload 失败必须恢复快照"),
+            ("r.next_steps.retain(", "自动完成后必须移除手工放行/重启提示"),
+            ("r.auto_allowed = true", "自动放行成功必须回显式字段，不能塞进 next_steps 骗成待办"),
+            ("r.reloaded = true", "重载成功必须回显式字段"),
+        ] {
+            assert!(body.contains(needle), "ssh_port_set 缺 {needle}：{why}");
+        }
+        assert!(
+            !body.contains("面板已自动放行"),
+            "既成事实不能写进 next_steps——前端会显示成「还需：面板已…」"
+        );
+        // 快照必须在 set_ssh_port（写配置）之前，否则写失败时快照为空、无从回滚
+        let at_snap = body.find(".firewall().snapshot()").expect("快照必须存在");
+        let at_write = body.find(".set_ssh_port(req.port, keep_old)").expect("写配置必须存在");
+        assert!(at_snap < at_write, "快照必须在改 SSH 配置之前");
+    }
+
+    /// 能力位齐备时走自动放行 + reload：显式字段必须为 true，
+    /// 且 next_steps 里不能再混进「手工放行防火墙」的待办。
+    #[tokio::test]
+    async fn ssh_port_set_reports_auto_allow_and_reload_with_capabilities() {
+        use panel_core::{Capability, cap_keys};
+        let mut st = crate::test_support::mock_app_state();
+        st.capabilities.insert(cap_keys::FIREWALL_MANAGE.into(), Capability::yes("mock"));
+        st.capabilities.insert(cap_keys::SERVICE_MANAGE.into(), Capability::yes("mock"));
+        let state = std::sync::Arc::new(st);
+        let resp = ssh_port_set(
+            State(state),
+            Auth(sess(&[perm::SECURITY_MANAGE])),
+            PanelJson(SshPortReq {
+                port: 22222,
+                keep_old: Some(true),
+                confirm_token: SSH_PORT_CONFIRM_WORD.into(),
+            }),
+        ).await.expect("mock 下改端口必须成功");
+        let data = &resp.0["data"];
+        assert_eq!(data["auto_allowed"], true, "能力齐备必须回报已自动放行");
+        assert_eq!(data["reloaded"], true, "能力齐备必须回报已 reload");
+        let steps = data["next_steps"].as_array().expect("next_steps 必须是数组");
+        assert!(
+            steps.iter().all(|s| !s.as_str().unwrap_or("").starts_with("防火墙/安全组放行 TCP")),
+            "自动放行成功后不能再让用户手工放行：{steps:?}"
+        );
+        assert!(
+            steps.iter().any(|s| s.as_str().unwrap_or("").contains("22222")),
+            "仍须给出用新端口验证的动作：{steps:?}"
+        );
+    }
+
+    /// 能力不足时必须诚实回 false，并把手工放行/重启留在待办里——
+    /// 绝不能"字段说自动做了、实际没做"。
+    #[tokio::test]
+    async fn ssh_port_set_keeps_manual_steps_without_capabilities() {
+        use panel_core::{Capability, cap_keys};
+        let mut st = crate::test_support::mock_app_state();
+        st.capabilities.insert(cap_keys::FIREWALL_MANAGE.into(), Capability::no("test_forced"));
+        st.capabilities.insert(cap_keys::SERVICE_MANAGE.into(), Capability::no("test_forced"));
+        let state = std::sync::Arc::new(st);
+        let resp = ssh_port_set(
+            State(state),
+            Auth(sess(&[perm::SECURITY_MANAGE])),
+            PanelJson(SshPortReq {
+                port: 22222,
+                keep_old: Some(true),
+                confirm_token: SSH_PORT_CONFIRM_WORD.into(),
+            }),
+        ).await.expect("mock 下改端口必须成功");
+        let data = &resp.0["data"];
+        assert_eq!(data["auto_allowed"], false, "能力不足不得假报自动放行");
+        assert_eq!(data["reloaded"], false, "能力不足不得假报已 reload");
+        let steps = data["next_steps"].as_array().expect("next_steps 必须是数组");
+        let all = format!("{steps:?}");
+        assert!(all.contains("22222"), "必须明确告诉用户放行哪个端口：{all}");
+        assert!(all.contains("重启") || all.contains("生效"), "没 reload 就必须说明需要重启：{all}");
     }
 
     /// 写端点必须要求 SECURITY_MANAGE（越权改 SSH 端口 = 直接把机主锁在门外）。

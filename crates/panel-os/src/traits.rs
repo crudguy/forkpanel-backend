@@ -1890,9 +1890,16 @@ pub struct SshPortChange {
     pub validated: bool,
     /// 当前同时监听的全部端口（`keep_old=true` 时含旧端口）
     pub listening_ports: Vec<u16>,
-    /// 需要用户去做的事（防火墙放行、重启 sshd 等）。**空数组表示没有额外动作**。
-    /// 这是本功能的重点：不告诉用户"还要放行防火墙"，他改完就被锁在门外。
+    /// 需要用户去做的事。**空数组表示没有额外动作**。
+    /// 这是本功能的重点：不告诉用户"还要确认新端口能登录"，他改完就被锁在门外。
+    /// 注意：防火墙放行与 sshd 重载若由面板自动完成，不会写进这里——它们是
+    /// 既成事实而不是待办，见 [`Self::auto_allowed`] / [`Self::reloaded`]。
     pub next_steps: Vec<String>,
+    /// 面板是否已自动放行新端口（需 `firewall.manage` + `service.manage`）。
+    /// 由 API 编排层填写，provider 只写配置，默认 false。
+    pub auto_allowed: bool,
+    /// 面板是否已重载 sshd 让新端口真正监听。由 API 编排层填写，默认 false。
+    pub reloaded: bool,
 }
 
 // ═══════════════════════════ 容器 ═══════════════════════════

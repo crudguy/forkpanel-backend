@@ -795,8 +795,9 @@ impl SecurityProvider for MockSecurity {
         })
     }
 
-    /// mock 不写盘：回显目标端口并给出与真实实现一致的 `next_steps`，
-    /// 让前端联调时能渲染出完整提示（而不是空数组导致 UI 少一块）。
+    /// mock 不写盘：回显目标端口，`next_steps` **直接复用真实实现的函数**——
+    /// 自己手抄一条"放行防火墙"会漏掉"用新端口验证 / 重启才生效"，
+    /// 夹具不真实时自动放行/手工指引的负向判据根本不会转红。
     async fn set_ssh_port(&self, port: u16, keep_old: bool) -> Result<crate::traits::SshPortChange> {
         panel_os_validate_mock_port(port)?;
         Ok(crate::traits::SshPortChange {
@@ -806,7 +807,13 @@ impl SecurityProvider for MockSecurity {
             backup: None,
             validated: true,
             listening_ports: if keep_old { vec![22, port] } else { vec![port] },
-            next_steps: vec![format!("防火墙/安全组放行 TCP {port}（未放行则新端口连不上）")],
+            next_steps: crate::linux::ssh_port::next_steps(
+                port,
+                keep_old,
+                if keep_old { &[22] } else { &[] },
+            ),
+            auto_allowed: false,
+            reloaded: false,
         })
     }
 }

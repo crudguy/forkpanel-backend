@@ -341,6 +341,8 @@ pub(crate) async fn set_port(
             validated: true,
             listening_ports: resulting_ports(new_port, &old_ports, keep_old),
             next_steps: next_steps(new_port, keep_old, &old_ports),
+            auto_allowed: false,
+            reloaded: false,
         });
     }
 
@@ -417,6 +419,8 @@ pub(crate) async fn set_port(
         validated: true,
         listening_ports: resulting_ports(new_port, &old_ports, keep_old),
         next_steps: next_steps(new_port, keep_old, &old_ports),
+        auto_allowed: false,
+        reloaded: false,
     })
 }
 

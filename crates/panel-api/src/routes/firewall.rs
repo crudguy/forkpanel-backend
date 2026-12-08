@@ -364,6 +364,13 @@ fn gen_rule_id() -> String {
     format!("p{nanos:x}")
 }
 
+/// SSH 端口自动放行规则的 id。**按端口确定性生成**：重复把 SSH 改到同一端口时，
+/// provider 的幂等比对能认出"已存在"而不重复插规则（F-20 追加语义）。
+/// 前缀 `sshallow` 与手工规则 `p<nanos>` 区分，便于用户按标记精确删除。
+pub(crate) fn auto_allow_rule_id(port: u16) -> String {
+    format!("sshallow{port}")
+}
+
 /// 判断是否会阻断当前 SSH 端口。`protected` 由 [`protected_ports`] 现读，
 /// 不能传常量——否则 SSH 改端口后保护对象错位。
 fn locks_out_ssh(ports: &panel_os::PortSpec, protected: &[u16]) -> bool {
