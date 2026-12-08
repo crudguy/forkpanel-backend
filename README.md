@@ -147,18 +147,29 @@ gh secret set PANEL_RELEASE_KEY -R <OWNER>/forkpanel-backend < release.key
 
 ### 5. 推送顺序与发版步骤
 
-**代码推送：先后端 `main`，再前端 `main`。** 前端 CI 会检出后端仓 `main` 执行跨仓源码守卫，
-后端没先推时那些守卫 fail-closed 判红；反过来后端 CI 的契约检查在前端未推时可能临时红，
-前端推完重跑即可。两仓都推完再打 tag。
+**代码推送：常规改动先推前端 `main`，再推后端 `main`。**
+
+原因是两侧的 CI 依赖**不对称**：只有后端 CI 做两份 `openapi.yaml` 的逐字节比对
+（`ci/check_openapi.py` E3，检出前端仓后执行）；前端 CI 只检查前端自己的契约路径与源码，
+不比对后端副本。所以：
+
+- 先推后端 → 后端 CI 立刻因「前端副本还是旧的」判红；而推前端**不会**触发后端 CI 重跑，
+  必须手动 re-run 后端 workflow。
+- 先推前端 → 前端 CI 通常绿；再推后端 → 后端 CI 检出的是新前端副本 → **一次全绿**。
+
+**例外**：若本次前端改动**新增或修改了读取后端新文件的跨仓守卫**（历史上
+`check-expose-acme.mjs` 读后端新文件那次），则必须先推后端——否则前端 CI 检出旧后端树，
+守卫 fail-closed 判红（诊断信息会明说「后端版本落后」）。判断方法：看前端改动是否碰了
+`scripts/check-*.mjs` 里经 `backendRootOrExit()` 读后端的那几个守卫。不涉及就按常规顺序。
 
 ```bash
+# 前端仓（常规：先推）
+git remote set-url origin https://github.com/<OWNER>/forkpanel-frontend.git
+git push origin main          # ① 先推前端
+
 # 后端仓
 git remote set-url origin https://github.com/<OWNER>/forkpanel-backend.git
-git push origin main          # ① 先推后端
-
-# 前端仓
-git remote set-url origin https://github.com/<OWNER>/forkpanel-frontend.git
-git push origin main          # ② 再推前端
+git push origin main          # ② 再推后端（此时它的 CI 能看到新前端副本）
 ```
 
 等两仓 Actions 全绿后，**只在后端仓打 tag**（前端没有 Release workflow）：

@@ -111,7 +111,8 @@ openssl genpkey -algorithm ed25519 -out release.key && chmod 600 release.key
 
 > 上面是最小项，**完整清单见后端 [`README.md`](../README.md) 的「换仓库 / 自建分发」一节**：
 > 还包括 `panel upgrade` 的下载源、跨仓守卫断言、负向判据 URL、Secrets 的网页/CLI 配置，
-> 以及「先后端再前端推送、最后只在后端打 tag」的发版顺序。
+> 以及「常规改动先推前端、再推后端（仅当前端新增读后端新文件的跨仓守卫时才反过来），
+> 最后只在后端打 tag」的发版顺序。
 
 ## 常见坑
 
