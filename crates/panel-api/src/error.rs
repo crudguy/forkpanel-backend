@@ -51,9 +51,19 @@ impl ApiError {
     pub fn unsupported(what: impl Into<String>) -> Self {
         Self::new(10009, StatusCode::NOT_IMPLEMENTED, what.into())
     }
-    /// 首启引导令牌无效/已过期/已使用（10010 已预留给 MFA 动态口令）
+    /// 首启引导令牌无效/已过期/已使用（10010 专用于 MFA 动态口令，见 `mfa_required`）
     pub fn bootstrap_invalid() -> Self {
         Self::new(10011, StatusCode::UNAUTHORIZED, "bootstrap token invalid or expired")
+    }
+    /// 账户已启用 MFA，但登录请求没带动态口令（10010）。
+    ///
+    /// ⚠ 必须是**独立错误码**，不能退回 10001：前端要靠 code 决定是否显示
+    /// 「动态口令」输入框，不可能去猜 `detail.reason` 的中文文案。这个码
+    /// 从设计阶段就为 MFA 预留，此前登录分支错用了 10001，导致用户看到
+    /// 「请提供动态口令」却永远等不到输入框（2026-12-08 真机反馈）。
+    pub fn mfa_required() -> Self {
+        Self::new(10010, StatusCode::BAD_REQUEST, "mfa code required")
+            .with_detail(json!({ "field": "totp" }))
     }
     /// MFA 恢复码消费**未能落库**（10012）。
     /// 此时**绝不能放行**：消费记录没写进去 = 这个恢复码仍在库里、可无限次复用，
@@ -145,5 +155,18 @@ mod tests {
     fn csrf_and_readonly_codes() {
         assert_eq!(ApiError::csrf().code, 10008);
         assert_eq!(ApiError::read_only().code, 10007);
+    }
+
+    /// 10010 是前端显示「动态口令输入框」的唯一判据，必须与 10001 严格区分。
+    #[test]
+    fn mfa_required_uses_reserved_10010() {
+        let e = ApiError::mfa_required();
+        assert_eq!(e.code, 10010);
+        assert_eq!(e.status, StatusCode::BAD_REQUEST);
+        assert_eq!(e.detail.as_ref().and_then(|d| d.get("field")).and_then(|v| v.as_str()), Some("totp"));
+        assert_ne!(e.code, ApiError::bad_request("totp", "x").code,
+            "缺动态口令不能和普通参数错误同码，否则前端无从判断该展开哪个输入框");
+        assert_ne!(e.code, ApiError::bootstrap_invalid().code,
+            "10011 已给首启令牌，10010 不能被它占用");
     }
 }

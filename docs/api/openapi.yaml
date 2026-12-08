@@ -1890,6 +1890,7 @@ paths:
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/LoginRequest' } } } }
       responses:
         '204': { description: "成功，Set-Cookie: panel_sid / panel_csrf" }
+        '400': { description: "已启用两步验证但本次登录未带动态口令（10010，前端据此显示动态口令输入框）" }
         '401': { description: 认证失败（含防暴力退避） }
 
   /api/v1/auth/logout:

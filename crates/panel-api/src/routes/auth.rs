@@ -240,8 +240,10 @@ pub async fn login(
     if let (Some(_enabled_at), secret_enc, codes_json) = mfa_row {
         let input = req.totp.clone().unwrap_or_default();
         if input.is_empty() {
-            // 明确告知缺什么，而不是笼统 401——否则前端无法区分"密码错"与"缺验证码"
-            return Err(ApiError::bad_request("totp", "该账户已启用 MFA，请提供动态口令"));
+            // 必须用独立码 10010：前端据此**显示出动态口令输入框**。
+            // 旧版用 10001（和任何参数错误同码），前端只能看到一句中文提示却
+            // 无从判断该展开哪个字段——用户反馈「提示要验证码但没有输入框」。
+            return Err(ApiError::mfa_required());
         }
         let Some(blob) = secret_enc else {
             return Err(ApiError::unsupported("MFA 数据缺失，请联系管理员重置"));
@@ -924,6 +926,21 @@ mod tests {
         let ip_body = &src[ip_start..];
         assert!(ip_body.contains("p.ip().is_loopback()"),
             "只有回环 peer 才允许信任 X-Real-IP / XFF");
+    }
+
+    /// ⭐ 源码守卫：缺动态口令必须回 10010（前端据此显示输入框），
+    /// 不能退回 10001——那会让用户看到「请提供动态口令」却没有输入框。
+    #[test]
+    fn login_missing_totp_uses_dedicated_mfa_code() {
+        let src = panel_testutil::production_source(include_str!("auth.rs"));
+        let start = src.find("pub async fn login(").expect("login 必须在生产段里");
+        let rest = &src[start..];
+        let end = rest.find("\npub async fn ").expect("login 之后应有下一个 handler");
+        let body = &rest[..end];
+        assert!(body.contains("ApiError::mfa_required()"),
+            "缺动态口令必须回专用 10010，不能让前端猜中文文案");
+        assert!(!body.contains("ApiError::bad_request(\"totp\""),
+            "缺动态口令退成 10001 = 输入框永不出现（2026-12-08 真机 bug）");
     }
 
     // ── 无终端初始化：引导令牌「仅 localhost 可取」+ bootstrap 后文件即删 ──
