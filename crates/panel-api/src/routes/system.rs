@@ -341,7 +341,6 @@ pub async fn restart(
     Auth(s): Auth,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     crate::auth::require(&s, perm::SYSTEM_MANAGE)?;
-    crate::auth::require_elevated(&s, crate::now_unix())?;
     if s.role != "owner" {
         return Err(ApiError::new(
             10003,
@@ -512,7 +511,6 @@ pub async fn upgrade(
     Json(req): Json<UpgradeReq>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     crate::auth::require(&s, perm::SYSTEM_MANAGE)?;
-    crate::auth::require_elevated(&s, crate::now_unix())?;
     if s.role != "owner" {
         return Err(ApiError::new(10003, StatusCode::FORBIDDEN, "仅 owner 可执行升级"));
     }
@@ -606,7 +604,6 @@ pub async fn reboot(
     Auth(s): Auth,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     crate::auth::require(&s, perm::SYSTEM_MANAGE)?;
-    crate::auth::require_elevated(&s, crate::now_unix())?;
     if s.role != "owner" {
         return Err(ApiError::new(
             10003,

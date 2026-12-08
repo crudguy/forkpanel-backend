@@ -65,16 +65,6 @@ impl ApiError {
             "mfa recovery code consumed in memory but not persisted; login refused",
         )
     }
-    /// 高危操作要求先做 TOTP 二次提权（10013）。
-    /// 前端据此引导输入动态口令；不用 10010（那个码后端从不生成，登录页的分支是死的）。
-    pub fn elevation_required() -> Self {
-        Self::new(10013, StatusCode::FORBIDDEN, "management mode required")
-    }
-    /// 提权失败：未绑定 MFA 或动态口令错误（10014）。与 10002 区分，
-    /// 避免前端沿用登录页那套「用户名或口令不正确」的文案。
-    pub fn elevation_failed(reason: impl Into<String>) -> Self {
-        Self::new(10014, StatusCode::BAD_REQUEST, reason.into())
-    }
 }
 
 /// 领域错误 → HTTP 错误的**唯一**映射点，保证错误码在前后端一致

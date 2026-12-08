@@ -170,7 +170,6 @@ pub async fn apply(
     Json(req): Json<ApplyReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::SYSTEM_MANAGE)?;
-    crate::auth::require_elevated(&s, crate::now_unix())?;
     ensure_supported(&state)?;
 
     // ── 入参校验（共享规则，见 panel_core::expose）──
@@ -290,8 +289,8 @@ pub async fn apply(
             // 失败也要留痕：失败原因（如脚本的 fail-closed 拒绝）是事后排查的唯一线索
             audit(&state, &s, "expose.apply", &domain, "fail").await;
             Err(ApiError::new(
-                10013,
-                axum::http::StatusCode::BAD_REQUEST,
+                10999,
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 msg,
             ))
         }
@@ -306,7 +305,6 @@ pub async fn remove(
     Auth(s): Auth,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::SYSTEM_MANAGE)?;
-    crate::auth::require_elevated(&s, crate::now_unix())?;
     ensure_supported(&state)?;
 
     let out = tokio::task::spawn_blocking(|| {
@@ -323,7 +321,7 @@ pub async fn remove(
         }
         Err(msg) => {
             audit(&state, &s, "expose.remove", "-", "fail").await;
-            Err(ApiError::new(10013, axum::http::StatusCode::BAD_REQUEST, msg))
+            Err(ApiError::new(10999, axum::http::StatusCode::INTERNAL_SERVER_ERROR, msg))
         }
     }
 }

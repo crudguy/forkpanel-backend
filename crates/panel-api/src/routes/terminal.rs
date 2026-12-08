@@ -95,13 +95,12 @@ pub async fn ws_handler(
     if crate::auth::require(&auth.0, perm::SYSTEM_MANAGE).is_err() {
         return ApiError::forbidden(perm::SYSTEM_MANAGE).into_response();
     }
-    // 1b) **不再要求二次提权**（2026-12-03 老板拍板）。
-    // 原设计：终端等价宿主 shell，开终端前必须验过第二因子（15 分钟内）。实际后果是
-    // 未绑定 TOTP 的账号**永远用不了终端**（提权接口只收动态口令），而新装面板默认
-    // 没绑——等于把最常用的运维入口锁死在一个需要手机的门后面。
+    // 1b) **面板不设二次提权机制**（2026-12-07 全量拆除，含重启/关机/升级/公网暴露/SSH 端口）。
+    // 终端早在 2026-12-03 就移除提权门：拿到登录会话即可开 root shell，其余高危操作
+    // 若仍留门，只会制造「有门但可绕过」的错觉，故一并拆干净。
     // 现在只剩 SYSTEM_MANAGE + 能力位 + 只读拒绝 + 同源 + 并发 + 空闲超时 + 审计。
-    // ⚠ 语义变化要说清：拿到登录会话 = 能开 root shell，抗 session 劫持只剩密码一道。
-    //   重启/关机/升级/公网暴露/SSH 端口仍**保留**提权门（见 routes.rs 守卫）。
+    // ⚠ 语义要说清：拿到登录会话 = 能开 root shell，抗 session 劫持只剩密码一道；
+    //   高危操作另由 RBAC / owner-only / 确认词 / 能力位 / 只读拒绝 / 同源校验兜底。
     // 2) 能力位：本机必须有可用交互 shell
     if !state.capabilities.get(cap_keys::TERMINAL_MANAGE).map(|c| c.supported).unwrap_or(false) {
         return ApiError::unsupported(cap_keys::TERMINAL_MANAGE).into_response();

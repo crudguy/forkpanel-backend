@@ -484,8 +484,6 @@ pub fn build_router(state: Shared) -> Router {
         .route("/api/v1/auth/mfa/enroll", post(auth::mfa_enroll))
         .route("/api/v1/auth/mfa/verify", post(auth::mfa_verify))
         .route("/api/v1/auth/mfa/disable", post(auth::mfa_disable))
-        // 二次提权：已登录 + 已绑 MFA 才能换取 15 分钟内存态高权限。
-        .route("/api/v1/auth/elevate", post(auth::elevate))
         .merge(system_r)
         .merge(proc_r)
         .merge(svc_r)
@@ -806,48 +804,53 @@ mod tests {
             body.contains("perm::AUDIT_VIEW"),
             "导出必须要求 AUDIT_VIEW，否则等于把审计材料对无权限角色敞开"
         );
-    }
+    
+}
 
-    /// 高危操作必须逐个显式接二次提权门：漏一个就等于「管理模式」形同虚设，
-    /// 而普通行为测试（未提权也能重启）在 mock 环境里不会变红。
+    /// 全局 fail-closed：二次提权机制已于 2026-12-07 全量拆除（含 reboot）。
+    ///
+    /// 原守卫只钉住 6 处提权门调用，但终端 WS 早在 2026-12-03 就移除了提权门，
+    /// 拿到登录会话即可 root shell——「有门但可绕过」比没门更误导。现在扫整个 API crate
+    /// 的生产源码（剔测试段与注释），任何一处重新引入提权标识符都判红。
     #[test]
-    fn high_risk_handlers_are_elevation_gated() {
-        let cases: [(&str, &str, usize, &str); 3] = [
-            (include_str!("routes/system.rs"),
-             "crate::auth::require_elevated(&s, crate::now_unix())?;", 3,
-             "restart / reboot / upgrade"),
-            (include_str!("routes/expose.rs"),
-             "crate::auth::require_elevated(&s, crate::now_unix())?;", 2,
-             "expose apply / remove"),
-            (include_str!("routes/security.rs"),
-             "crate::auth::require_elevated(&s, crate::now_unix())?;", 1,
-             "ssh_port_set"),
+    fn elevation_mechanism_is_absent_from_all_production_code() {
+        // 禁词运行时拼接：本测试自身必须列出全部标识符，而 production_source
+        // 按行计花括号，测试里的字符串（如断言文案的 `{}`）可能打断配对，把测试段
+        // 误当生产段留下——守卫就会扫到自己、恒红。拼起来后测试源码里没有完整字面量。
+        const PARTS: [(&str, &str); 11] = [
+            ("require", "_elevated"), ("elevated", "_until"), ("is", "_elevated"),
+            ("set_elevated", "_until"), ("elevation", "_required"),
+            ("elevation", "_failed"), ("elevation", "_window"),
+            ("elevate", "_limits"), ("ELEVATE", "_LIMIT"),
+            ("ELEVATE", "_WINDOW"), ("auth", "/elevate"),
         ];
-        for (src, needle, want, who) in cases {
-            let prod = crate::test_support::production_source(src);
-            let got = prod.matches(needle).count();
-            assert_eq!(got, want, "{who}：提权门应恰好 {want} 处，实际 {got} 处");
-        }
-        // 反向守卫（2026-12-03 老板拍板）：终端与容器 exec **不再要求**二次提权。
-        // 理由：提权接口只收 TOTP，未绑 MFA 的账号等于永远用不了终端——把最常用的
-        // 运维入口锁在手机后面。现在只留 SYSTEM_MANAGE + 能力位 + 只读拒绝 + 同源。
-        // 这条断言的作用是**防止有人"顺手把提权门加回去"**：加回去终端就又用不了，
-        // 而普通行为测试（mock 环境未提权也能开）不会变红。
-        for (src, who) in [
-            (include_str!("routes/terminal.rs"), "内置终端 WS"),
-            (include_str!("routes/containers.rs"), "容器 exec WS"),
-        ] {
-            let prod = crate::test_support::production_source(src);
-            assert!(
-                !prod.contains("require_elevated("),
-                "{who}：不得再要求二次提权（2026-12-03 拍板）。若确需恢复，请同时改本守卫与\
-                 terminal.rs / containers.rs 的注释，并说明未绑 MFA 的账号怎么开终端。"
-            );
+        let banned: Vec<String> = PARTS.iter().map(|(a, b)| format!("{a}{b}")).collect();
+
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("src 目录必须可读") {
+                let p = entry.expect("目录项必须可读").path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
         }
 
-        // needle 运行时拼出来，避免守卫自身源码里的字面量被计入（自匹配恒绿）。
-        let src = include_str!("routes.rs");
-        let needle = format!(r#".route("/api/v1/auth/elevate", {}(auth::elevate))"#, "post");
-        assert_eq!(src.matches(&needle).count(), 1, "提权端点必须真的挂进路由");
+        let mut files = Vec::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        assert!(files.len() >= 30, "扫描前提不成立：只找到 {} 个 .rs 文件", files.len());
+        for f in files {
+            let src = crate::test_support::production_source(
+                &std::fs::read_to_string(&f).expect("源码必须可读"),
+            );
+            let lower = src.to_ascii_lowercase();
+            for token in &banned {
+                assert!(
+                    !lower.contains(&token.to_ascii_lowercase()),
+                    "{} 仍有二次提权残留 `{}`", f.display(), token
+                );
+            }
+        }
     }
 }

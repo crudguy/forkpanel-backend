@@ -34,8 +34,8 @@
 //!   `docker update --cpus 0` / `--memory 0` 会被守护进程静默忽略。
 //! - **已提供（交互式）**：**进入容器** `docker exec -i -t <id> <shell>`
 //!   （WS `/api/v1/containers/{id}/exec`，见 `exec_ws`）。权限口径与内置终端一致：
-//!   `SYSTEM_MANAGE` + 只读拒绝 + 同源 + 并发上限（**不再要求二次提权**，2026-12-03
-//!   拍板）。进容器拿到的是容器内 root，而 docker socket 本身等价宿主 root，
+//!   `SYSTEM_MANAGE` + 只读拒绝 + 同源 + 并发上限（面板不设二次提权机制，
+//!   2026-12-07 全量拆除）。进容器拿到的是容器内 root，而 docker socket 本身等价宿主 root，
 //!   故**不**按 `container.manage` 放行。
 //!   shell 由 provider 探测（bash → sh → ash），PTY 会话与终端页共用同一条管线。
 //! - **暂未实现**（非安全刻意排除，后续可补）：
@@ -334,8 +334,8 @@ static CONTAINER_EXEC_SEM: tokio::sync::Semaphore =
 /// 卫士（全部在升级前判定，失败返回普通 HTTP 错误，前端可读文案）：
 /// 1. `SYSTEM_MANAGE`：进容器 = 容器内 root；docker socket 又等价宿主 root
 ///    （`docker run -v /:/host`），所以**不**用 `container.manage` 放行
-///    （operator 有 container.manage）。**不再要求二次提权**（2026-12-03 拍板，
-///    与内置终端同口径：未绑 MFA 的账号否则永远进不了容器）。
+///    （operator 有 container.manage）。面板不设二次提权机制（2026-12-07 全量拆除），
+///    与内置终端同口径。
 /// 2. 能力位：`terminal.manage`（宿主 PTY/shell 可用）+ `container.manage`（daemon 可达）。
 /// 3. 只读模式拒绝 / 同源校验（WS 带不了 CSRF 头）/ 并发上限。
 /// 4. 容器引用白名单 + 容器内 shell 探测（bash → sh → ash，全无则明确报错）。
@@ -350,7 +350,7 @@ pub async fn exec_ws(
     if let Err(e) = crate::auth::require(&s, perm::SYSTEM_MANAGE) {
         return e.into_response();
     }
-    // 不再要求二次提权：与内置终端同一口径（2026-12-03 拍板，见 terminal.rs 同名注释）。
+    // 不设二次提权机制：与内置终端同一口径（2026-12-07 全量拆除，见 terminal.rs）。
     // 权限仍是 SYSTEM_MANAGE —— 不是 container.manage（operator 有它，而 docker socket
     // 等价宿主 root）。
     let pty_ok = state
@@ -1028,8 +1028,6 @@ mod tests {
             permissions: permissions.iter().map(|s| s.to_string()).collect(),
             allowed_roots: vec![], ip: "unknown".into(),
             created_at: 0, last_seen: 0, expires_at: 0,
-        
-            elevated_until: 0,
         }
     }
     #[test]
@@ -1056,8 +1054,7 @@ mod tests {
 
     /// 进容器的权限口径**必须与内置终端一致**：容器内 root + docker socket≈宿主 root，
     /// 用 `container.manage` 放行等于把宿主 root 交给 operator（该角色有 manage 无 SYSTEM_MANAGE）。
-    /// 二次提权已于 2026-12-03 按拍板移除（未绑 MFA 的账号否则永远进不了容器），
-    /// 因此这里断言**不得**再出现 `require_elevated`——加回来终端就又不能用了。
+    /// 二次提权机制已于 2026-12-07 全量拆除；全局 fail-closed 守卫在 routes.rs 的测试中。
     ///
     /// 这是接线守卫，不是行为测试：jsdom/mock 环境下「operator 也能连」不会变红，
     /// 只有源码断言挡得住「为了省事改成 container.manage」这种退化。
@@ -1075,10 +1072,6 @@ mod tests {
         assert!(body.contains("state.read_only"), "只读模式必须拒绝（容器内可改写宿主挂载目录）");
         assert!(body.contains("origin_ok"), "WS 升级无法带 CSRF 头，必须做同源校验");
         assert!(body.contains("is_valid_container_ref"), "容器引用必须过白名单（id 直接进 docker argv）");
-        assert!(
-            !body.contains("require_elevated"),
-            "容器 exec 不得再要求二次提权（2026-12-03 拍板）；恢复前请先确认未绑 MFA 的账号怎么进容器"
-        );
     }
 
     #[test]

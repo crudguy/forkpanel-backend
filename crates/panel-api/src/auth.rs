@@ -181,12 +181,6 @@ pub struct Session {
     pub created_at: i64,
     pub last_seen: i64,
     pub expires_at: i64,
-    /// 二次提权到期时间（Unix 秒）；0 = 未提权。
-    ///
-    /// **只在内存里**：`sessions` 表没有该列，进程重启后 `get_or_restore` 重建的
-    /// Session 一律为 0，必须重新输入动态口令。故意不落库——落库等于把「刚刚
-    /// 验过第二因子」变成跨重启的长期凭据。
-    pub elevated_until: i64,
 }
 
 pub fn generate_sid() -> String {
@@ -328,13 +322,6 @@ impl SessionCache {
                 }
             });
         }
-    }
-
-    /// 只更新内存中的提权到期时间，**不写 sessions 表**：进程重启后提权必须失效。
-    /// 返回 false = 会话已不存在（调用方按未认证处理）。
-    pub fn set_elevated_until(&self, sid: &str, until: i64) -> bool {
-        let mut m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = m.get_mut(sid) { s.elevated_until = until; true } else { false }
     }
 
     pub fn insert(&self, sid: String, s: Session) {
@@ -542,8 +529,6 @@ impl SessionCache {
             // 夹一下，别让"未来时刻"进内存（下游 `idle_secs` 已有 max(0) 兜底）。
             last_seen: last_seen_at.min(now),
             expires_at,
-        
-            elevated_until: 0,
         };
         // 直接放回内存走后续快路径；**不用 insert**——那会重置到期时间并重复写库
         self.inner
@@ -826,22 +811,6 @@ pub fn require(session: &Session, p: &str) -> ApiResult<()> {
     else { Err(ApiError::forbidden(leak_static(p))) }
 }
 
-/// 一次提权的有效期：15 分钟。兼顾「输一次口令连做几件运维事」与「离开座位后
-/// 会话不会长期处于高权限」。纯内存，重启即失效。
-pub const ELEVATION_WINDOW_SECS: i64 = 900;
-
-/// 二次提权是否仍在有效期内。纯函数，便于单测钉死边界与时钟回拨。
-pub fn is_elevated(session: &Session, now: i64) -> bool {
-    session.elevated_until > now
-}
-
-/// 高危操作的第二道门：**先过 RBAC，再验时效提权**。
-///
-/// 提权是会话的时效状态，不是 RBAC 权限点：不进 `all_permissions()`，
-/// 也不改变角色模型——owner 也必须在做破坏性动作前重新验一次第二因子。
-pub fn require_elevated(session: &Session, now: i64) -> ApiResult<()> {
-    if is_elevated(session, now) { Ok(()) } else { Err(ApiError::elevation_required()) }
-}
 
 // 权限点都是 &'static str 常量；这里只在错误路径上做一次静态回退，避免生命周期扩散。
 // ⚠ 取值必须走 `all_permissions()` 这个单一事实源：曾手写一份清单，
@@ -967,7 +936,6 @@ mod tests {
         let s = Session { user_id: 1, username: "a".into(), role: "admin".into(),
                           permissions: vec![], allowed_roots: vec![], ip: "unknown".into(),
                           created_at: 0, last_seen: 0, expires_at: 0,
-                          elevated_until: 0,
                           };
         let sid = generate_sid();
         c.insert(sid.clone(), s);
@@ -1252,8 +1220,6 @@ mod tests {
             user_id: 1, username: "tester".into(), role: "admin".into(),
             permissions: vec![], allowed_roots: vec![], ip: "unknown".into(),
             created_at: now, last_seen: now, expires_at: now + 3600,
-        
-            elevated_until: 0,
         }
     }
 
@@ -1514,42 +1480,3 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod elevation_tests {
-    use super::*;
-
-    fn sess(until: i64) -> Session {
-        Session {
-            user_id: 1, username: "owner".into(), role: "owner".into(),
-            permissions: vec![perm::SYSTEM_MANAGE.into()], allowed_roots: vec![],
-            ip: "127.0.0.1".into(), created_at: 0, last_seen: 0, expires_at: i64::MAX,
-            elevated_until: until,
-        }
-    }
-
-    #[test]
-    fn elevation_is_strictly_time_bounded() {
-        assert!(!is_elevated(&sess(0), 1), "未提权不能通过");
-        assert!(is_elevated(&sess(1000), 999), "到期前仍有效");
-        assert!(!is_elevated(&sess(1000), 1000), "到期那一秒即失效");
-        assert!(!is_elevated(&sess(1000), 1001));
-    }
-
-    #[test]
-    fn require_elevated_uses_dedicated_code_not_permission_denied() {
-        let err = require_elevated(&sess(0), 1).unwrap_err();
-        assert_eq!(err.code, 10013, "前端要靠这个码打开提权弹窗，不能复用 10003");
-        assert!(require_elevated(&sess(100), 99).is_ok());
-    }
-
-    #[test]
-    fn elevated_state_lives_only_in_the_in_memory_cache() {
-        let cache = SessionCache::new(Duration::from_secs(60), Duration::from_secs(3600));
-        let sid = generate_sid();
-        cache.insert(sid.clone(), sess(0));
-        assert!(cache.set_elevated_until(&sid, 1234));
-        assert_eq!(cache.get(&sid).unwrap().elevated_until, 1234);
-        // 会话不存在时如实返回 false，不能凭空造出一个提权态
-        assert!(!cache.set_elevated_until("missing-sid", 1234));
-    }
-}

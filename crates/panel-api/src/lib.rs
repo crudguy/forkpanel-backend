@@ -89,9 +89,6 @@ pub struct AppState {
     pub logins: Arc<crate::auth::LoginGuard>,
     /// 非登录类的重活限流（安装/拉取/备份/跑任务）；见 ratelimit.rs
     pub limits: Arc<crate::ratelimit::ActionLimiter>,
-    /// TOTP 二次提权专用限流。与 `limits` 分开：爆破动态口令只应消耗提权额度，
-    /// 不能顺带把备份/升级等正常高危动作的额度挤掉（反之亦然）。
-    pub elevate_limits: Arc<crate::ratelimit::ActionLimiter>,
     /// 只读但**成本不低**的动作限流（执行 SQL / 导出整表 / journald / apt / docker 等），
     /// 档位比 `limits` 宽松——只读端点被前端轮询正常访问，限额必须高于轮询频率；
     /// 见 ratelimit.rs 的 `READ_LIMIT`。与 `limits` 分开是为了互不挤占额度。
@@ -211,7 +208,6 @@ impl AppState {
             )),
             logins: Arc::new(crate::auth::LoginGuard::new(max_login_attempts)),
             limits: Arc::new(crate::ratelimit::ActionLimiter::heavy()),
-            elevate_limits: Arc::new(crate::ratelimit::ActionLimiter::elevation()),
             read_limits: Arc::new(crate::ratelimit::ActionLimiter::read()),
             ip_limits: Arc::new(crate::ratelimit::IpLimiter::new()),
             read_only,
