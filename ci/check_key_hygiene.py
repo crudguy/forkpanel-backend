@@ -118,7 +118,12 @@ CLI_KEY = "crates/panel-cli/src/cmd/key.rs"
 SETTINGS = "crates/panel-api/src/routes/settings.rs"
 OPENAPI_BE = "docs/api/openapi.yaml"
 OPENAPI_FE = f"{FE_REL}/src/api/openapi.yaml"
+# 备份表单的 encrypt 默认值在 BackupsView 拆分时搬到了 backupModel.ts：
+# 初始值收敛为 newPlanForm() 一个函数，视图初始化与创建后重置都调它。
+# 判据必须指向被检查的那份文件——继续扫 BackupsView 只会得到空集而恒绿。
+FE_BACKUP_MODEL = f"{FE_REL}/src/composables/backupModel.ts"
 FE_BACKUPS = f"{FE_REL}/src/views/BackupsView.vue"
+FE_USE_BACKUP_PLANS = f"{FE_REL}/src/composables/useBackupPlans.ts"
 
 print("== [1] encrypt 默认开启，四处一致 ==")
 be = production(BE_BACKUP)
@@ -147,18 +152,49 @@ for rel in (OPENAPI_BE, OPENAPI_FE):
     else:
         ok(f"{rel}：{len(defaults)} 处 encrypt default 均为 true")
 
-fe = production(FE_BACKUPS) if (ROOT / FE_BACKUPS).is_file() else ""
-if not fe:
-    bad(f"{FE_BACKUPS} 读不到——前端默认值无法核对")
-else:
-    # 表单初值与"重置表单"两处都必须是 true，任何一处留 false 都会让用户新建出明文计划
-    vals = re.findall(r"encrypt:\s*(true|false)", fe)
-    if not vals:
-        bad(f"{FE_BACKUPS} 里找不到 encrypt 初值（判据会空转）")
-    elif all(v == "true" for v in vals):
-        ok(f"{FE_BACKUPS}：{len(vals)} 处 encrypt 初值均为 true")
+# 前端「四处一致」的第四处：默认值 true 的唯一定义 + 两个调用点都接线。
+# 拆分后定义从 BackupsView 搬到 backupModel.ts，两处字面量收敛成 newPlanForm()
+# 一个函数；视图初始化与创建成功后重置都改调它。判据分三段，缺一即红：
+#   a) backupModel.ts 里 encrypt 字面量**恰好 1 处且为 true**（先钉定义处数量，
+#      否则"删光所有字面量"会让 vals 为空、被误判为通过）；
+#   b) BackupsView 初始化走 ref(newPlanForm())、useBackupPlans 重置走
+#      form.value = newPlanForm()（两处调用点都在，才不会有一处退回字面量）；
+#   c) 其余两处不得再出现 encrypt: true|false 字面量——出现即说明有人绕过
+#      单一事实源另起一份，将来改一处漏两处正是拆分前踩过的漂移。
+FE_FILES = (FE_BACKUP_MODEL, FE_BACKUPS, FE_USE_BACKUP_PLANS)
+fe_srcs = {}
+for rel in FE_FILES:
+    if not (ROOT / rel).is_file():
+        bad(f"{rel} 读不到——前端默认值无法核对")
     else:
-        bad(f"{FE_BACKUPS} 仍有 encrypt: false 的初值（共 {len(vals)} 处：{vals}）")
+        fe_srcs[rel] = production(rel)
+if len(fe_srcs) == len(FE_FILES):
+    model, view, plans = (fe_srcs[r] for r in FE_FILES)
+    defs = re.findall(r"encrypt:\s*(true|false)", model)
+    if len(defs) != 1:
+        bad(f"{FE_BACKUP_MODEL} 应有恰好 1 处 encrypt 初值，实得 {len(defs)}（判据会空转或漂移）：{defs}")
+    elif defs[0] != "true":
+        bad(f"{FE_BACKUP_MODEL} 的 encrypt 默认值是 {defs[0]}，应为 true（备份默认不加密）")
+    else:
+        ok(f"{FE_BACKUP_MODEL}：唯一 encrypt 初值为 true")
+
+    wired = (
+        (view, r"ref\s*\(\s*newPlanForm\s*\(\)\s*\)", f"{FE_BACKUPS} 初始化"),
+        (plans, r"form\.value\s*=\s*newPlanForm\s*\(\s*\)", f"{FE_USE_BACKUP_PLANS} 创建后重置"),
+    )
+    for src, pat, label in wired:
+        n = len(re.findall(pat, src))
+        if n != 1:
+            bad(f"{label} 应有恰好 1 处 newPlanForm() 接线，实得 {n}（默认值会漂移）")
+        else:
+            ok(f"{label}：走 newPlanForm() 单一事实源")
+
+    strays = [(r, re.findall(r"encrypt:\s*(true|false)", fe_srcs[r])) for r in (FE_BACKUPS, FE_USE_BACKUP_PLANS)]
+    stray = [(r, v) for r, v in strays if v]
+    if stray:
+        bad(f"视图/动作层出现 encrypt 字面量，绕过 backupModel 单一事实源：{stray}")
+    else:
+        ok("视图/动作层无 encrypt 字面量（不产生第二份默认值）")
 
 print("== [2] INSERT INTO backup_jobs 必须显式列出 encrypt ==")
 # 只认**生产**那条创建路径：它的列清单里有 `cron_expr`（用户可填的计划字段），

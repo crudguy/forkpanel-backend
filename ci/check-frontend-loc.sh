@@ -40,8 +40,12 @@ if [ -z "$FE_SRC" ]; then
   exit 1
 fi
 
-# 当前实际最大值：.vue 1617（SiteFormDialog.vue）、.ts 382（useSiteForm.ts，types.ts 已豁免）
-VUE_MAX=1700
+# 当前实际最大值：.vue 1125（SiteFormDialog.vue）、.ts 495（ExposeWizardView.behavior.test.ts，types.ts 已豁免）
+# 已完成：AppsView 拆出 AppFormDialog（1072 → 350）、ServicesView 拆出 usePackageOps（1067 → 952）、
+#        SiteFormDialog 拆出 useSiteSave / useSiteLogs（1351 → 1125）、
+#        BackupsView 拆出 backupModel / useBackupPlans / useBackupSystem / useBackupArtifacts /
+#        useDisasterReadiness（1056 → 670）。当前最大值仍是 SiteFormDialog.vue 1125，故 VUE_MAX 保持 1140。
+VUE_MAX=1140
 TS_MAX=500
 
 # 豁免：契约生成物，行数随 openapi.yaml 增长，不代表手写复杂度。
