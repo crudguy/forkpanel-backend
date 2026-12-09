@@ -202,6 +202,23 @@ enum Cmd {
         #[command(subcommand)]
         action: AlertAction,
     },
+    /// 运维排障：日志查看 / 审计查询 / 进程 Top / 系统指标快照
+    ///
+    /// 这一组都是「**只看不动**」的只读入口：排障第一动作在 CLI 上比进 Web
+    /// 快。`audit` 当前未实装（panel-db 未暴露审计查询），走 501 占位。
+    Ops {
+        #[command(subcommand)]
+        action: OpsAction,
+    },
+    /// 资源管理：站点 / 服务 / 证书 / 计划任务 / 防火墙 / 备份清单
+    ///
+    /// 这一组都是「**改某类资源的状态**」。`service restart` / `service list`
+    /// / `task list` / `backup list` 已实装；`site` / `cert` / `firewall` /
+    /// `task run` 等 panel-os 侧对应 Provider 契约稳定后实装（当前 501 占位）。
+    Resource {
+        #[command(subcommand)]
+        action: ResourceAction,
+    },
     /// 安装/卸载外部探活（覆盖 Restart=on-failure 管不了的"活着但不服务"）
     Healthcheck {
         /// 安装探活脚本与 systemd service/timer
@@ -379,6 +396,168 @@ enum Cmd {
         Test,
     }
 
+    /// `panel ops` 的子命令：运维排障（只看不动）。
+    #[derive(Clone, Subcommand)]
+    enum OpsAction {
+        /// 按源读日志（panel / system / service:<unit> / site:<name>/{access|error}）
+        Log {
+            /// 日志源 id（与 `/api/v1/logs/{id}` 同口径）
+            source: String,
+            /// 最近 N 行（缺省 200，上限 2000）
+            #[arg(short, long, default_value_t = 200)]
+            n: u32,
+            /// 文本 grep（不区分大小写）
+            #[arg(long)]
+            grep: Option<String>,
+            /// 级别过滤（error / warn / info / debug；缺省不过滤）
+            #[arg(long)]
+            level: Option<String>,
+        },
+        /// 按时间窗 / 用户查审计明细（⚠ 当前未实装，走 501 占位）
+        Audit {
+            /// 时间窗（如 `1h` / `30m` / `7d`；缺省最近 1h）
+            #[arg(long, default_value = "1h")]
+            since: String,
+            /// 按用户过滤（缺省全部）
+            #[arg(long)]
+            user: Option<String>,
+            /// 最多列 N 条（缺省 50）
+            #[arg(long, default_value_t = 50)]
+            limit: u32,
+        },
+        /// 进程 Top-N（按 CPU / 内存 / PID 排序）
+        Proc {
+            #[command(subcommand)]
+            action: ProcAction,
+        },
+        /// 一次系统指标快照（CPU / 内存 / 磁盘 / 网络 / 进程数 / TCP）
+        Monitor {
+            /// 占位参数：后续可扩展成「最近 N 分钟指标摘要 + 峰值」，当前未消费
+            #[arg(long)]
+            since: Option<String>,
+        },
+    }
+
+    /// `panel ops proc` 的子命令。
+    #[derive(Clone, Subcommand)]
+    enum ProcAction {
+        /// 按 CPU / 内存 / PID 取 Top-N 进程
+        Top {
+            /// Top-N（缺省 15）
+            #[arg(short, long, default_value_t = 15)]
+            n: u32,
+            /// 按内存排序（缺省按 CPU）
+            #[arg(long)]
+            mem: bool,
+            /// 按 PID 排序
+            #[arg(long)]
+            pid: bool,
+        },
+    }
+
+    /// `panel resource` 的子命令：资源管理（改某类资源的状态）。
+    #[derive(Clone, Subcommand)]
+    enum ResourceAction {
+        /// 站点管理（list / up / down / reload）
+        Site {
+            #[command(subcommand)]
+            action: SiteAction,
+        },
+        /// 服务管理（list / restart）
+        Service {
+            #[command(subcommand)]
+            action: ServiceAction,
+        },
+        /// ACME 证书管理（list / renew）
+        Cert {
+            #[command(subcommand)]
+            action: CertAction,
+        },
+        /// 计划任务管理（list / run）
+        Task {
+            #[command(subcommand)]
+            action: TaskAction,
+        },
+        /// 防火墙管理（list / add）
+        Firewall {
+            #[command(subcommand)]
+            action: FirewallAction,
+        },
+        /// 备份产物清单（**只列**，还原走 `panel restore-db`）
+        Backup {
+            #[command(subcommand)]
+            action: BackupAction,
+        },
+    }
+
+    #[derive(Clone, Subcommand)]
+    enum SiteAction {
+        /// 列站点（id / 域名 / 状态）
+        List,
+        /// 启动 / 停止 / 重载站点（按域名；⚠ 当前未实装）
+        Up { name: String },
+        Down { name: String },
+        Reload { name: String },
+    }
+
+    #[derive(Clone, Subcommand)]
+    enum ServiceAction {
+        /// 列服务（可过滤）
+        List {
+            /// 子串匹配（单元名）
+            #[arg(long)]
+            filter: Option<String>,
+            /// 状态过滤（active / inactive / failed / activating / deactivating）
+            #[arg(long)]
+            state: Option<String>,
+        },
+        /// 重启服务（走 Provider，记审计日志；与裸 `systemctl restart` 不同）
+        Restart { unit: String },
+    }
+
+    #[derive(Clone, Subcommand)]
+    enum CertAction {
+        /// ACME 证书清单（域名 / 颁发者 / 到期 / 状态；⚠ 当前未实装）
+        List,
+        /// 手动触发续期（⚠ 当前未实装）
+        Renew { id: String },
+    }
+
+    #[derive(Clone, Subcommand)]
+    enum TaskAction {
+        /// 计划任务清单（id / 表达式 / 命令 / 启停）
+        List,
+        /// 手动触发一次（⚠ 当前未实装：SchedulerProvider 没有 trigger 能力）
+        Run { id: String },
+    }
+
+    #[derive(Clone, Subcommand)]
+    enum FirewallAction {
+        /// 入站规则清单（⚠ 当前未实装）
+        List,
+        /// 临时封禁 / 放行（⚠ 当前未实装）
+        Add {
+            /// 目标 IP / CIDR
+            ip: String,
+            /// 存活时长（分钟；缺省永久，需手动 remove）
+            #[arg(long)]
+            ttl: Option<u32>,
+            /// 放行（缺省封禁）
+            #[arg(long)]
+            allow: bool,
+        },
+    }
+
+    #[derive(Clone, Subcommand)]
+    enum BackupAction {
+        /// 备份产物清单（按 mtime 倒序；**只列**，还原走 `panel restore-db`）
+        List {
+            /// 最多列 N 条（缺省 20）
+            #[arg(long, default_value_t = 20)]
+            last: u32,
+        },
+    }
+
 fn main() {
     let cli = Cli::parse();
     if let Err(e) = run(cli) {
@@ -450,6 +629,69 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Alert { action } => match action {
             AlertAction::Status => cmd::alert::status(&cli, os),
             AlertAction::Test => cmd::alert::test(&cli, os),
+        },
+
+        // 运维排障（只看不动）：日志 / 审计 / 进程 Top / 系统指标。
+        // audit 未实装（panel-db 未暴露审计查询），走 501 占位。
+        Cmd::Ops { action } => match action {
+            OpsAction::Log { ref source, n, ref grep, ref level } =>
+                cmd::ops::log(&cli, os.clone(), source, n, grep.as_deref(), level.as_deref()),
+            OpsAction::Audit { ref since, ref user, limit } =>
+                cmd::ops::audit(&cli, os.clone(), Some(since), user.as_deref(), limit),
+            OpsAction::Proc { action } => match action {
+                ProcAction::Top { n, mem, pid } => {
+                    let sort = if pid { panel_os::ProcessSort::Pid }
+                        else if mem { panel_os::ProcessSort::Memory }
+                        else { panel_os::ProcessSort::Cpu };
+                    cmd::ops::proc_top(&cli, os.clone(), n, sort)
+                }
+            },
+            OpsAction::Monitor { since } =>
+                cmd::ops::monitor(&cli, os.clone(), since.as_deref()),
+        },
+
+        // 资源管理（改某类资源的状态）：站点 / 服务 / 证书 / 计划任务 / 防火墙 / 备份。
+        // service restart / service list / task list / backup list 已实装；
+        // site / cert / firewall / task run 等 panel-os 侧对应 Provider 契约稳定后实装（501 占位）。
+        Cmd::Resource { action } => match action {
+            ResourceAction::Site { action } => match action {
+                SiteAction::List => cmd::resource::site_list(&cli, os.clone()),
+                SiteAction::Up { ref name } => cmd::resource::site_action(&cli, os.clone(), "up", name),
+                SiteAction::Down { ref name } => cmd::resource::site_action(&cli, os.clone(), "down", name),
+                SiteAction::Reload { ref name } => cmd::resource::site_action(&cli, os.clone(), "reload", name),
+            },
+            ResourceAction::Service { action } => match action {
+                ServiceAction::List { ref filter, ref state } => {
+                    let st = match state.as_deref() {
+                        Some("active") => Some(panel_os::ServiceState::Active),
+                        Some("inactive") => Some(panel_os::ServiceState::Inactive),
+                        Some("failed") => Some(panel_os::ServiceState::Failed),
+                        Some("activating") => Some(panel_os::ServiceState::Activating),
+                        Some("deactivating") => Some(panel_os::ServiceState::Deactivating),
+                        _ => None,
+                    };
+                    cmd::resource::service_list(&cli, os.clone(), filter.as_deref(), st)
+                }
+                ServiceAction::Restart { ref unit } =>
+                    cmd::resource::service_restart(&cli, os.clone(), unit),
+            },
+            ResourceAction::Cert { action } => match action {
+                CertAction::List => cmd::resource::cert_list(&cli, os.clone()),
+                CertAction::Renew { ref id } => cmd::resource::cert_renew(&cli, os.clone(), id),
+            },
+            ResourceAction::Task { action } => match action {
+                TaskAction::List => cmd::resource::task_list(&cli, os.clone()),
+                TaskAction::Run { ref id } => cmd::resource::task_run(&cli, os.clone(), id),
+            },
+            ResourceAction::Firewall { action } => match action {
+                FirewallAction::List => cmd::resource::firewall_list(&cli, os.clone()),
+                FirewallAction::Add { ref ip, ref ttl, allow } =>
+                    cmd::resource::firewall_add(&cli, os.clone(), ip, *ttl, allow),
+            },
+            ResourceAction::Backup { action } => match action {
+                BackupAction::List { last } =>
+                    cmd::resource::backup_list(&cli, os.clone(), last),
+            },
         },
 
         Cmd::Healthcheck { install, uninstall } =>

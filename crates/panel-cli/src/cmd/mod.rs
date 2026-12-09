@@ -39,6 +39,8 @@ pub(crate) mod alert;
 pub(crate) mod db;
 pub(crate) mod init;
 pub(crate) mod key;
+pub(crate) mod ops;
+pub(crate) mod resource;
 pub(crate) mod security;
 pub(crate) mod serve;
 pub(crate) mod system;
