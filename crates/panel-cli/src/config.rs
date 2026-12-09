@@ -213,16 +213,45 @@ impl Default for Config {
     }
 }
 
+/// 把「读配置」的失败按**真实原因**分类。
+///
+/// ⚠ 不能用 `path.exists()` 预检：它对「父目录无权进入」也返回 false，
+/// 于是 `/etc/forkpanel`（0750 root-only）下的 config.toml 在非 root 执行时
+/// 被误报成 `not found`，把真正的原因（权限 / 需要 sudo）藏起来——
+/// `panel upgrade` 就曾因此只吐一句 "config not found"。直接读、按
+/// `io::ErrorKind` 分类，既准确又没有 exists→read 的 TOCTOU 窗口。
+fn config_read_error(path: &Path, e: std::io::Error) -> PanelError {
+    match e.kind() {
+        std::io::ErrorKind::NotFound =>
+            PanelError::NotFound(format!("config not found: {}", path.display())),
+        std::io::ErrorKind::PermissionDenied =>
+            PanelError::PermissionDenied(
+                "config.toml 不可读（目录权限不足），请用 sudo panel <命令> 执行",
+            ),
+        _ => PanelError::Io(format!("read config {}: {e}", path.display())),
+    }
+}
+
 impl Config {
     pub fn load(path: &std::path::Path) -> Result<Self> {
-        if !path.exists() {
-            return Err(PanelError::NotFound(format!("config not found: {}", path.display())));
-        }
-        let s = std::fs::read_to_string(path)
-            .map_err(|e| PanelError::Internal(format!("read config: {e}")))?;
+        let s = std::fs::read_to_string(path).map_err(|e| config_read_error(path, e))?;
         toml::from_str(&s).map_err(|e| PanelError::Validation {
             field: "config", reason: format!("{path}: {e}", path = path.display()),
         })
+    }
+
+    /// 升级专用：默认配置文件**不存在**时回退到平台默认布局。
+    ///
+    /// `panel upgrade` 只用 `<data_dir>/tmp` 放临时包，配置不是硬前置。
+    /// `explicit=true`（用户传了 `--config`）时不回退：路径写错必须报错，
+    /// 否则「显式指定的配置」被静默忽略 = 假控制。
+    /// 其余错误（权限 / TOML 写坏）一律如实抛出，绝不静默降级。
+    pub fn load_for_upgrade(path: &Path, explicit: bool) -> Result<Self> {
+        match Self::load(path) {
+            Ok(c) => Ok(c),
+            Err(PanelError::NotFound(_)) if !explicit => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn addr(&self) -> Result<SocketAddr> {
@@ -736,5 +765,73 @@ session_absolute = "2h"
             std::path::Path::new("/var/www"),
         );
         assert!(t.contains("allow_web_upgrade = false"), "模板必须显式写 false 并带说明");
+    }
+
+    /// 读配置失败必须按**真实 io 原因**分类：父目录无权限 → PermissionDenied，
+    /// 不能像旧 `path.exists()` 那样误报成 NotFound。这直接对应
+    /// `panel upgrade` 在 0750 root-only 目录下只吐 "config not found" 的 bug。
+    #[test]
+    fn config_read_error_classifies_permission_vs_notfound() {
+        let p = std::path::Path::new("/etc/forkpanel/config.toml");
+        let denied = config_read_error(
+            p,
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        );
+        assert!(matches!(denied, PanelError::PermissionDenied(_)),
+            "权限不足必须是 PermissionDenied，不能退化成 not found");
+        assert!(denied.to_string().contains("sudo"), "权限错误须带 sudo 引导");
+
+        let missing = config_read_error(
+            p,
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        );
+        assert!(matches!(missing, PanelError::NotFound(_)));
+        assert!(missing.to_string().contains("config not found"));
+
+        let io = config_read_error(p, std::io::Error::from(std::io::ErrorKind::Other));
+        assert!(matches!(io, PanelError::Io(_)), "其它 IO 错误归 Io，不伪装成 not found");
+    }
+
+    /// `load_for_upgrade` 对**默认路径缺失**回退到平台默认布局：
+    /// upgrade 只用 data_dir/tmp 放临时包，配置缺失不该挡住升级。
+    #[test]
+    fn load_for_upgrade_falls_back_on_default_missing() {
+        let dir = std::env::temp_dir().join(format!("panel-upgrade-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.toml");
+        assert!(!p.exists(), "夹具须确保文件不存在，否则回退分支根本没走到");
+
+        let c = Config::load_for_upgrade(&p, false).unwrap();
+        let d = Config::default();
+        assert_eq!(c.server.localhost_only, d.server.localhost_only);
+        assert_eq!(c.server.port, d.server.port);
+        assert_eq!(c.audit.retention_days, d.audit.retention_days);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 反向对照 1：显式 `--config` 指向不存在文件时**不许回退**——
+    /// 否则用户写错路径却被静默忽略，等于假控制。
+    /// 反向对照 2：配置写坏（TOML 非法）也不许回退——否则「配错了」被伪装成「升级成功」。
+    #[test]
+    fn load_for_upgrade_never_falls_back_on_explicit_or_broken_config() {
+        let dir = std::env::temp_dir().join(format!("panel-upgrade-nofb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 显式指定 + 不存在 → NotFound，不回退
+        let missing = dir.join("explicit-missing.toml");
+        let e = Config::load_for_upgrade(&missing, true).unwrap_err();
+        assert!(matches!(e, PanelError::NotFound(_)), "显式 --config 缺失必须报错：{e}");
+
+        // 文件存在但 TOML 非法 → Validation，不回退
+        let bad = dir.join("bad.toml");
+        std::fs::write(&bad, "this is not valid [[ toml").unwrap();
+        let e2 = Config::load_for_upgrade(&bad, false).unwrap_err();
+        assert!(matches!(e2, PanelError::Validation { .. }),
+            "坏 TOML 必须报错、不得静默用默认配置：{e2}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -550,6 +550,21 @@ fn load_cfg(cli: &Cli, layout: &dyn panel_os::PathLayout) -> Result<Config> {
     Ok(c)
 }
 
+/// 升级专用：默认配置文件**缺失时回退到平台默认布局**，而不是拒绝执行。
+///
+/// `panel upgrade` 只需要 `<data_dir>/tmp` 放临时包，配置不是它的硬前置；
+/// 本机 `/etc/forkpanel` 是 0750 root-only，普通用户执行时 `Config::load` 会
+/// 报权限错误，用默认布局即可继续（真升级随后由 root 门给出 sudo 引导）。
+/// 其余错误（权限 / TOML 写坏 / 显式 `--config` 指向的文件不存在）一律如实抛出，
+/// 绝不静默降级——否则「配置配错了」会被伪装成「升级成功」。
+fn load_cfg_for_upgrade(cli: &Cli, layout: &dyn panel_os::PathLayout) -> Result<Config> {
+    let p = cli.config.clone().unwrap_or_else(|| layout.config_dir().join("config.toml"));
+    let mut c = Config::load_for_upgrade(&p, cli.config.is_some())?;
+    // CLI --tier 覆盖配置文件（与 load_cfg 同口径）
+    if let Some(t) = &cli.tier { c.tier = t.clone(); }
+    Ok(c)
+}
+
 /// 用配置文件中的覆盖值构造路径布局。
 /// 关键：覆盖之后仍然只通过 `PathLayout` 访问，业务层不出现路径字面量。
 ///

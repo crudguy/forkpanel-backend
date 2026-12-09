@@ -57,9 +57,12 @@ mod root_guard_tests {
         assert!(hb.contains("PermissionDenied"), "必须抛 PermissionDenied 而非 Internal");
         assert!(!hb.contains("Internal("), "不得用 Internal 表达需要 root");
 
-        // 逐文件核对调用点：system / security / upgrade 各 1 处，main 有 2 处。
+        // 逐文件核对调用点：system 2 处（uninstall + upgrade 的 CLI 前置 root 门）、
+        // security / upgrade 各 1 处，main 有 2 处。
+        // ⚠ upgrade 的 CLI 前置门必须存在：它排在读配置之前，否则非 root 用户
+        //   只会看到 "config not found"，拿不到 sudo 引导。
         let files: &[(&str, &str, usize)] = &[
-            ("system.rs", include_str!("system.rs"), 1),
+            ("system.rs", include_str!("system.rs"), 2),
             ("security.rs", include_str!("security.rs"), 1),
             ("upgrade.rs", include_str!("../upgrade.rs"), 1),
             ("main.rs", include_str!("../main.rs"), 2),
@@ -93,6 +96,27 @@ mod root_guard_tests {
             "root 检查必须在下载之前（gate@{gate} download@{first_download}）");
         assert!(body.contains("!opts.dry_run"), "dry-run 不写系统，不得要求 root");
         assert!(body.contains("!opts.check"), "check 只查版本，不得要求 root");
+    }
+
+    /// upgrade 的 CLI 前置 root 门必须排在读配置**之前**：
+    /// /etc/forkpanel 是 0750 root-only，非 root 先读配置只会拿到
+    /// "config not found"，真正的 sudo 引导根本到不了用户眼前。
+    /// 这是本次 bug 的核心回归点，用位置比较钉死，别只数调用次数。
+    #[test]
+    fn upgrade_cli_root_gate_precedes_config_load() {
+        let src = panel_testutil::production_source(include_str!("system.rs"));
+        let body = src.split("pub(crate) fn upgrade(").nth(1)
+            .expect("upgrade 定义存在")
+            .split("upgrade::run(").next()
+            .expect("结束锚点存在");
+        let gate = body.find("require_root(").expect("CLI 前置 root 门存在");
+        let cfg = body.find("load_cfg_for_upgrade(").expect("配置加载存在");
+        assert!(gate < cfg, "root 门({gate}) 必须排在读配置({cfg})之前");
+
+        // --check 分支只答远端版本，分支内不得出现任何读配置调用
+        let check_branch = body.split("if check").nth(1).expect("check 分支存在")
+            .split("} else {").next().expect("check 分支结束锚点存在");
+        assert!(!check_branch.contains("load_cfg"), "--check 分支不得读配置：{check_branch}");
     }
 
     /// 菜单在非 root 下须提示哪些项要 sudo，否则用户又走到最后一步才被拒。

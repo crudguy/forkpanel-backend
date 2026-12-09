@@ -20,7 +20,7 @@ use std::sync::Arc;
 use panel_core::{PanelError, Result};
 
 use crate::config::Config;
-use crate::{bootstrap, build_layout, detect_tier, load_cfg, upgrade, Cli};
+use crate::{bootstrap, build_layout, detect_tier, load_cfg_for_upgrade, upgrade, Cli};
 
 
 /// 生成（或 `--install` 写入）`panel.service`。
@@ -245,17 +245,27 @@ pub(crate) fn upgrade(
     base_url: &Option<String>,
     pubkey_file: &Option<std::path::PathBuf>,
 ) -> Result<()> {
-    // 与其它需要 [paths] 的命令同款：先按默认布局读配置，再用配置重建布局。
+    // ⚠ root 门必须排在读配置**之前**：/etc/forkpanel 是 0750 root-only，
+    // 非 root 用户读不到配置只会看到 "config not found"，真正的「请用 sudo」
+    // 引导被藏在 upgrade::run 里、根本到不了。--check / --dry-run 不写系统，豁免。
+    if !check && !dry_run {
+        crate::cmd::require_root("upgrade: 安装需要 root，请用 sudo panel upgrade")?;
+    }
     let layout0 = build_layout(&os, None);
-    let cfg = load_cfg(cli, &layout0)?;
-    let layout = build_layout(&os, Some(&cfg));
+    // --check 只查远端版本，完全不碰配置；其余按「缺失可回退」加载。
+    let data_dir = if check {
+        layout0.data_dir()
+    } else {
+        let cfg = load_cfg_for_upgrade(cli, &layout0)?;
+        build_layout(&os, Some(&cfg)).data_dir()
+    };
     upgrade::run(upgrade::Opts {
         check,
         dry_run,
         version: version.clone(),
         base_url: base_url.clone(),
         pubkey: pubkey_file.clone(),
-        data_dir: layout.data_dir(),
+        data_dir,
     })
 }
 
