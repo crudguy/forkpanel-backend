@@ -1,6 +1,6 @@
 # ForkPanel（叉叉面板）· 轻量 Linux 服务器管理面板 · 后端
 
-**技术栈**：Rust（edition 2021，MSRV 1.98）+ axum + rusqlite(SQLite) + tokio
+**技术栈**：Rust（edition 2021，MSRV 1.98，工具链锁 1.98.1）+ axum + rusqlite(SQLite) + tokio
 **形态**：单文件静态二进制，内嵌前端产物，无运行时依赖，面向低配 Linux VPS 单机部署
 **配套前端**：[forkpanel-frontend](https://github.com/crudguy/forkpanel-frontend)（独立仓库）
 
@@ -38,7 +38,7 @@ sudo bash get-panel.sh
 >
 > 详细说明（指定版本 / 切镜像源 / 升级 / 卸载）：[docs/distribution.md](docs/distribution.md)
 
-**支持**：Linux（Debian / Ubuntu / CentOS / Rocky / Alma / Alpine 等，需 systemd）；架构 amd64 / arm64。
+**支持**：Linux + systemd（Debian / Ubuntu / CentOS / Rocky / Alma 等）；架构 amd64 / arm64（发布产物是 musl 静态二进制，不依赖 glibc）。一键安装器硬校验 `systemctl`，Alpine 这类非 systemd 发行版装不了它——可自行取二进制后用 `panel serve --config` 接入自己的进程管理器（日志改为打到启动终端）。
 面板默认只监听 `127.0.0.1`，远程请用 SSH 隧道：`ssh -L <端口>:127.0.0.1:<端口> user@server`。
 
 ## 从源码构建
@@ -93,11 +93,12 @@ cd forkpanel-backend
 | `scripts/check-cross-repo-paths.mjs` | 断言 CI 检出后端仓的那条 `repository:` 正则（不改会假红） |
 | `README.md` | 指向后端仓的三个链接 |
 
-改完用这条命令复查残留（输出应为空；上面提到的负向判据本身就是一条 `BAD_URL`，属于预期命中）：
+改完用这条命令复查残留（**两仓都要扫**：CI 的检出路径两边各有一份；输出应为空，上面提到的负向判据本身就是一条 `BAD_URL`，属预期命中）：
 
 ```bash
 grep -RInE 'crudguy/(forkpanel-backend|forkpanel-frontend)' \
-  forkpanel-backend --exclude-dir=.git --exclude-dir=target --exclude-dir=dist --exclude-dir=node_modules
+  forkpanel-backend forkpanel-frontend \
+  --exclude-dir=.git --exclude-dir=target --exclude-dir=dist --exclude-dir=node_modules
 ```
 
 > 仓库根的 `get-panel.sh`（不在 `deploy/` 下）是本地未跟踪副本，按约定不入库；
@@ -132,8 +133,8 @@ gh secret list -R <OWNER>/forkpanel-backend     # 核对是否落在目标仓
 - **沿用旧密钥**：私钥从你自己的安全备份恢复到新后端仓 secret；三处公钥
   （`deploy/get-panel.sh` 的 `RELEASE_PUBKEY`、`deploy/release-pubkey.pub`、
   `deploy/mirror-sync.sh` 内嵌 PEM）**保持原样**，不用改。
-- **轮换密钥**（私钥泄露或无法确认保管历史时）：用下面命令生成新对，然后同步
-  **4 处**，漏一处发版前就会被守卫判红：
+- **轮换密钥**（私钥泄露或无法确认保管历史时）：用下面命令生成新对，然后同步**上面那三处公钥**
+  （漏改任一处，发版前就被守卫逐字节比对判红），再把新私钥写进 secret：
 
 ```bash
 openssl genpkey -algorithm ed25519 -out release.key && chmod 600 release.key
@@ -227,7 +228,7 @@ L6 任务/调度 tokio 后台任务 · 采样 · 续期 · 备份 · cron
 ```
 
 四条不可协商纪律（违反即 CI 失败）：
-1. 进程出口唯一：`Command::new` 仅允许出现在 `panel-os/src/cmd.rs`。
+1. 进程出口唯一：`Command::new` 仅允许出现在 `panel-os/src/cmd.rs`（判据只看生产代码——`ci/strip_tests.py` 先剔除 `#[test]` 与 `#[cfg(test)]` 块，所以 `grep` 全仓会多出 `traits.rs` 等测试用例，那不是逃逸）。
 2. 无 shell：禁止 `sh -c`/`bash -c`；`Bin` 为封闭枚举。
 3. 路径与平台不入业务层：业务层禁止 `/etc`/`/var`/`/proc` 与 `cfg(target_os)`；路径来自 `PathLayout`，能力来自 `CapabilityMap`。
 4. SQL 只走绑定参数：禁止 `format!` 拼 SQL。
@@ -241,9 +242,9 @@ L6 任务/调度 tokio 后台任务 · 采样 · 续期 · 备份 · cron
 | `Cargo.toml` · `Cargo.lock` · `rust-toolchain.toml` | workspace 清单（release：`opt-level=z` / `lto=fat` / `panic=abort` / `strip`）、依赖锁、工具链锁 1.98.1 |
 | `Makefile` | 门禁单一事实源：`check: guards lint embed-fresh test`，另有 `guards` / `lint` / `embed-fresh` / `audit` / `e2e-*` |
 | `crates/` | 7 个 crate（下表），业务主体 |
-| `migrations/` | 43 个内嵌 SQL 迁移（编号 + 校验和）；`036_dns_credentials.sql` 只是 DDL，不含凭据值 |
-| `docs/` | 受控文档：`api/openapi.yaml` ★ 唯一接口契约、部署 / 构建 / 环境 / 站点默认加固 / 分发 / 审查报告 |
-| `deploy/` | systemd unit、安装 / 卸载 / 一键安装器、默认配置、验签公钥、镜像同步、静态打包脚本 |
+| `migrations/` | 44 个内嵌 SQL 迁移（编号 + 校验和）；`036_dns_credentials.sql` 只是 DDL，不含凭据值 |
+| `docs/` | 受控文档：`api/openapi.yaml` ★ 唯一接口契约，其余按主题分：部署 / 构建 / 环境 / 站点默认加固 / 分发 / 覆盖率 / 安装体积 / 多节点与插件系统设计稿（以目录为准） |
+| `deploy/` | `install.sh` / `uninstall.sh` / `get-panel.sh`（一键安装器）、`config.toml` 默认配置、`release-pubkey.pub` 验签公钥、`mirror-sync.sh` 镜像同步、`build-static.sh` 静态打包、`expose-*.sh` 公网访问与证书钩子、`site-defaults.inc` 站点默认加固片段。⚠ 仓里没有 systemd 单元文件，单元由 `panel systemd-unit --install` 生成 |
 | `ci/` | 静态门禁 + E2E 用例集（含 `verify-release-assets.sh` / `release-smoke.sh`） |
 | `tests-fixtures/` | 测试夹具 |
 | `.cargo/` · `.github/workflows/` · `.gitignore` | cargo 配置、CI / Release workflow、忽略规则 |
@@ -266,7 +267,7 @@ L6 任务/调度 tokio 后台任务 · 采样 · 续期 · 备份 · cron
 | `target/` | cargo 构建产物（体积大头是 `debug/incremental`） | `cargo clean` 可清；会连带删掉 release 二进制与交叉编译产物，删前确认无服务依赖 |
 | `web/dist/` | 前端 `dist/` 同步而来，编译期由 `rust-embed` 内嵌 | **不能只删不补**：需按「前端构建 → 同步 → 仅 release 重编后端」补回；`ci/check-embed-fresh.sh` 校验两端一致 |
 | `dist/` | `deploy/build-static.sh` 本地打包（含 `.sig` / `SHA256SUMS`） | 正式产物由 tag 触发的 CI 产出；删前确认无需本地安装测试 |
-| `deploy/panel.db` | 本地运行库占位 | 删前确认 dev 实例未在用 |
+| `deploy/panel.db` | 本地运行库（跑过 dev / 本地安装才有） | 删前确认 dev 实例未在用 |
 | `.dev-backend.log` | dev 运行日志 | 可直接清 |
 | `.workbuddy/` | 仓内会话临时脚本 / 验签材料（含签名私钥） | 被忽略；含凭据，清理前先备份或剔除敏感项 |
 
@@ -274,14 +275,10 @@ L6 任务/调度 tokio 后台任务 · 采样 · 续期 · 备份 · cron
 > 的「目录用途、清理与 Git 边界」一节（该目录不入库，只在本机工作区可读）。
 > 忽略规则的事实源是本仓 `.gitignore`；**任何清理都先出只读清单、备份、小批执行**。
 
-> **新人建议先读** [`docs/audit-2026-10-24-summary.md`](docs/audit-2026-10-24-summary.md)：
-> 按**缺陷类型**横切的第二轮审计（假控制 / 静默失败 / 恒绿守卫 / 不可观测 /
-> 安全护栏 / 契约漂移）及其处置记录。上一轮 10-17 的发现已全部闭环。
-
 ## 构建与运行
 
 ```bash
-# 需要 Rust 工具链（1.98.1+，版本锁在 rust-toolchain.toml；交叉编译用 cargo-zigbuild 出 musl 静态二进制）
+# 需要 Rust 工具链（MSRV 1.98，Cargo.toml 的 rust-version；构建实际用 rust-toolchain.toml 钉的 1.98.1；交叉编译用 cargo-zigbuild 出 musl 静态二进制）
 cargo build --release
 cargo test  --workspace
 
@@ -295,7 +292,7 @@ panel serve                       # 监听地址取自 config.toml 的 [server].
 ## 接口契约
 
 - 唯一事实源：`docs/api/openapi.yaml`（OpenAPI 3.1）。
-- 前端消费其副本并生成类型；两端以 `GET /api/v1/version` 的 `api` 字段做版本协商。
+- 前端消费其副本，`api/types.ts` 的 TS 类型**手工同步**（尚未接 openapi-typescript 自动生成）；两端以 `GET /api/v1/version` 的 `api` 字段做版本协商。
 - 修改契约时：**先改 openapi.yaml，再改两端实现**，并跑 `ci/check-api-contract.sh`
   （含契约结构体检 `ci/check_openapi.py`：YAML 语法 + 前后端副本逐字节一致）。
   契约正文大量使用 flow 风格单行（`{ a: 1 }`），**值里出现 `{`/`}` 必须加单引号**，
@@ -317,12 +314,10 @@ panel serve                       # 监听地址取自 config.toml 的 [server].
 
 ## 前端页面（索引）
 
-前端主菜单约 27 条路由（登录 / 概览 / 监控 / 服务 / 站点 / 安全 / 任务 / 日志 / 设置等），另有「公网访问」「目录与位置」「帮助」3 个独立页与若干兼容重定向；完整「路由 → 标题 → 视图」映射见前端仓 README 的「页面 / 路由」一节。
-
-完整「路由 → 标题 → 视图组件」映射表见前端仓库 README 的「页面 / 路由」一节。
+前端侧栏主菜单 21 项（概览、主机监控、软件与服务、应用、网站、WAF、证书、数据库、容器、备份、文件、防火墙、公网访问、日志、计划任务、终端、AI 助手、用户、目录与位置、设置、帮助；事实源是前端仓 `src/composables/navItems.ts`，增删项以它为准）。登录页、通知页、8 个二级 Tab 页（专业快照、进程管理、软件、服务、服务详情、安全基线、任务中心、审计日志）、若干兼容重定向与 404 兜底不在侧栏里。完整「路由 → 标题 → 视图组件」映射表见前端仓 README 的「页面 / 路由」一节。
 
 ## 已知约束
 
-- 构建需 Rust ≥ 1.98.1（版本锁在 `rust-toolchain.toml`）；首次构建要拉取 crates.io 依赖，离线环境会失败。
+- 构建需 Rust ≥ 1.98（工具链锁在 `rust-toolchain.toml`，当前 1.98.1）；首次构建要拉取 crates.io 依赖，离线环境会失败。
 - 实跑前务必 `cargo build --bin panel`：`cargo test` 不产生可执行，改完需重新构建二进制再起 `panel serve`（见 deploy/ 部署流程）。
 - 业务层不依赖 IO、核心规则测试集中在 `panel-core/src/lib.rs::tests`：改 core 规则补该处用例即可，勿另建镜像测试。
