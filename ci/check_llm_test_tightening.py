@@ -36,6 +36,9 @@ FE = Path(os.environ.get('PANEL_FRONTEND_ROOT') or (ROOT.parent / 'forkpanel-fro
 FILES = {
     'settings.rs': ROOT / 'crates/panel-api/src/routes/settings.rs',
     'SettingsView.vue': FE / 'src/views/SettingsView.vue',
+    # LLM 表单与测试连接已从视图抽到该 composable（2026-12-09）：
+    # 判据跟着被检查的那份文件走，而不是放宽成「全仓 grep 到就算过」。
+    'useLlmSettings.ts': FE / 'src/composables/useLlmSettings.ts',
     'llmTestGate.ts': FE / 'src/utils/llmTestGate.ts',
     'openapi(后端)': ROOT / 'docs/api/openapi.yaml',
     'openapi(前端)': FE / 'src/api/openapi.yaml',
@@ -51,6 +54,7 @@ if errors:
 
 settings = FILES['settings.rs'].read_text(encoding='utf-8')
 view = FILES['SettingsView.vue'].read_text(encoding='utf-8')
+llm_settings = FILES['useLlmSettings.ts'].read_text(encoding='utf-8')
 gate = FILES['llmTestGate.ts'].read_text(encoding='utf-8')
 openapi = FILES['openapi(后端)'].read_text(encoding='utf-8')
 
@@ -114,10 +118,16 @@ else:
             errors.append(f'test_llm 又出现了 `{banned}`（禁止绕过 resolve_probe_key 直接解密）')
 
 # ── 3. 前端提交前拦：比较基准必须是「已保存值」快照，且 load/save 都更新 ──
-if 'llmTestBlockReason(' not in view:
-    errors.append('SettingsView.vue: 未调用 llmTestBlockReason（前端提前拦丢了）')
-if view.count('savedLlmEndpoint.value = report.value.runtime.endpoint') < 2:
-    errors.append('SettingsView.vue: savedLlmEndpoint 快照未在 load 与 save 同时更新')
+# 2026-12-09：表单逻辑迁到 useLlmSettings.ts，判据随之指向该文件。
+# 同时钉住「视图真的接入了」——逻辑存在但页面没用，等于没做（同一类静默失败）。
+if 'llmTestBlockReason(' not in llm_settings:
+    errors.append('useLlmSettings.ts: 未调用 llmTestBlockReason（前端提前拦丢了）')
+if llm_settings.count('savedLlmEndpoint.value =') != 2:
+    errors.append('useLlmSettings.ts: savedLlmEndpoint 快照应恰好在 load 与 save 各更新一次')
+if 'useLlmSettings(' not in view:
+    errors.append('SettingsView.vue: 未接入 useLlmSettings（表单逻辑抽走了却没接线）')
+if 'savedLlmEndpoint' in view:
+    errors.append('SettingsView.vue: 又自己持有 savedLlmEndpoint（Endpoint 锁定快照只许在 useLlmSettings.ts）')
 
 # ── 4. 契约与副本 ──
 # 契约口径随 251b0ea 更新：不再写「绝不回退」，改为写清回退前提与 Endpoint 锁。

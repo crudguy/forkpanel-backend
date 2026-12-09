@@ -44,8 +44,13 @@ fi
 # 已完成：AppsView 拆出 AppFormDialog（1072 → 350）、ServicesView 拆出 usePackageOps（1067 → 952）、
 #        SiteFormDialog 拆出 useSiteSave / useSiteLogs（1351 → 1125）、
 #        BackupsView 拆出 backupModel / useBackupPlans / useBackupSystem / useBackupArtifacts /
-#        useDisasterReadiness（1056 → 670）。当前最大值仍是 SiteFormDialog.vue 1125，故 VUE_MAX 保持 1140。
-VUE_MAX=1140
+#        useDisasterReadiness（1056 → 670）；
+#        DatabasesView 1026 → 804（useDbTest / useDbBrowse）、
+#        SettingsView 960 → 628（useLlmSettings / useMaintenance / useRoles / useAlertRules）、
+#        SecurityView 851 → 676（useSshPort / useSshLogins / useMfa）、
+#        ServiceDetailView 703 → 547（useServiceLogs / useServiceConfig）。
+# 当前最大值仍是 SiteFormDialog.vue 1125，故 VUE_MAX 收到 1130（最大值 + 5 余量）。
+VUE_MAX=1130
 TS_MAX=500
 
 # 豁免：契约生成物，行数随 openapi.yaml 增长，不代表手写复杂度。
