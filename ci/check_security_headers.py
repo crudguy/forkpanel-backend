@@ -90,9 +90,9 @@ for needle, desc in [
     else:
         bad(f"安全头实现缺 {desc}（{needle}）")
 if "CSP 使用 nonce" in mid or "nonce 在渲染" in mid:
-    bad("middleware.rs 仍有「nonce」不实注释（实现是静态 script-src 'self'）")
+    bad("middleware.rs 仍有「nonce」不实注释（实现是静态 script-src 'self' + style-src nonce/unsafe-inline）")
 else:
-    ok("CSP 注释与静态策略实现一致")
+    ok("CSP 注释与实现一致（script-src 严格 'self'；style-src 带 nonce + unsafe-inline 供属性式内联样式）")
 
 if fail:
     print("✗ check_security_headers：安全响应头接线未通过")
