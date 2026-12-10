@@ -51,6 +51,9 @@ use tokio::{
 /// 允许执行的二进制白名单。**新增一项必须走 code review + 安全评估。**
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bin {
+    /// 交互式终端首选 shell：`zsh` + `zsh-syntax-highlighting` 提供命令行逐字高亮。
+    /// 只用于 `spawn_pty`；面板自身的固定命令仍一律走 `Bin::Sh`，不经 zsh 配置。
+    Zsh,
     Systemctl, Service, RcService,      // 服务
     /// 瞬时 systemd 单元（`systemd-run`）：**升级/重启必须脱离当前进程的 cgroup**。
     /// 安全评估：① 只用于执行面板自己的固定命令（`/usr/local/bin/panel upgrade`），
@@ -141,6 +144,7 @@ impl Bin {
         use Bin::*;
         match self {
             Bash => "bash",
+            Zsh => "zsh",
             Systemctl => "systemctl", Service => "service", RcService => "rc-service",
             SystemdRun => "systemd-run",
             Nft => "nft", Iptables => "iptables", Ufw => "ufw", FirewallCmd => "firewall-cmd",

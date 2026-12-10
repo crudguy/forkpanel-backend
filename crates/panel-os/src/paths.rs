@@ -72,6 +72,15 @@ impl PathLayout for std::sync::Arc<dyn PathLayout> {
     fn sqlite_path(&self) -> PathBuf { (**self).sqlite_path() }
 }
 
+/// zsh 语法高亮插件主脚本（Debian 包 `zsh-syntax-highlighting` 的落点）。
+///
+/// 只有它存在时终端才把 zsh 放在 shell 优先级首位——否则「装了 zsh 但没装插件」
+/// 会让用户以为高亮生效了，实际仍是普通 zsh。启用方式见 `docs/deployment.md`：
+/// 需 `/etc/zsh/zshrc` 里 `source` 本文件（系统级 zshrc 是 Debian 的交互 shell 入口）。
+pub fn zsh_highlighting_script() -> PathBuf {
+    PathBuf::from("/usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh")
+}
+
 /// 面板二进制安装路径（与 `deploy/install.sh` 的 `BIN_DST` 对齐：`$PREFIX/bin/panel`，
 /// `PREFIX` 默认 `/usr/local`）。卸载时只删这个固定路径，**绝不删 `current_exe()`**——
 /// 否则在 E2E namespace 里会误删宿主构建产物。

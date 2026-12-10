@@ -587,6 +587,26 @@ sudo chmod 600 /root/forkpanel-ca-*.tar.gz
 
 以上收敛集经真机验收（Debian 13 / systemd 254 划痕实例，2026-11-09）：启动 active、HTTP 200、登录/cron/docker/nft/systemctl/进程/总览各链路全通、journal 零 SIGSYS、`CapBnd=0x14ff` 精确等于保留集；负向（临时砍掉 NET_ADMIN）证实限制真实生效且探针可分辨。
 
+### 5.0 内置终端的 shell 与命令行语法高亮
+
+内置终端的 shell 按 **`zsh`（带插件）→ `bash` → `sh`** 优先级自动选，能力位与
+`/api/v1/terminal` 返回的 `shell` 字段同源。只有 `zsh` 可执行文件**且**
+`/usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh` 都在时才会选 zsh：
+只装 zsh 不装插件会回退 bash，不会给用户一个「看起来换了 shell 却没有高亮」的假象。
+
+在 Debian / Ubuntu 上启用逐字高亮（命令、路径、参数分色）：
+
+```bash
+sudo apt-get install -y zsh zsh-syntax-highlighting
+# Debian 的交互 shell 先读 /etc/zsh/zshrc，插件包不会自动添加这一行：
+echo 'source /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh' \
+  | sudo tee -a /etc/zsh/zshrc
+```
+
+之后重开面板终端即可，`ready` 帧里的 shell 会变成 `zsh`。不需要改用户默认 shell，
+也不影响面板自身的固定命令（那些仍走 `sh` argv 直传）。未安装插件的机器保持 bash，
+功能不受影响。
+
 ### 5.1 崩溃自愈的边界（如实说明）
 
 `Restart=on-failure` 覆盖的是「进程死了」。它**不覆盖**「进程活着但不服务」——
