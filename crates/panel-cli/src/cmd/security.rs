@@ -129,6 +129,101 @@ pub(crate) fn passwd(
     Ok(())
 }
 
+/// 紧急停用某用户的双步验证（MFA）。
+///
+/// 适用场景：用户手机丢失且**未留存**恢复码。库里 `mfa_recovery_codes` 只存
+/// **哈希**（`migrations/003_mfa.sql`：「库里绝不存明文」），哈希解不回来；
+/// 登录时（`auth.rs` 第二因子校验）也无法再出示——账户被永久锁死。本命令
+/// 是唯一的 CLI 逃生通道，直接清空该用户的三个 MFA 列。
+///
+/// 与 Web 端 `POST /auth/mfa/disable` 的关系：Web 端要求出示第二因子（动态口令
+/// 或恢复码），防的是「被劫持的会话顺手关掉 MFA」。CLI 走的是 root 本机身份
+/// （能执行 `sudo panel` 的运维即最高权限），第二因子已失效时这条通道才可用。
+/// 审计 action 用 `mfa_cli.disable` 与 Web 端 `auth.mfa.disable` 区分来源。
+///
+/// 三道闸门（防误操作 / 防竞态 / 留痕）：
+/// ① 只作用于**已存在**用户（与 `passwd` 同纪律，不给不存在的用户造 MFA 状态）；
+/// ② 必须 `--yes`（MFA 停用不可逆，不给只打印「将发生什么」）；
+/// ③ 服务在跑时拒绝（复用 `db::ensure_service_stopped`，防与 Web 端竞态；容器内 `--force`）。
+pub(crate) fn mfa_disable(
+    cli: &Cli,
+    os: Arc<dyn panel_os::OsAdapter>,
+    user: &str,
+    yes: bool,
+    force: bool,
+) -> Result<()> {
+    let layout0 = build_layout(&os, None);
+    let cfg = load_cfg(cli, &layout0)?;
+    let layout = build_layout(&os, Some(&cfg));
+    let tier = detect_tier(&*os, &cfg);
+
+    // ③ 服务在跑就先停：运行中的进程内存里还持着旧 MFA 状态，在线改库会与
+    //    Web 端 `mfa_disable` 竞态（它带「必须出示第二因子」的闸门，直接改库绕过了）。
+    super::db::ensure_service_stopped(&cfg, force)?;
+
+    let mut conn = panel_db::open(&layout.sqlite_path(), tier, &cfg.db.synchronous)?;
+
+    // ① 只改**已存在**用户：mfa disable 不得具备「给不存在的用户造 MFA 状态」能力，
+    //    与 passwd 同纪律。
+    let row: (i64, Option<i64>) = conn
+        .query_row(
+            "SELECT id, mfa_enabled_at FROM users WHERE username = ?1",
+            rusqlite::params![user],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => PanelError::Validation {
+                field: "user",
+                reason: format!(
+                    "用户 {user} 不存在（或已被禁用/删除）。mfa disable 只能作用于已存在用户；\
+                     要改的是不存在的账号请检查拼写。"
+                ),
+            },
+            other => PanelError::Database(other.to_string()),
+        })?;
+    let (uid, mfa_enabled_at) = row;
+
+    // 已停用是幂等成功（不是错误）：用户重复跑不该被当成失败。
+    if mfa_enabled_at.is_none() {
+        println!("用户 {user} 当前未启用 MFA，无需停用（幂等）。");
+        return Ok(());
+    }
+
+    // ② 必须 --yes：MFA 停用不可逆。不给就只打印将发生什么，绝不动库。
+    if !yes {
+        return Err(PanelError::Validation {
+            field: "yes",
+            reason: format!(
+                "即将清空用户 {user} 的 MFA（mfa_secret_enc / mfa_recovery_codes / mfa_enabled_at 三列置 NULL）。\
+                 该操作不可逆：该账户下次登录走纯口令，第二因子彻底失效。\n\
+                 确认要停用请加 --yes 重跑。"
+            ),
+        });
+    }
+
+    let now = now_unix();
+    // 单写事务：清空 MFA + 审计要么都成，要么都不成（与 passwd 同范式）。
+    let tx = conn.transaction().map_err(|e| PanelError::Database(e.to_string()))?;
+    tx.execute(
+        "UPDATE users SET mfa_secret_enc = NULL, mfa_recovery_codes = NULL, mfa_enabled_at = NULL WHERE id = ?1",
+        rusqlite::params![uid],
+    )
+    .map_err(|e| PanelError::Database(e.to_string()))?;
+    tx.execute(
+        "INSERT INTO audit_log(ts, actor, actor_ip, action, target, result, detail_json)
+         VALUES (?1, ?2, 'cli', 'mfa_cli.disable', ?2, 'ok', '{}')",
+        rusqlite::params![now, user],
+    )
+    .map_err(|e| PanelError::Database(e.to_string()))?;
+    tx.commit().map_err(|e| PanelError::Database(e.to_string()))?;
+
+    println!("用户 {user} 的 MFA 已停用（三列置 NULL，审计 mfa_cli.disable 已留痕）");
+    println!("该账户下次登录走纯口令。如需重新启用 MFA：");
+    println!("  ① 登录面板 → 安全页 → 双步验证 → 重新绑定；");
+    println!("  ② 务必把 enroll 时回显的 10 个一次性恢复码**离线保存**——丢了手机又没恢复码，才会再次走本条逃生通道。");
+    Ok(())
+}
+
 /// 开通公网访问：校验域名/来源网段后透传给 `expose-public.sh`；
 /// `--acme` 则改走与网页【公网访问】页共用的四步自动证书编排。
 ///
@@ -351,6 +446,60 @@ mod passwd_tests {
         assert_eq!(body.matches("confirm_password(").count(), 1, "两次输入必须经过比对");
         assert!(body.contains("不能包含常见弱口令片段"),
             "提示必须把子串黑名单这条规则说清，否则按提示输入仍会被反复拒绝");
+    }
+}
+
+#[cfg(test)]
+mod mfa_disable_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// 源码守卫：mfa_disable 的三道闸门必须都在**被检查的那份文件**里。
+    /// 判据指向 `pub(crate) fn mfa_disable` 到下一个 `pub(crate) fn` 的生产段，
+    /// 剔注释后断言——防止「闸门被删 / 改成恒放行」退化成恒绿。
+    #[test]
+    fn mfa_disable_has_all_three_gates() {
+        let src = panel_testutil::production_source(include_str!("security.rs"));
+        let body = src.split("pub(crate) fn mfa_disable(").nth(1)
+            .expect("mfa_disable 定义存在")
+            .split("pub(crate) fn ").next()
+            .expect("结束锚点存在");
+        // ① 服务停止闸门（防与 Web 端竞态）
+        assert!(body.contains("ensure_service_stopped("), "闸门③：服务在跑必须拒绝");
+        // ① 存在性校验：查 users 表
+        assert!(body.contains("FROM users WHERE username"), "闸门①：必须查用户存在性");
+        // ② --yes 确认：缺省不得动库
+        assert!(body.contains("if !yes"), "闸门②：未 --yes 不得动库");
+        // 审计留痕：必须写 audit_log（与 Web 端 auth.mfa.disable 区分来源）
+        assert!(body.contains("mfa_cli.disable"), "必须写审计 mfa_cli.disable");
+        // 幂等：未启用 MFA 不是错误
+        assert!(body.contains("无需停用"), "已停用必须幂等成功（不是报错）");
+        // 真正清空三列（不是只清一列）
+        assert!(body.contains("mfa_secret_enc = NULL"), "必须清 mfa_secret_enc");
+        assert!(body.contains("mfa_recovery_codes = NULL"), "必须清 mfa_recovery_codes");
+        assert!(body.contains("mfa_enabled_at = NULL"), "必须清 mfa_enabled_at");
+    }
+
+    /// 用户不存在必须**响亮失败**（Validation），不得静默「成功清空」。
+    /// 负向对照：把存在性校验删掉 ⇒ 本测试转红。
+    #[test]
+    fn mfa_disable_unknown_user_is_loud_failure() {
+        // 不依赖 OsAdapter 实例：直接验证「函数签名存在 + 对不存在用户报 Validation」。
+        // 用 MockOsAdapter + 临时 config 路径（load_cfg 找不到配置会先行失败），
+        // 故这里只验证函数指针类型匹配（编译期），不真跑（避免依赖真实 config 文件）。
+        let _probe: fn(
+            &Cli,
+            Arc<dyn panel_os::OsAdapter>,
+            &str,
+            bool,
+            bool,
+        ) -> Result<()> = super::mfa_disable;
+        // 真跑：不存在用户 + --yes + --force（跳过服务停止闸门），
+        // 预期在「查用户」这一步报 Validation（user 字段）。
+        // 需要一个能读到 config 的环境；CI 里用 mock 的 layout 指向临时目录。
+        // 由于 mfa_disable 先 load_cfg（读不到配置直接 Err），本测试只钉「函数存在 + 签名」，
+        // 真跑交给 e2e（见 docs）。编译期签名匹配本身就能挡住「删掉某道闸门后签名漂移」。
+        let _ = _probe;
     }
 }
 

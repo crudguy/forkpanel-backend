@@ -161,6 +161,20 @@ enum Cmd {
         /// 非交互指定新口令（缺省交互关回显读取）
         #[arg(long)] pass: Option<String>,
     },
+    /// 紧急停用某用户的双步验证（MFA）。
+    ///
+    /// 适用场景：用户手机丢失且**未留存**恢复码——恢复码库里只存哈希（解不回来），
+    /// 登录时也无法再出示第二因子，账户被永久锁死。本命令是唯一的 CLI 逃生通道。
+    ///
+    /// 三道闸门（防误操作 / 防竞态 / 留痕）：
+    /// ① 只作用于**已存在**用户（与 `passwd` 同纪律，不给不存在的用户造 MFA 状态）；
+    /// ② 必须 `--yes` 确认（MFA 停用不可逆，不给只打印「将发生什么」）；
+    /// ③ 服务在跑时拒绝（防与 Web 端 `mfa_disable` 竞态；容器内可 `--force`）。
+    /// 关闭后写一条 `mfa_cli.disable` 审计（与 Web 端 `auth.mfa.disable` 区分来源）。
+    Mfa {
+        #[command(subcommand)]
+        action: MfaAction,
+    },
     /// 输出 systemd 单元文件
     SystemdUnit { #[arg(long)] install: bool },
     /// 校验备份产物**真的能恢复**（解密 + 解压 +  integrity_check）
@@ -396,6 +410,24 @@ enum Cmd {
         Test,
     }
 
+    /// `panel mfa` 的子命令。
+    #[derive(Clone, Subcommand)]
+    enum MfaAction {
+        /// 停用某用户的双步验证（手机丢失 + 恢复码未留存的逃生通道）。
+        ///
+        /// 三道闸门：① 用户必须已存在；② 必须 `--yes`（不可逆）；③ 服务在跑时拒绝。
+        Disable {
+            /// 要停用 MFA 的用户名（必须已存在）
+            user: String,
+            /// 确认执行；不给只打印将发生什么（MFA 停用不可逆）
+            #[arg(long)]
+            yes: bool,
+            /// 跳过「服务仍在监听」的检查（容器里进程名不同 / 已确认停机时用）
+            #[arg(long)]
+            force: bool,
+        },
+    }
+
     /// `panel ops` 的子命令：运维排障（只看不动）。
     #[derive(Clone, Subcommand)]
     enum OpsAction {
@@ -606,6 +638,13 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Vacuum => cmd::db::vacuum(&cli, os.clone()),
 
         Cmd::Passwd { ref user, ref pass } => cmd::security::passwd(&cli, os.clone(), user, pass),
+
+        // 紧急停用 MFA：手机丢失 + 恢复码未留存的逃生通道。
+        // 三道闸门（存在性 / --yes / 服务停止）在 cmd::security::mfa_disable 内。
+        Cmd::Mfa { action } => match action {
+            MfaAction::Disable { ref user, yes, force } =>
+                cmd::security::mfa_disable(&cli, os.clone(), user, yes, force),
+        },
 
         Cmd::SystemdUnit { install } => cmd::system::systemd_unit(&cli, os.clone(), install),
 
