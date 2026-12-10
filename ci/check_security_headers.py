@@ -53,6 +53,14 @@ if fail:
 serve_code = strip_comments(serve)
 routes_code = strip_comments(routes)
 mid_code = strip_comments(mid)
+# 行为测试会刻意按「反序」再装配一遍中间件来证明负向会转红；那是测试夹具，
+# 不是生产挂点，统计「全链唯一」时必须排除，否则测试代码本身把守卫搞成恒红。
+# 只截 `#[cfg(test)]` 之后的段：生产链必须出现在它之前，截错会同时打红本守卫。
+test_at = serve_code.find("#[cfg(test)]")
+if test_at < 0:
+    bad("cmd/serve.rs 找不到 #[cfg(test)] 锚点——无法区分生产链与测试夹具")
+else:
+    serve_code = serve_code[:test_at]
 
 print("== [1] 生产链恰好一个安全头挂点（防双挂 / 防漏挂） ==")
 n = len(re.findall(r"from_fn\(\s*panel_api::middleware::security_headers", serve_code))
@@ -75,6 +83,19 @@ elif p_fb < p_sec < p_log:
     ok("fallback < security_headers < request_log（覆盖全部响应且日志仍最外层）")
 else:
     bad(f"层序错误：fallback={p_fb} security_headers={p_sec} request_log={p_log}")
+
+# axum 的 .layer() 后加者在外层：响应流经顺序与源码顺序相反。
+# compress 若比 security_headers 先加（即在响应阶段更外层），security_headers
+# 读到的是 gzip 字节，UTF-8 解析失败⇒静默不下发 nonce⇒真实浏览器（一律带
+# Accept-Encoding: gzip）里 xterm 动态样式被 CSP 全拦，终端没光标/没颜色。
+print("== [2b] security_headers 必须在 compress 之前加（响应阶段更内层） ==")
+p_cmp = serve_code.find("panel_api::compress::layer()")
+if p_sec < 0 or p_cmp < 0:
+    bad("security_headers / compress 锚点缺失，无法判断注入与压缩的先后")
+elif p_sec < p_cmp:
+    ok("security_headers < compress：注入的是明文 HTML，压缩后 nonce 仍在页面与 CSP 头里")
+else:
+    bad(f"层序错误：compress={p_cmp} 早于 security_headers={p_sec}，浏览器拿 gzip HTML 时 nonce 注入必然失败")
 
 print("== [3] 安全头内容完整，且注释与实现一致 ==")
 for needle, desc in [

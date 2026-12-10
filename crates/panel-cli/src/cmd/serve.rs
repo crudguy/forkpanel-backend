@@ -265,18 +265,24 @@ pub(crate) fn run(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
         };
         let app = app
             .fallback(embed::static_handler)
-            // 响应压缩：内嵌前端产物约 1.7MB 且此前完全未压缩，远程首屏要原样传完。
-            // 必须挂在 `.fallback()` 之后（否则 SPA 入口 / 静态资源绕过它），
-            // 且排除 SSE（长连接事件流压缩会缓冲推送），判据见 panel_api::compress。
-            .layer(panel_api::compress::layer())
             // 安全响应头：必须挂在 build_router **之外**且 `.fallback()` 之后 ——
             // build_router 内的 layer 不包裹之后新增的 /healthz 与替换后的 SPA fallback，
             // 曾导致登录页、静态资源、404、healthz 全部无 X-Frame-Options / CSP。
             // 放在 request_log 之内层：request_log 仍是最外层（其唯一挂点守卫不变），
             // 而本层覆盖所有响应分支（含 CatchPanic 转出的 500）。
+            // ⚠ 必须比 compress::layer() **先加**（axum 后加的在外层）：security_headers
+            // 要读 HTML 明体注入 data-csp-nonce。顺序颠倒时它拿到的是 gzip 字节，
+            // UTF-8 解析失败⇒静默不下发 nonce⇒浏览器里 xterm 动态样式全被 CSP 拦，
+            // 现象是「终端没光标、命令没颜色」；curl 不带 Accept-Encoding 恰好假绿。
             .layer(axum::middleware::from_fn(
                 panel_api::middleware::security_headers,
             ))
+            // 响应压缩：内嵌前端产物约 1.7MB 且此前完全未压缩，远程首屏要原样传完。
+            // 必须挂在 `.fallback()` 之后（否则 SPA 入口 / 静态资源绕过它），
+            // 且排除 SSE（长连接事件流压缩会缓冲推送），判据见 panel_api::compress。
+            // 比 security_headers 后加 = 响应阶段 outermost：它压缩的是**已注入 nonce**
+            // 的 HTML，CSP 头原样透传，浏览器解压后属性与头里的 nonce 对得上。
+            .layer(panel_api::compress::layer())
             // 全局 per-IP 限流：挂在 request_log 内层（被 429 的请求也要留
             // 日志行），且在 `.fallback()` 之后（404 / SPA miss 同样受限）。
             // IP 取 TCP 对端 ConnectInfo，不读可伪造的 X-Forwarded-For；
@@ -687,6 +693,74 @@ async fn register_internal_jobs(
                 }
             }
         }).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::Body,
+        http::{header, Request, Response, StatusCode},
+        response::IntoResponse,
+        routing::get,
+        Router,
+    };
+    use tower::ServiceExt;
+
+    async fn html() -> Response<Body> {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            "<!DOCTYPE html>\n<html lang=\"zh-CN\"><body>hi</body></html>",
+        )
+            .into_response()
+    }
+
+    /// 真跑一次带 `Accept-Encoding: gzip` 的 HTML 请求，回 (是否真压缩, CSP 是否带 nonce)。
+    /// 必须确认「真压缩」——否则请求没触发压缩，CSP 带 nonce 也只是假绿。
+    async fn probe(app: Router) -> (bool, bool) {
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let gz = res.headers().get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()).unwrap_or("") == "gzip";
+        let csp = res.headers().get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        (gz, csp.contains("'nonce-"))
+    }
+
+    /// 生产链顺序：security_headers 先加 = 响应阶段更内层，先注入明文 HTML 再压缩。
+    /// 真浏览器一律带 Accept-Encoding: gzip；顺序反了 security_headers 读到 gzip
+    /// 字节，UTF-8 解析失败⇒静默不下发 nonce⇒xterm 动态样式被 CSP 全拦
+    /// （终端没光标、命令没颜色）。curl 默认不压缩，恰好掩盖这个 bug。
+    #[tokio::test]
+    async fn nonce_survives_gzip_when_security_headers_runs_inside_compression() {
+        let app = Router::new()
+            .route("/", get(html))
+            .layer(axum::middleware::from_fn(panel_api::middleware::security_headers))
+            .layer(panel_api::compress::layer());
+        let (gz, has_nonce) = probe(app).await;
+        assert!(gz, "请求必须真被 gzip 压缩，否则本测试衡量的不是目标场景");
+        assert!(has_nonce, "gzip 响应下 CSP 必须带 nonce，否则浏览器里终端样式全丢");
+    }
+
+    /// 负向对照：把两层顺序反过来，上面那条断言必须转红——否则守卫本身是恒绿的。
+    #[tokio::test]
+    async fn reversed_order_loses_nonce_under_gzip() {
+        let app = Router::new()
+            .route("/", get(html))
+            .layer(panel_api::compress::layer())
+            .layer(axum::middleware::from_fn(panel_api::middleware::security_headers));
+        let (gz, has_nonce) = probe(app).await;
+        assert!(gz, "负向对照也必须真的压缩");
+        assert!(!has_nonce, "反序时 CSP 应无 nonce；若仍有，说明负向对照失真");
     }
 }
 
