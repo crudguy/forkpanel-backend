@@ -255,6 +255,22 @@ pub async fn apply(
         });
     }
 
+    // ── 同端口 allow / deny 语义 ──
+    // nft/ufw 的封禁规则都插在链首，**封禁恒优先于放行**。因此：
+    // - 先 allow 后 deny：允许原规则保留，但 deny 先生效；不需要（也不应该）自动删用户规则。
+    // - 先 deny 后 allow：新增 allow 会被现有 deny 完全挡住，是「看着加上了其实没生效」的
+    //   假控制。这里显式拒绝并要求先删封禁规则，而不是悄悄写一条无效规则。
+    let existing_rules = state.os.firewall().list_rules().await?;
+    for wanted in &rules {
+        if wanted.action != panel_os::Action::Allow { continue }
+        if let Some(_blocker) = existing_rules.iter().find(|e| allow_fully_blocked(e, wanted)) {
+            return Err(ApiError::conflict(format!(
+                "端口 {} 已被现有封禁规则拦截，新增放行不会产生效果；请先删除对应封禁规则再放行",
+                render_ports(&wanted.ports),
+            )));
+        }
+    }
+
     // ── SSH 迁移编排 ──
     // 封禁命中当前 SSH 端口时，必须"先迁移、后封禁"：把 SSH 迁到新端口并
     // reload 生效（keep_old=true 让旧端口过渡期仍在听），再在防火墙放行新端口，
@@ -273,17 +289,24 @@ pub async fn apply(
         // 单元名必须在写配置前解析：若解析失败发生在写之后，SSH 配置已改却没回滚。
         let sshd = unit_name("sshd").map_err(|_| ApiError::bad_request("sshd", "invalid unit name"))?;
 
-        // ① 写新端口配置：keep_old=true 是安全关键——在 reload 前后旧端口都在听，
-        //    不存在"新端口没起来、旧端口又没了"的窗口。方法自带 sshd -t 校验与写失败回滚。
-        sec.set_ssh_port(new_port, true).await.map_err(ApiError::from)?;
+        if new_port != old_port {
+            // ① 写新端口配置：keep_old=true 是安全关键——在 reload 前后旧端口都在听，
+            //    不存在"新端口没起来、旧端口又没了"的窗口。方法自带 sshd -t 校验与写失败回滚。
+            sec.set_ssh_port(new_port, true).await.map_err(ApiError::from)?;
 
-        // ② reload 让新端口真正监听。失败则回滚 SSH 配置（回到只有旧端口）再 reload。
-        if let Err(e) = state.os.services().reload(&sshd).await {
-            let _ = sec.set_ssh_port(old_port, false).await;               // 尽力回滚配置
-            let _ = state.os.services().reload(&sshd).await;               // 尽力回滚监听
-            return Err(ApiError::from(e));
+            // ② reload 让新端口真正监听。失败则回滚 SSH 配置（回到只有旧端口）再 reload。
+            if let Err(e) = state.os.services().reload(&sshd).await {
+                let _ = sec.set_ssh_port(old_port, false).await;           // 尽力回滚配置
+                let _ = state.os.services().reload(&sshd).await;           // 尽力回滚监听
+                return Err(ApiError::from(e));
+            }
+            ssh_migration = Some((new_port, old_port));
+        } else {
+            // 典型场景：安全基线已迁到 22222（过渡期 22 仍在听），用户只想封掉 22。
+            // 新端口就是当前生效端口——无需再写 sshd 配置，只需保证它不被本次规则封掉
+            // （new_port_is_safe 已校验）并放行，然后应用封禁。
+            eprintln!("[info] firewall.apply: SSH 生效端口已是 {new_port}，跳过重复迁移");
         }
-        ssh_migration = Some((new_port, old_port));
 
         // ③ 把"放行新端口"前置到规则列表：封禁旧端口之前，新端口必须已通。
         //    用面板托管的 allow 规则，跟随同一份快照，回滚时一起撤销。
@@ -336,16 +359,18 @@ pub async fn apply(
 
 /// 校验用户提供的"新 SSH 端口"是否安全可用。
 ///
-/// 三条判据缺一不可（都是实测会踩的坑）：
+/// 两条判据缺一不可（都是实测会踩的坑）：
 /// 1. 端口在 1..=65535；
-/// 2. **不在**任何封禁规则的端口集里——否则 SSH 迁过去又被同一批规则封掉，
-///    等于白迁还让用户以为有退路（最危险的假保护）；
-/// 3. **不等于**任何当前受保护端口——迁到旧端口等于没迁。
-fn new_port_is_safe(new_port: u16, rules: &[panel_os::FirewallRule], protected: &[u16]) -> Result<(), String> {
+/// 2. **不在**本次任何封禁规则的端口集里——否则 SSH 迁过去又被封掉，
+///    等于白迁还让用户以为有退路（最危险的假保护）。
+///
+/// ⚠ 第 3 条曾写成「不等于任何受保护端口」，与 SSH 过渡期「旧端口 + 新端口同时监听」
+/// 的真实状态冲突：安全基线把 SSH 迁到 22222 后，`protected=[22,22222]`，用户只想
+/// 封掉过渡期旧端口 22、填已在监听的 22222，却被判「与当前相同，等于没有迁移」而死锁。
+/// 已在监听的端口正是**无需迁移**的合法选择；是否真的要迁移由 apply 按
+/// `new_port != old_port`（生效端口）决定，不受「旧端口仍在监听」干扰。
+fn new_port_is_safe(new_port: u16, rules: &[panel_os::FirewallRule], _protected: &[u16]) -> Result<(), String> {
     if new_port == 0 { return Err("新 SSH 端口必须在 1-65535 之间".into()) }
-    if protected.contains(&new_port) {
-        return Err(format!("新 SSH 端口 {new_port} 与当前 SSH 端口相同，等于没有迁移"))
-    }
     for r in rules {
         // 只有 deny / reject 才会封住端口；allow 规则里的同端口无妨
         if r.action == panel_os::Action::Allow { continue }
@@ -369,6 +394,45 @@ fn gen_rule_id() -> String {
 /// 前缀 `sshallow` 与手工规则 `p<nanos>` 区分，便于用户按标记精确删除。
 pub(crate) fn auto_allow_rule_id(port: u16) -> String {
     format!("sshallow{port}")
+}
+
+/// `cover` 是否完全包含 `target` 的端口集合。
+/// 只判「完全覆盖」：部分重叠时新增 allow 仍有一部分有效，不该一棍子打死。
+fn port_spec_covers(cover: &panel_os::PortSpec, target: &panel_os::PortSpec) -> bool {
+    use panel_os::PortSpec::*;
+    fn has(spec: &panel_os::PortSpec, p: u16) -> bool {
+        match spec {
+            panel_os::PortSpec::All => true,
+            panel_os::PortSpec::Single(x) => *x == p,
+            panel_os::PortSpec::Range(a, b) => p >= *a && p <= *b,
+            panel_os::PortSpec::List(v) => v.iter().any(|x| has(x, p)),
+        }
+    }
+    match target {
+        All => matches!(cover, All),
+        Single(p) => has(cover, *p),
+        Range(a, b) => (*a..=*b).all(|p| has(cover, p)),
+        List(v) => v.iter().all(|x| port_spec_covers(cover, x)),
+    }
+}
+
+/// 现有 `deny/reject` 是否把新 allow 完全挡住。
+///
+/// 方向 / 协议 / 端口 / 来源四项都要覆盖才算。来源只认「封禁任意来源」或
+/// 「来源字符串完全相同」——部分 CIDR 重叠时 allow 仍对其它来源有效，
+/// 不做过度拦截。nft/ufw 都是 deny 插链首，覆盖时新增 allow 是**假控制**，
+/// 必须在写入前拒绝并提示用户先删封禁规则。
+fn allow_fully_blocked(blocker: &panel_os::FirewallRule, wanted: &panel_os::FirewallRule) -> bool {
+    use panel_os::Action;
+    if !matches!(blocker.action, Action::Deny | Action::Reject) { return false }
+    if blocker.direction != wanted.direction { return false }
+    if blocker.protocol != panel_os::Protocol::Any && blocker.protocol != wanted.protocol { return false }
+    if !port_spec_covers(&blocker.ports, &wanted.ports) { return false }
+    match (&blocker.source_cidr, &wanted.source_cidr) {
+        (None, _) => true,
+        (Some(a), Some(b)) => a == b,
+        (Some(_), None) => false,
+    }
 }
 
 /// 判断是否会阻断当前 SSH 端口。`protected` 由 [`protected_ports`] 现读，
@@ -667,8 +731,10 @@ mod tests {
         assert!(new_port_is_safe(2222, &[deny_rule("22")], &[22]).is_ok());
         // ① 端口 0
         assert!(new_port_is_safe(0, &[], &[22]).is_err());
-        // ② 迁到当前 SSH 端口本身 = 没迁
-        assert!(new_port_is_safe(22, &[], &[22]).is_err());
+        // ② 过渡期旧端口仍在监听时，填当前生效端口是「无需迁移」的合法选择
+        assert!(new_port_is_safe(22222, &[deny_rule("22")], &[22, 22222]).is_ok());
+        // 但若本次规则把这个端口也封了，仍然必须拒绝
+        assert!(new_port_is_safe(22, &[deny_rule("22")], &[22, 22222]).is_err());
         // ③ 迁过去又被同一批规则封掉 = 假保护（最危险）
         assert!(new_port_is_safe(2222, &[deny_rule("2222")], &[22]).is_err());
         assert!(new_port_is_safe(2222, &[deny_rule("2200-2300")], &[22]).is_err());
@@ -677,6 +743,33 @@ mod tests {
         // allow 规则里的同端口无妨（放行不是封禁）
         let mut allow = deny_rule("2222"); allow.action = panel_os::Action::Allow;
         assert!(new_port_is_safe(2222, &[allow], &[22]).is_ok());
+    }
+
+    fn rule(spec: &str, action: panel_os::Action, source: Option<&str>) -> panel_os::FirewallRule {
+        panel_os::FirewallRule {
+            id: "t".into(), ports: parse_ports(spec).unwrap(), protocol: panel_os::Protocol::Tcp,
+            action, direction: panel_os::Direction::Inbound,
+            source_cidr: source.map(str::to_string), comment: None, panel_managed: true,
+        }
+    }
+
+    #[test]
+    fn allow_blocked_by_existing_deny_is_detected_without_overblocking() {
+        use panel_os::Action;
+        // 同一端口：封禁完全覆盖放行，必须拦
+        assert!(allow_fully_blocked(&rule("8080", Action::Deny, None),
+            &rule("8080", Action::Allow, None)));
+        // 范围完全覆盖单端口同样拦
+        assert!(allow_fully_blocked(&rule("8000-8100", Action::Reject, None),
+            &rule("8080", Action::Allow, None)));
+        // 部分重叠：新放行仍有可用端口，不拦
+        assert!(!allow_fully_blocked(&rule("8080", Action::Deny, None),
+            &rule("8080,8081", Action::Allow, None)));
+        // 来源不同：封 10.0.0.0/8 不挡住任意来源的放行
+        assert!(!allow_fully_blocked(&rule("8080", Action::Deny, Some("10.0.0.0/8")),
+            &rule("8080", Action::Allow, None)));
+        assert!(allow_fully_blocked(&rule("8080", Action::Deny, None),
+            &rule("8080", Action::Allow, Some("10.0.0.0/8"))));
     }
 
     /// 接线守卫：纯函数单测全绿也挡不住 apply 退回"带 allow_lockout_risk 就盲封"。
@@ -689,8 +782,12 @@ mod tests {
         let rest = &src[start..];
         let end = rest.find("fn new_port_is_safe").expect("apply 之后应有 new_port_is_safe");
         let body = &rest[..end];
+        assert!(body.contains("allow_fully_blocked"),
+            "apply 必须拒绝被现有封禁完全覆盖的 allow（假控制）");
         assert!(body.contains("blocks_ssh"), "apply 必须检测封禁是否命中 SSH");
         assert!(body.contains("new_ssh_port"), "apply 必须要求新 SSH 端口");
+        assert!(body.contains("if new_port != old_port"),
+            "apply 必须在目标端口已是生效端口时跳过重复迁移，否则过渡旧端口封禁会死锁");
         assert!(body.contains("set_ssh_port(new_port, true)"),
             "apply 必须先写新端口配置且 keep_old=true 保住过渡期旧端口");
         assert!(body.contains("services().reload"), "apply 必须 reload sshd 让新端口生效");
