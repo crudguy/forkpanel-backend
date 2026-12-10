@@ -581,7 +581,7 @@ sudo chmod 600 /root/forkpanel-ca-*.tar.gz
 - `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`：UNIX（docker/systemctl socket）、INET/INET6（HTTP/ACME）、NETLINK（nftables 命根）
 - `MemoryDenyWriteExecute=yes`：内存页不得同时可写可执行（Rust/SQLite/各子进程均不需 W^X 豁免）
 - `SystemCallFilter=@system-service` + `SystemCallErrorNumber=EPERM`：收敛到服务常用 syscall 集（含 set*id 降权与 netlink），越权调用响亮失败
-- `ReadWritePaths` 开放数据、日志、站点、配置四个**必填**目录（由 `PathLayout` 提供，非硬编码），外加 nginx `conf.d` / caddy `sites` 两个**可选**目录（`-` 前缀：不存在时 systemd 忽略而非拒绝启动）——站点部署要直写这两个 /etc 落点。⚠ 自定义 [paths] 时目录**不能放 /tmp 或 /var/tmp**：`PrivateTmp=yes` 会给服务一个私有的 /tmp 与 /var/tmp，单元会以 226/NAMESPACE 起不来
+- `ReadWritePaths` 开放数据、日志、站点、配置四个**必填**目录（由 `PathLayout` 提供，非硬编码），外加四个**可选**目录（`-` 前缀：不存在时 systemd 忽略而非拒绝启动）：nginx `conf.d` / caddy `sites`（站点部署直写）、`systemd/system`（应用单元 `panel-app-*.service`）、`ssh/sshd_config.d`（改 SSH 端口 / 基线加固）。后两个漏掉时 `ProtectSystem=strict` 会让保存必 EROFS，前端只显示「文件操作失败」——生产日志里的 `PATCH /apps/1` / `PUT /security/ssh-port` 500 即此因。⚠ 自定义 [paths] 时目录**不能放 /tmp 或 /var/tmp**：`PrivateTmp=yes` 会给服务一个私有的 /tmp 与 /var/tmp，单元会以 226/NAMESPACE 起不来
 - `MemoryMax` 按档位（96M / 192M / 384M）、`CPUQuota=20%`、`TasksMax=256`
 - `Restart=on-failure` + `RestartSec=3`：**进程崩溃 / 非零退出会自愈**
 

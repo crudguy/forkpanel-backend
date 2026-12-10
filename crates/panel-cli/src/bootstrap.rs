@@ -130,10 +130,13 @@ WantedBy=multi-user.target
 ///
 /// - **必填**：数据 / 日志 / 站点 / 配置四目录——面板自身的立足点，缺一个就
 ///   起不来或丢数据。无 `-` 前缀：缺了就该让单元红，而不是 silent 半残运行。
-/// - **可选**：web 服务器 conf drop-in（nginx `conf.d` / caddy `sites`）——
-///   站点部署时**直写**的 /etc 落点（`LinuxWebServer::deploy`）。不放行它们，
-///   `ProtectSystem=strict` 下官方单元部署后建站必然 EROFS；但它们可能不存在
-///   （没装 web 服务器）⇒ 带 `-` 前缀，systemd 忽略缺失项。
+/// - **可选**：面板功能直写、但并非每台机器都存在的 `/etc` 落点：
+///   web 服务器 conf drop-in（nginx `conf.d` / caddy `sites`，站点部署用）、
+///   `service_dir`（应用单元 `panel-app-*.service`）、`ssh_dropin_dir`（改端口与
+///   基线加固）。不放行它们，`ProtectSystem=strict` 下官方单元里这些功能必然
+///   EROFS——生产日志里的 `PATCH /api/v1/apps/1` / `PUT /api/v1/security/ssh-port`
+///   连续 500 就是这么来的，而且前端只看到「文件操作失败」。带 `-` 前缀，
+///   没装对应组件（非 systemd / 无 sshd / 无 web 服务器）时 systemd 忽略缺失项。
 ///
 /// 收敛成函数而不是在 main.rs 里拼 vec：「单元到底放行了哪些目录」需要一条
 /// 回归测试盯着，且调用方（CLI 与测试）必须同源。
@@ -148,6 +151,8 @@ pub fn writable_dirs(layout: &dyn panel_os::PathLayout)
     let optional = vec![
         layout.web_conf_dir(),
         layout.caddy_sites_dir(),
+        layout.service_dir(),
+        layout.ssh_dropin_dir(),
     ];
     (required, optional)
 }
@@ -381,28 +386,34 @@ mod tests {
         assert_eq!(line, "ReadWritePaths=/srv/fp/data -/etc/nginx/conf.d");
     }
 
-    /// 回归：站点 conf 的 /etc 落点必须进 ReadWritePaths（可选档）。
-    /// 少了它，`ProtectSystem=strict` 下官方单元部署后建站必然 EROFS——
-    /// `LinuxWebServer::deploy` 直写 web_conf_dir / caddy_sites_dir，
-    /// 而单元只放行数据/日志/站点/配置四目录（自 16826ae 起冲突至今）。
+    /// 回归：所有「面板功能直写」的 /etc 落点必须进 ReadWritePaths（可选档）。
+    /// 少了它们，`ProtectSystem=strict` 下官方单元里对应功能必然 EROFS：
+    /// - web_conf_dir / caddy_sites_dir：建站（`LinuxWebServer::deploy`）；
+    /// - service_dir：应用单元（`install_unit` 写 `panel-app-*.service`）；
+    /// - ssh_dropin_dir：改 SSH 端口、基线加固。
+    ///
+    /// 生产日志里 `PATCH /apps/1` 与 `PUT /security/ssh-port` 连续 500 即此因。
     #[test]
-    fn writable_dirs_cover_web_conf_drop_in_dirs() {
+    fn writable_dirs_cover_all_direct_etc_write_points() {
         use panel_os::PathLayout as _;
         let layout = panel_os::paths::LinuxPathLayout::default();
         let (required, optional) = writable_dirs(&layout);
         assert_eq!(required, vec![layout.data_dir(), layout.log_dir(),
                                    layout.site_root(), layout.config_dir()],
                    "必填四目录保持原状");
-        assert!(optional.contains(&layout.web_conf_dir()), "nginx conf.d 必须放行");
-        assert!(optional.contains(&layout.caddy_sites_dir()), "caddy sites 必须放行");
-        // 组合生成一遍：六条目、四必填两可选、顺序稳定
+        assert_eq!(optional, vec![
+            layout.web_conf_dir(), layout.caddy_sites_dir(),
+            layout.service_dir(), layout.ssh_dropin_dir(),
+        ], "功能直写的 /etc 落点一个都不能漏");
+        // 组合生成一遍：八条目、四必填四可选、顺序稳定
         let u = systemd_unit("panel", "config.toml", Tier::Small, &required, &optional);
         let line = u.lines().find(|l| l.starts_with("ReadWritePaths=")).unwrap();
         let expect = format!(
-            "ReadWritePaths={} {} {} {} -{} -{}",
+            "ReadWritePaths={} {} {} {} -{} -{} -{} -{}",
             layout.data_dir().display(), layout.log_dir().display(),
             layout.site_root().display(), layout.config_dir().display(),
             layout.web_conf_dir().display(), layout.caddy_sites_dir().display(),
+            layout.service_dir().display(), layout.ssh_dropin_dir().display(),
         );
         assert_eq!(line, expect);
     }

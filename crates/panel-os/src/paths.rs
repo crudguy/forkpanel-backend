@@ -21,6 +21,11 @@ pub trait PathLayout: Send + Sync {
     /// 这里发现与读取。**唯一事实源**，写入方与读取方都必须经此，不得各拼一份。
     fn site_log_dir(&self) -> PathBuf;
     fn service_dir(&self) -> PathBuf;       // systemd unit / launchd plist / 无意义时返回空
+    /// SSH drop-in 目录：改端口（`ssh_port.rs`）与基线加固（`security.rs`）都写这里。
+    /// 与 `service_dir` 同属「面板功能必写、但 `ProtectSystem=strict` 默认只读」的
+    /// `/etc` 落点——systemd 单元的 `ReadWritePaths` 必须放行，否则改端口必 EROFS。
+    /// 提供默认实现，让仅有 Linux 语义的布局不必各自重复定义。
+    fn ssh_dropin_dir(&self) -> PathBuf { PathBuf::from("/etc/ssh/sshd_config.d") }
     fn cron_dir(&self) -> PathBuf;
     fn script_dir(&self) -> PathBuf;        // 计划任务脚本（受限目录，防任意命令）
     fn backup_dir(&self) -> PathBuf;
@@ -58,6 +63,7 @@ impl PathLayout for std::sync::Arc<dyn PathLayout> {
     fn caddy_sites_dir(&self) -> PathBuf { (**self).caddy_sites_dir() }
     fn site_log_dir(&self) -> PathBuf { (**self).site_log_dir() }
     fn service_dir(&self) -> PathBuf { (**self).service_dir() }
+    fn ssh_dropin_dir(&self) -> PathBuf { (**self).ssh_dropin_dir() }
     fn cron_dir(&self) -> PathBuf { (**self).cron_dir() }
     fn script_dir(&self) -> PathBuf { (**self).script_dir() }
     fn backup_dir(&self) -> PathBuf { (**self).backup_dir() }
