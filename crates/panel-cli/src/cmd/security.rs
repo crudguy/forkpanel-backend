@@ -483,6 +483,7 @@ mod mfa_disable_tests {
     /// 用户不存在必须**响亮失败**（Validation），不得静默「成功清空」。
     /// 负向对照：把存在性校验删掉 ⇒ 本测试转红。
     #[test]
+    #[allow(clippy::type_complexity)] // 函数指针签名探针：类型写出来本身就是断言
     fn mfa_disable_unknown_user_is_loud_failure() {
         // 不依赖 OsAdapter 实例：直接验证「函数签名存在 + 对不存在用户报 Validation」。
         // 用 MockOsAdapter + 临时 config 路径（load_cfg 找不到配置会先行失败），

@@ -177,7 +177,7 @@ pub(crate) fn task_list(cli: &Cli, os: Arc<dyn OsAdapter>) -> Result<()> {
         println!("（无计划任务）");
         return Ok(());
     }
-    println!("{:<12} {:<24} {:<8} {}", "ID", "CRON", "ENABLED", "COMMAND");
+    println!("{:<12} {:<24} {:<8} COMMAND", "ID", "CRON", "ENABLED");
     for r in &rows {
         println!(
             "{:<12} {:<24} {:<8} {}",
@@ -340,6 +340,9 @@ mod tests {
         let _probe_cert_renew: fn(&Cli, Arc<dyn OsAdapter>, &str) -> Result<()> = super::cert_renew;
         let _probe_task_run: fn(&Cli, Arc<dyn OsAdapter>, &str) -> Result<()> = super::task_run;
         let _probe_firewall_list: fn(&Cli, Arc<dyn OsAdapter>) -> Result<()> = super::firewall_list;
+        // 编译期签名探针：这里的类型复杂度是**断言内容**本身，抽 type 别名反而
+        // 会把「签名漂移」藏进别名里，故就地豁免。
+        #[allow(clippy::type_complexity)]
         let _probe_firewall_add: fn(&Cli, Arc<dyn OsAdapter>, &str, Option<u32>, bool) -> Result<()> = super::firewall_add;
         // 真跑：占位命令在任意输入下必须 Err(Unsupported)。
         // 构造一个能跑通的 Cli（走真实子命令树）。
