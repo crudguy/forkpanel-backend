@@ -26,13 +26,23 @@ jobs:
       # secrets.FRONTEND_REPO_TOKEN，未配时为空 ⇒ 检出失败 ⇒ main CI 长期红。
       # ⚠ `check-ui-guards.sh` 在前端入口缺失时**硬判红**（不是 [skip]），
       #   所以「CI 要求前端仓必须检出」是既有约束，不是本 job 新增的。
-      - name: 检出前端仓
+      # ⭐ 配套版本用 `ci/frontend-pin.txt` 钉死，不取前端 main 的移动靶。
+      #   改了前端源码且后端门禁（openapi 逐字节一致 / 文档 / UI 守卫）依赖它时，
+      #   必须在同一条后端提交里更新 pin：
+      #     git -C ../forkpanel-frontend rev-parse HEAD > ci/frontend-pin.txt
+      #   ci/check-cross-repo-pin.py 钉住这条接线，退回 main 直接判红。
+      - name: 读取配套前端版本 pin
+        id: frontend_pin
+        run: echo "sha=$(tr -d '[:space:]' < ci/frontend-pin.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: 检出前端仓（按 pin 配套版本）
         id: frontend
         uses: actions/checkout@v5
         continue-on-error: true
         with:
           repository: crudguy/forkpanel-frontend
           path: forkpanel-frontend
+          ref: ${{ steps.frontend_pin.outputs.sha }}
           token: ${{ secrets.FRONTEND_REPO_TOKEN || github.token }}
 
       # ⭐ 内嵌新鲜度（ci/check-embed-fresh.sh）在 CI 的**唯一**覆盖来源。

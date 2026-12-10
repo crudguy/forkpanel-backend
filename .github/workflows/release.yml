@@ -35,11 +35,18 @@ jobs:
       # 前端是独立仓库（现已公开）。发布构建必须拷真实 dist，不能用 CI 那次
       # 占位的 index.html——没有前端就不能发版，故这一步失败即中止（不 continue-on-error）。
       # 仓库公开后不再需要 token；仍保留 token 字段以便将来若改回私有可直接配 secret。
-      - name: 检出前端仓
+      # ⭐ 发版构建的前端必须与本后端提交配套：按 ci/frontend-pin.txt 检出，
+      # 不取 main 移动靶。否则前端刚推了未配套的代码，发版就带上它。
+      - name: 读取配套前端版本 pin
+        id: frontend_pin
+        run: echo "sha=$(tr -d '[:space:]' < ci/frontend-pin.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: 检出前端仓（按 pin 配套版本）
         uses: actions/checkout@v5
         with:
           repository: crudguy/forkpanel-frontend
           path: forkpanel-frontend
+          ref: ${{ steps.frontend_pin.outputs.sha }}
           token: ${{ secrets.FRONTEND_REPO_TOKEN || github.token }}
 
       # 工具链版本 / musl 目标 / clippy 锁定 1.98.1（与仓库根 rust-toolchain.toml 一致）：

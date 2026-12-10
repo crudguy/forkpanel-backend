@@ -69,6 +69,9 @@ guards:
 	# ⇒ 这批守卫「存在但不跑」。它们只依赖
 	# node 内置模块，CI 自带 node 即可；前端仓未检出时**判红**（与 check-api-contract 同口径）。
 	bash ci/check-ui-guards.sh
+	# 跨仓配套版本 pin：后端 CI / release 必须按 ci/frontend-pin.txt 检出前端仓，
+	# 不能取 main 移动靶。前端那侧同样由 check-cross-repo-pin.mjs 钉住。
+	python3 ci/check-cross-repo-pin.py
 	# F-20：两个防火墙后端的 apply 必须只新增、不删（行为测试挡不住各写一份）
 	python3 ci/check_firewall_append_only.py
 	# F-02①：测试连接锁已保存 Endpoint、密钥只经 resolve_probe_key（留空回退已存）；行为测试挡不住把密钥发到非已保存 Endpoint
