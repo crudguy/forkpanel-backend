@@ -336,13 +336,21 @@ mirror-sync:
 # release：本地两架构 musl release 构建，启用 sccache（若装有）作为二级编译缓存。
 # 与 release.yml 同口径：x86_64 + aarch64 unknown-linux-musl，--release，内嵌前端。
 # 产出 target/{x86_64,aarch64}-unknown-linux-musl/release/panel；打包/签名走 ./deploy/build-static.sh。
-# 套用前：export RUSTC_WRAPPER=sccache  SCCACHE_DIR=$HOME/.cache/sccache  （或 make 自行套用下面默认值）
-export RUSTC_WRAPPER ?= sccache
-export SCCACHE_DIR ?= $HOME/.cache/sccache
+#
+# ⚠ RUSTC_WRAPPER 只在 sccache **确实存在**时才设置。此前全局
+#   `export RUSTC_WRAPPER ?= sccache` 会污染 make check → lint → cargo clippy：
+#   CI 的 check job 没装 sccache（只有 release job 装），clippy 直接报
+#   "could not execute process sccache ... (never executed)" 把整条门禁挂掉；
+#   本地则靠人工 `RUSTC_WRAPPER= make check` 绕过，把问题藏到了 CI 才暴露。
+#   空 wrapper 时 cargo 直编，行为正确。release.yml 显式 env RUSTC_WRAPPER=sccache，
+#   make 的 ?= 不会覆盖环境变量，发版仍走缓存。
+RUSTC_WRAPPER ?= $(shell command -v sccache >/dev/null 2>&1 && echo sccache)
+SCCACHE_DIR ?= $(HOME)/.cache/sccache
+export RUSTC_WRAPPER SCCACHE_DIR
 release: embed-fresh
 	@command -v cargo-zigbuild >/dev/null 2>&1 || { echo "缺少 cargo-zigbuild：cargo install cargo-zigbuild" >&2; exit 1; }
 	@command -v zig >/dev/null 2>&1 || { echo "缺少 zig：cargo-zigbuild 的 linker 后端，需单独安装" >&2; exit 1; }
-	@command -v "$(RUSTC_WRAPPER)" >/dev/null 2>&1 || { echo "未安装 $(RUSTC_WRAPPER)：cargo install sccache（或 unset RUSTC_WRAPPER 直编）" >&2; exit 1; }
+	@command -v "$(RUSTC_WRAPPER)" >/dev/null 2>&1 || { echo "release 需要 sccache 作为编译缓存：cargo install sccache 或显式指定 RUSTC_WRAPPER（也可 unset 后直编）" >&2; exit 1; }
 	# 前端产物须与后端同版本，否则 rust-embed 编译期找不到 dist（或嵌旧产物）
 	cd ../forkpanel-frontend && pnpm build && cd ../forkpanel-backend
 	rm -rf web/dist && mkdir -p web/dist && cp -a ../forkpanel-frontend/dist/. web/dist/ && touch crates/panel-cli/src/embed.rs
