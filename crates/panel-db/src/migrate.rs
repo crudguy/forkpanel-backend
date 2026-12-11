@@ -515,3 +515,37 @@ mod tests {
         assert_eq!(LATEST, max, "新增迁移文件后必须递增 LATEST");
     }
 }
+
+#[cfg(test)]
+mod migrate_forward_chain_tests {
+    use super::{apply, LATEST};
+
+    fn tmp_db(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("fp-migrate-fwd-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("panel.db")
+    }
+
+    #[test]
+    fn forward_chain_to_latest_keeps_nondestructive_data() {
+        let db = tmp_db("drop-chain");
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        super::apply_to(&mut conn, 28).unwrap();
+        conn.execute("CREATE TABLE IF NOT EXISTS keep_me(id INTEGER NOT NULL)", [])
+            .unwrap();
+        conn.execute("INSERT INTO keep_me VALUES(42)", []).unwrap();
+        let v = apply(&mut conn).unwrap();
+        assert_eq!(v, LATEST, "应升到最新版本");
+        let n: i64 = conn.query_row("SELECT id FROM keep_me LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 42, "跨破坏性迁移（029 DROP api_tokens），非相关数据须完整留存");
+    }
+
+    #[test]
+    fn fresh_db_apply_lands_on_latest() {
+        let db = tmp_db("fresh");
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        let v = apply(&mut conn).unwrap();
+        assert_eq!(v, LATEST, "全新库应直接落到最新版本");
+    }
+}

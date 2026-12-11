@@ -58,6 +58,22 @@ jobs:
           toolchain: "1.98.1"
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
 
+      # sccache 作为二级编译缓存（content-addressed，对跨 target / 清缓存后重建更有效）
+      # 与 Swatinem/rust-cache 并存：rust-cache 保 target 目录，sccache 保编译中间产物，
+      # 两者命中率互补，尤其对 arm64/amd64 双 target 交替构建。
+      - name: 安装 sccache
+        uses: taiki-e/install-action@v2
+        with:
+          tool: sccache
+
+      - name: 缓存 sccache 编译中间产物
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sccache-cache
+          key: sccache-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            sccache-${{ runner.os }}-
+
       # 预编译二进制，比 cargo install 快得多
       - name: 安装 cargo-zigbuild（跨平台 musl 静态编译）
         uses: taiki-e/install-action@v2
@@ -166,6 +182,10 @@ jobs:
         # 用 commit SHA 作构建号，便于从「关于/版本徽标」反查来源。
         env:
           PANEL_BUILD: ${{ github.sha }}
+          # sccache：content-addressed 编译缓存，二级于 Swatinem/rust-cache 的 target-dir 缓存
+          RUSTC_WRAPPER: sccache
+          SCCACHE_DIR: ${{ runner.temp }}/sccache-cache
+          SCCACHE_CACHE_SIZE: "2G"
 
       - name: 生成 SHA256SUMS
         run: ( cd dist && sha256sum panel-linux-*.tar.gz > SHA256SUMS )

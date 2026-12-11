@@ -333,5 +333,23 @@ e2e-mirror:
 mirror-sync:
 	bash deploy/mirror-sync.sh $(if $(VERSION),--version $(VERSION),) $(if $(DEST),--dest $(DEST),) $(if $(RCLONE),--rclone $(RCLONE),) $(if $(PUBLIC_BASE),--public-base $(PUBLIC_BASE),)
 
+# release：本地两架构 musl release 构建，启用 sccache（若装有）作为二级编译缓存。
+# 与 release.yml 同口径：x86_64 + aarch64 unknown-linux-musl，--release，内嵌前端。
+# 产出 target/{x86_64,aarch64}-unknown-linux-musl/release/panel；打包/签名走 ./deploy/build-static.sh。
+# 套用前：export RUSTC_WRAPPER=sccache  SCCACHE_DIR=$HOME/.cache/sccache  （或 make 自行套用下面默认值）
+export RUSTC_WRAPPER ?= sccache
+export SCCACHE_DIR ?= $HOME/.cache/sccache
+release: embed-fresh
+	@command -v cargo-zigbuild >/dev/null 2>&1 || { echo "缺少 cargo-zigbuild：cargo install cargo-zigbuild" >&2; exit 1; }
+	@command -v zig >/dev/null 2>&1 || { echo "缺少 zig：cargo-zigbuild 的 linker 后端，需单独安装" >&2; exit 1; }
+	@command -v "$(RUSTC_WRAPPER)" >/dev/null 2>&1 || { echo "未安装 $(RUSTC_WRAPPER)：cargo install sccache（或 unset RUSTC_WRAPPER 直编）" >&2; exit 1; }
+	# 前端产物须与后端同版本，否则 rust-embed 编译期找不到 dist（或嵌旧产物）
+	cd ../forkpanel-frontend && pnpm build && cd ../forkpanel-backend
+	rm -rf web/dist && mkdir -p web/dist && cp -a ../forkpanel-frontend/dist/. web/dist/ && touch crates/panel-cli/src/embed.rs
+	cargo zigbuild --release --target x86_64-unknown-linux-musl
+	cargo zigbuild --release --target aarch64-unknown-linux-musl
+	@echo "release 产出：target/x86_64-unknown-linux-musl/release/panel  target/aarch64-unknown-linux-musl/release/panel"
+	@echo "打包/签名：./deploy/build-static.sh <版本> [签名私钥]"
+
 test:
 	cargo test --workspace

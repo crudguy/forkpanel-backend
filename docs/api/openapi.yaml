@@ -436,13 +436,20 @@ components:
     MemSample:
       type: object
       properties:
-        total_kib:     { type: integer }
-        used_kib:      { type: integer }
-        available_kib: { type: integer }
-        buffers_kib:   { type: integer }
-        cached_kib:    { type: integer }
-        swap_total_kib:{ type: integer }
-        swap_used_kib: { type: integer }
+        total_kib:
+          type: integer
+        used_kib:
+          type: integer
+        available_kib:
+          type: integer
+        buffers_kib:
+          type: integer
+        cached_kib:
+          type: integer
+        swap_total_kib:
+          type: integer
+        swap_used_kib:
+          type: integer
     DiskSample:
       type: object
       properties:
