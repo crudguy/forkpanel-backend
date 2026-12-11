@@ -494,9 +494,9 @@ pub struct UpgradeReq {
     pub version: Option<String>,
 }
 
-/// 触发 Web 升级（**默认关闭**）。
+/// 触发 Web 升级（**默认开启**，可显式关闭）。
 ///
-/// 三道门：`[danger] allow_web_upgrade` + owner + `systemd-run` 可用。
+/// 三道门：`[danger] disable_web_upgrade`（默认未关） + owner + `systemd-run` 可用。
 ///
 /// 为什么必须 `systemd-run`：升级会重启面板。直接 spawn 的子进程留在当前 service
 /// 的 cgroup 里，systemd 重启时会把它一起杀掉，升级半途而废（二进制已替换、
@@ -514,9 +514,9 @@ pub async fn upgrade(
     if s.role != "owner" {
         return Err(ApiError::new(10003, StatusCode::FORBIDDEN, "仅 owner 可执行升级"));
     }
-    if !state.allow_web_upgrade {
+    if state.disable_web_upgrade {
         return Err(ApiError::unsupported(
-            "Web 升级未开启：在 config.toml 设 [danger] allow_web_upgrade = true 并重启（命令行 sudo panel upgrade 不受限）",
+            "Web 升级已被管理员关闭：config.toml 中 [danger] disable_web_upgrade = true（命令行 sudo panel upgrade 不受限）",
         ));
     }
     if !panel_os::Bin::SystemdRun.available() {

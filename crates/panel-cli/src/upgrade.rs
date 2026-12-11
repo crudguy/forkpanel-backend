@@ -159,6 +159,71 @@ async fn restart_panel() {
     .await;
 }
 
+/// 判断一段 `/proc/self/cgroup` 是否表明本进程跑在 `panel.service` 的 cgroup 里。
+///
+/// 面板内嵌终端的 PTY 是面板进程 fork 出来的（`panel-os::cmd::spawn_pty`），继承面板
+/// unit 的 cgroup 与 `ProtectSystem=strict` / `ReadWritePaths`：既写不了 `/usr/local/bin/panel`，
+/// `systemctl restart panel` 又会连同这个 cgroup 里的 shell 一起杀掉。两条路都走不通，
+/// 必须先委托给独立单元。
+///
+/// 纯函数（吃字符串而非自己读文件）才能钉住判据：cgroup v1 形如
+/// `1:name=systemd:/system.slice/panel.service`，v2 形如 `0::/system.slice/panel.service`。
+/// 委托出去的瞬时单元叫 `panel-upgrade-cli`，段名不等于 `panel.service`，不会递归委托。
+pub(crate) fn inside_panel_unit(cgroup: &str) -> bool {
+    cgroup.lines().any(|line| {
+        let path = line.splitn(3, ':').nth(2).unwrap_or("");
+        path.split('/').any(|seg| seg == "panel.service")
+    })
+}
+
+/// 从面板终端内发起的升级：委托给独立 cgroup 的瞬时单元真正执行。
+///
+/// 与 Web 升级（`system.rs::upgrade`）同一逃生机制，但用独立单元名，避免两端同时
+/// 触发时撞同一个 `--unit`。`PANEL_UPGRADE_NO_DETACH` 是防递归的第二道闸——即便
+/// 将来 systemd 单元命名变了，子单元也不会再次委托。
+async fn detach_via_systemd(opts: &Opts) -> Result<()> {
+    if !panel_os::Bin::SystemdRun.available() {
+        return Err(PanelError::Unsupported(
+            "面板终端内的升级需要 systemd-run 脱离面板沙箱；当前环境不可用，请在 SSH 里执行 sudo panel upgrade",
+        ));
+    }
+    let bin = panel_os::paths::panel_bin_install_path();
+    let mut args: Vec<String> = vec![
+        "--unit=panel-upgrade-cli".into(),
+        "--collect".into(),
+        "--description=ForkPanel upgrade (from panel terminal)".into(),
+        "--setenv=PANEL_UPGRADE_NO_DETACH=1".into(),
+        bin.display().to_string(),
+        "upgrade".into(),
+    ];
+    if let Some(v) = &opts.version {
+        args.push("--version".into());
+        args.push(v.clone());
+    }
+    if let Some(b) = &opts.base_url {
+        args.push("--base-url".into());
+        args.push(b.clone());
+    }
+    if let Some(p) = &opts.pubkey {
+        args.push("--pubkey-file".into());
+        args.push(p.display().to_string());
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = cmd_run(
+        panel_os::Bin::SystemdRun,
+        &refs,
+        CmdOpt { timeout: Duration::from_secs(15), ..Default::default() },
+    )
+    .await?;
+    if out.code != Some(0) {
+        return Err(cmd_err("systemd-run(upgrade)", &out));
+    }
+    println!("==> 升级已交给独立单元 panel-upgrade-cli（脱离面板沙箱）执行");
+    println!("    查看进度：journalctl -u panel-upgrade-cli -f");
+    println!("    完成后页面会自动刷新，无需重新登录");
+    Ok(())
+}
+
 /// 升级失败的**结果**文案：必须如实区分回滚是否成功。
 ///
 /// 抽成纯函数才能被单测钉住（与 `security.rs::sshd_validate_failure_detail`
@@ -177,6 +242,15 @@ pub(crate) fn upgrade_failure_detail(
 }
 
 async fn run_async(opts: Opts) -> Result<()> {
+    // ── 面板内嵌终端：先脱 cgroup 再干活 ──
+    // --check / --dry-run 只走网络与 data_dir（可写），不需要脱离；真升级才必须委托。
+    // 这一步排在 root 门之后由 cmd/system.rs 保证（那里已先 require_root）。
+    let no_detach = std::env::var_os("PANEL_UPGRADE_NO_DETACH").is_some();
+    let cgroup = panel_os::cmd::current_cgroup();
+    if !opts.check && !opts.dry_run && !no_detach && inside_panel_unit(&cgroup) {
+        return detach_via_systemd(&opts).await;
+    }
+
     let current = env!("CARGO_PKG_VERSION");
     let arch = panel_os::release::arch_slug()
         .ok_or(PanelError::Unsupported("upgrade: 当前架构没有官方发行包"))?;
@@ -400,6 +474,50 @@ mod tests {
         assert!(
             !code.contains("已回滚：") && !code.contains("已回滚旧版本"),
             "结果文案不得再写死「已回滚」"
+        );
+    }
+
+    /// cgroup 判据必须认 v1/v2 两种挂载格式，且不能把委托单元自身认成面板单元
+    /// （否则 systemd-run 跑起来的子升级会再次委托，无限套娃）。
+    #[test]
+    fn inside_panel_unit_recognizes_both_cgroup_layouts() {
+        assert!(inside_panel_unit("0::/system.slice/panel.service\n"));
+        assert!(inside_panel_unit(
+            "1:name=systemd:/system.slice/panel.service\n0::/\n"));
+        assert!(!inside_panel_unit("0::/system.slice/panel-upgrade-cli.service\n"));
+        assert!(!inside_panel_unit("0::/user.slice/user-0.slice/session-3.scope\n"));
+        assert!(!inside_panel_unit(""));
+    }
+
+    /// 判据写对了却没接进真升级路径 = 假控制。本守卫读的是生产源码，剔除测试与注释。
+    #[test]
+    fn detach_is_wired_before_real_upgrade() {
+        let src = include_str!("upgrade.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let code: String = code
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            code.matches("inside_panel_unit(&cgroup)").count(),
+            1,
+            "生产路径必须恰好调用一次 cgroup 判据"
+        );
+        assert!(
+            code.contains("return detach_via_systemd(&opts).await"),
+            "判据命中后必须真的委托，不能只打个日志继续原地升级"
+        );
+        assert!(
+            code.contains("--unit=panel-upgrade-cli")
+                && code.contains("PANEL_UPGRADE_NO_DETACH"),
+            "委托必须用独立单元并带防递归标记"
+        );
+        let at_detach = code.find("return detach_via_systemd(&opts).await").unwrap();
+        let at_check = code.find("if opts.check {").unwrap();
+        assert!(
+            at_detach < at_check,
+            "委托判定必须排在 --check 分支之前，否则 check 会误委托（或漏委托真升级）"
         );
     }
 }

@@ -981,10 +981,14 @@ sudo panel upgrade
 sudo panel uninstall
 ```
 
-> **Web 端「执行升级」默认关闭**：升级会替换 root 二进制并重启，只有 owner 才看得到按钮。
-> 启用方式：`config.toml` 加 `[danger] allow_web_upgrade = true` 并重启面板；之后仍需
-> owner + 输入确认词 `UPGRADE`。命令行 `panel upgrade` 不受此开关影响，也是网络中断时
-> 唯一可靠的恢复路径——所以**不要**因为开了 Web 升级就关掉 SSH。
+> **Web 端「执行升级」默认开启**：右上角版本号与设置页「面板维护」都能触发。升级会替换
+> root 二进制并重启，仅 owner 看得到按钮，且必须输入确认词 `UPGRADE`；执行体由
+> `systemd-run --unit=panel-upgrade` 在独立 cgroup 里跑，签名验签失败或判活失败会自动回滚。
+> 不希望暴露 Web 入口时，在 `config.toml` 显式写 `[danger] disable_web_upgrade = true` 并重启面板。
+> 老配置里的 `allow_web_upgrade = false` 是**已废弃**字段（由老模板写入），装上新版后不再生效；
+> 这样存量实例无需手改配置就能用上 Web 升级。启动时若仍读到该旧值会打印一行迁移提示。
+> 命令行 `panel upgrade` 不受此开关影响——包括面板内嵌终端（会自动委托给独立单元执行），
+> 也是网络中断时唯一可靠的恢复路径，所以**不要**因为有了 Web 升级就关掉 SSH。
 
 卸载保留 `/var/lib/forkpanel`、`/etc/forkpanel`、`/var/log/forkpanel`（含账号与数据），确认后自行删除。
 源码树里的 `deploy/uninstall.sh` 是同一实现的薄包装（有二进制时直接 `exec panel uninstall`），仅供习惯相对路径的人使用。

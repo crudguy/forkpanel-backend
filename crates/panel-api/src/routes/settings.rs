@@ -254,15 +254,15 @@ pub async fn get(
             "service_active": service_active,
             "service_enabled": service_enabled,
             "can_restart": s.role == "owner",
-            // Web 升级三道门：owner + [danger] allow_web_upgrade + systemd-run 可用。
-            // 默认关闭；不满足时给出**具体**原因，UI 显示说明而不是一个点了 501 的按钮。
+            // Web 升级三道门：owner + [danger] disable_web_upgrade + systemd-run 可用。
+            // 默认开启；不满足时给出**具体**原因，UI 显示说明而不是一个点了 501 的按钮。
             "can_upgrade": s.role == "owner"
-                && state.allow_web_upgrade
+                && !state.disable_web_upgrade
                 && panel_os::Bin::SystemdRun.available(),
             "upgrade_blocked_reason": if s.role != "owner" {
                 Some("仅 owner 可执行升级")
-            } else if !state.allow_web_upgrade {
-                Some("Web 升级未开启（config.toml [danger] allow_web_upgrade）")
+            } else if state.disable_web_upgrade {
+                Some("Web 升级已被管理员关闭（config.toml [danger] disable_web_upgrade）")
             } else if !panel_os::Bin::SystemdRun.available() {
                 Some("缺少 systemd-run，无法脱离当前进程执行")
             } else {

@@ -142,17 +142,32 @@ pub struct Metrics {
     pub scrape_token: Option<String>,
 }
 
-/// 高危操作开关。**默认全部关闭**：这些操作会动到面板自身或 root 产物，
-/// 必须由部署者在 config.toml 里显式打开，而不是靠 UI 上一个按钮。
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+/// 高危操作开关。
+///
+/// Web 升级自 2026-12-11 起**默认开启**：owner 专属 + 确认词 + systemd-run 脱离
+/// cgroup + 签名验签 + 失败回滚，风险已被这几道门兜住。旧配置里由老模板写死的
+/// `allow_web_upgrade = false` 是存量实例升级入口常年灰掉的根源——若继续认它，
+/// 即使装上新版二进制也仍然不能用，等于"改了默认值但用户侧没变"。故旧字段降级为
+/// **仅兼容解析、不再参与判定**；要收回 Web 入口请写新的 `disable_web_upgrade = true`。
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Danger {
-    /// 允许 Web 端触发 `panel upgrade`（默认 false）。
-    ///
-    /// 打开后设置页才出现「执行升级」按钮，`POST /system/upgrade` 才受理。
-    /// 升级会替换 `/usr/local/bin/panel` 并重启服务；失败由 CLI 回滚旧二进制。
+    /// 旧开关，已废弃。保留字段只为让存量 `config.toml` 不因 `deny_unknown_fields`
+    /// 启动失败；取值被忽略（启动时若仍为 false 会打印迁移提示）。
     #[serde(default)]
     pub allow_web_upgrade: bool,
+    /// 显式关闭 Web 升级入口；默认 false（即允许）。
+    ///
+    /// 置 true 后设置页隐藏「执行升级」按钮，`POST /system/upgrade` 返回 10009；
+    /// 命令行 `panel upgrade` 不受影响。
+    #[serde(default)]
+    pub disable_web_upgrade: bool,
+}
+
+impl Default for Danger {
+    fn default() -> Self {
+        Self { allow_web_upgrade: true, disable_web_upgrade: false }
+    }
 }
 
 /// 展示性事实段（目前只有公网出口 IP）。**兼容保留**：本字段源于早期版本
@@ -485,10 +500,10 @@ retention_days = 90
 max_rows = 50000
 
 [danger]
-# Web 端「执行升级」开关（默认 false）。打开前请确认你能通过 SSH / 控制台恢复：
-# 升级会替换 /usr/local/bin/panel 并重启；失败时 CLI 会自动回滚，但网络中断仍可能
-# 让你暂时失联。命令行升级（sudo panel upgrade）不受此开关影响。
-allow_web_upgrade = false
+# Web 端「执行升级」默认开启：仅 owner 可见按钮且需输入确认词，升级由独立 systemd
+# 单元执行，失败自动回滚。要收回 Web 入口就写 disable_web_upgrade = true 并重启面板。
+# （allow_web_upgrade 是已废弃的旧开关，写了也不再生效。）
+disable_web_upgrade = false
 
 # [info]（兼容旧配置，勿新增写入）
 # 公网出口 IP 现由 `panel init` / 设置页「核准 IP」写入数据目录的
@@ -757,14 +772,24 @@ session_absolute = "2h"
     }
 
     #[test]
-    fn web_upgrade_is_disabled_by_default_and_documented() {
-        assert!(!Config::default().danger.allow_web_upgrade, "Web 升级必须默认关闭");
+    fn web_upgrade_is_enabled_by_default_and_can_be_disabled() {
+        assert!(!Config::default().danger.disable_web_upgrade, "Web 升级必须默认开启");
         let t = template(
             std::path::Path::new("/etc/forkpanel"),
             std::path::Path::new("/var/lib/forkpanel"),
             std::path::Path::new("/var/www"),
         );
-        assert!(t.contains("allow_web_upgrade = false"), "模板必须显式写 false 并带说明");
+        assert!(t.contains("disable_web_upgrade = false"), "模板必须显式写 false 并带说明");
+
+        // 存量配置里老模板写死的 allow_web_upgrade=false 必须不再挡住升级入口：
+        // 否则装上新版二进制后用户点按钮仍然是"未开启"，等于改动没发生。
+        let legacy: Config = toml::from_str("[danger]\nallow_web_upgrade = false\n")
+            .expect("老配置必须可解析");
+        assert!(!legacy.danger.disable_web_upgrade, "老开关为 false 不得再关掉 Web 升级");
+
+        let off: Config = toml::from_str("[danger]\ndisable_web_upgrade = true\n")
+            .expect("新关闭开关必须可解析");
+        assert!(off.danger.disable_web_upgrade, "新开关 true 必须能关掉 Web 升级");
     }
 
     /// 读配置失败必须按**真实 io 原因**分类：父目录无权限 → PermissionDenied，

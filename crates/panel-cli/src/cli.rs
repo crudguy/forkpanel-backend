@@ -5,6 +5,7 @@
 //! 必须翻过 serve/交互菜单/子命令分派几百行。拆开后：
 //!   - cli.rs：只管"接受什么参数"（clap 声明），与逻辑无关；
 //!   - main.rs：只管 `main`、`run` 分派、启动装配、交互菜单。
+//!
 //! `cmd/*` 子模块继续用 `use crate::Cli`（main.rs 做 `pub use cli::Cli`）。
 
 use clap::{Parser, Subcommand};

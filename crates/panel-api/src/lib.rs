@@ -120,10 +120,10 @@ pub struct AppState {
     /// （此前只增不减，一年堆 365 份）。备份页系统卡片只读展示——页面写死
     /// 「保留 7 份」会在用户改成 3 份时变成谎言。
     pub backup_keep: i64,
-    /// 允许 Web 端触发 `panel upgrade`（config.toml `[danger] allow_web_upgrade`）。
-    /// **默认 false**：升级会替换 root 二进制并重启，属最高危操作；只有显式打开
-    /// 才出现按钮、端点才受理。命令行升级（`sudo panel upgrade`）不受此开关影响。
-    pub allow_web_upgrade: bool,
+    /// 是否**关闭** Web 端 `panel upgrade`（config.toml `[danger] disable_web_upgrade`）。
+    /// 默认 false（即允许）：owner 专属 + 确认词 + 独立单元 + 验签回滚已兜住风险。
+    /// 老字段 `allow_web_upgrade` 已废弃，不再参与判定。命令行升级不受影响。
+    pub disable_web_upgrade: bool,
     /// 公网出口 IP（来自 data_dir 独立状态文件，`panel init` 探测一次写入；
     /// Web 端「核准 IP」运行期可刷新）。**纯展示**：不参与任何运行时决策。
     /// RwLock：核准后 GET / overview 立即读新值，无需重启。
@@ -184,7 +184,7 @@ impl AppState {
                session_idle: std::time::Duration, session_absolute: std::time::Duration,
                audit_retention_days: u32, audit_max_rows: u64,
                localhost_only: bool, daily_backup: bool, db_synchronous: String,
-               backup_keep: i64, allow_web_upgrade: bool, public_ip: Option<String>,
+               backup_keep: i64, disable_web_upgrade: bool, public_ip: Option<String>,
                write_public_ip: WritePublicIpFn,
                alert: Option<Arc<crate::alert::AlertSink>>) -> Self {
         let capabilities = os.capabilities();
@@ -199,7 +199,7 @@ impl AppState {
             os, db, pool, tasks, metrics, tier, capabilities, cpu_cores,
             session_idle, session_absolute,
             audit_retention_days, audit_max_rows, localhost_only, daily_backup, db_synchronous,
-            backup_keep, allow_web_upgrade,
+            backup_keep, disable_web_upgrade,
             public_ip: tokio::sync::RwLock::new(public_ip), write_public_ip,
             sessions: Arc::new(crate::auth::SessionCache::new_with_db(
                 session_idle,

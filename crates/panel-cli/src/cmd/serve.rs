@@ -39,6 +39,14 @@ pub(crate) fn run(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
     // 配置项假控制闸门：`[server] tls` 无实现，配了必须拒绝启动而不是静默明文。
     // 放在任何副作用（建库 / 起调度器 / bind）之前——失败时机器状态零改动。
     cfg.validate_implemented()?;
+    // 旧开关被忽略时必须出声：用户配置里明明写着 false，升级入口却还能用，
+    // 不说清会让人以为面板没读配置。仅对存量 false 打印，新模板不再写该字段。
+    if !cfg.danger.allow_web_upgrade {
+        eprintln!(
+            "[panel] config.toml [danger] allow_web_upgrade 已废弃并被忽略（Web 升级现默认开启）；\
+             如需关闭请写 disable_web_upgrade = true"
+        );
+    }
     let layout = build_layout(&os, Some(&cfg));
     // 单实例锁必须在**任何副作用之前**（含 migrate / 起调度器）：第二个进程
     // 会在这一步被硬拒，而不是等到两个进程各自跑 DDL 才报 table already exists。
@@ -203,7 +211,7 @@ pub(crate) fn run(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
             os.clone(), writer.clone(), pool, tasks.clone(), metrics.clone(), tier,
             master_key, read_only, max_login_attempts, session_idle, session_absolute,
             audit_retention_days, audit_max_rows, localhost_only, daily_backup,
-            db_synchronous, backup_keep, cfg.danger.allow_web_upgrade, initial_public_ip, write_public_ip, alert.clone())
+            db_synchronous, backup_keep, cfg.danger.disable_web_upgrade, initial_public_ip, write_public_ip, alert.clone())
             .with_auto_ban_jail(auto_ban_jail)
             // 手动封禁不依赖自动封禁开关：开关关着也能从日志页封 IP，
             // 但用同一个 jail 名配置，避免两处各写一份产生歧义。

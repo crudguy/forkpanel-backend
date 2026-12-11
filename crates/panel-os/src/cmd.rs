@@ -41,6 +41,15 @@ pub(crate) fn is_executable_file(p: &Path) -> bool {
     p.is_file()
 }
 
+/// 当前进程所在 cgroup 的原始内容（跨平台入口）。
+///
+/// 只有 Linux 才有 `/proc/self/cgroup`；其他环境返回空串，调用方据此判定
+/// "不在面板单元内"，不会误触发委托逻辑。放在 OS 抽象层是因为 procfs 路径
+/// 属于平台知识，业务层（CLI upgrade）直接写会被分层守卫判红。
+pub fn current_cgroup() -> String {
+    std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default()
+}
+
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, BufReader},
     process::Command,
