@@ -1,27 +1,41 @@
 #!/usr/bin/env python3
-"""首启引导窗口的「脚本前置检查 + nginx 层 deny」双保险源码守卫（上线阻断项 P0）。
+"""首启注册窗口（公网暴露 + 一次性初始化码）的源码级守卫。
 
-背景：官方安装不建 owner，首个 owner 走 Web 首启向导；而 bootstrap-token 端点
-只校验 TCP peer 是否 loopback。官方公网暴露脚本从 127.0.0.1 反代 ⇒ 到达面板的
-peer 恒为回环，公网请求会被当成「本机可信」。若先开反代再首启，白名单网段内
-任何人都能取到一次性令牌并抢注 owner（面板以 root 运行，内置终端等价 root shell）。
+## 这套模型是什么
 
-两层防护缺一不可，且行为 E2E 只在 userns 里手工跑（不进 make check），故必须
-用源码级守卫钉住接线：
-  ① expose-public.sh 在写任何配置前探测 /api/v1/auth/status，且 fail-closed；
-  ② 生成的 nginx 配置对 /api/v1/auth/bootstrap* 加 deny all（不依赖运行时状态）。
+安装完默认把首启注册页放到公网（`panel expose --public`：面板直绑 0.0.0.0 +
+面板端口）。注册端点本身是匿名的，唯一门禁是 serve 生成的一次性初始化码：
 
-恒绿纪律：先断言提取块非空再判内容；剔注释；判据指向被检查的那份文件；
-E2E 与文档的对应场景也在判据内，删掉任一环都判红。
+  · 码 = 128-bit hex，写在 `<data_dir>/bootstrap.token`（0600、root-only）；
+  · 只在服务器终端 / 安装输出里出现，30 分钟有效；
+  · 创建 owner 成功即消费并删文件；错码不消耗（128-bit 枚举不可行）。
+
+## 为什么需要源码守卫
+
+这条链路的失效方式都是「静默」的：
+  ① 有人把「取码端点必须回环」删掉 —— 公网任何人能读到码并抢注 root 面板；
+  ② nginx 模板从「精确封 bootstrap-token」退回「前缀封 bootstrap」——
+     未初始化时公网首启页永远建不了号（而且是 403，不是报错）；
+  ③ 有人把「先验码、后哈希」的顺序调回来 —— 匿名端点成了 argon2 放大器；
+  ④ 有效期在两处各写一遍（30 分钟）后漂移 —— 运维按文档等 30 分钟，窗口早关了。
+
+行为测试（Rust）覆盖 ②③④ 的语义；本守卫钉住**接线**与跨文件一致性，
+以及脚本/nginx 这类不进 Rust 测试的部分。
 
 用法：python3 ci/check_expose_bootstrap.py [仓库根目录]
 """
+import re
 import sys
 from pathlib import Path
 
 ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
+
 EXPOSE = "deploy/expose-public.sh"
+INSTALL = "deploy/install.sh"
 E2E = "ci/e2e-expose-public.sh"
+AUTH = "crates/panel-api/src/auth.rs"
+ROUTES = "crates/panel-api/src/routes/auth.rs"
+SERVE = "crates/panel-cli/src/cmd/serve.rs"
 DOC = "docs/deployment.md"
 
 fail = 0
@@ -57,67 +71,160 @@ def between(text, start, end):
     return text[i:j] if j >= 0 else ""
 
 
-s = read(EXPOSE)
-e = read(E2E)
-d = read(DOC)
+def fn_body(src, signature, next_marker):
+    i = src.find(signature)
+    if i < 0:
+        return ""
+    j = src.find(next_marker, i + len(signature))
+    return src[i:j] if j >= 0 else src[i:]
+
+
+MAKE = "Makefile"
+E2E_IP = "ci/e2e-expose-public-ip.sh"
+files = {rel: read(rel) for rel in (EXPOSE, INSTALL, E2E, AUTH, ROUTES, SERVE, DOC, MAKE, E2E_IP)}
 if fail:
     print("✗ check_expose_bootstrap：前提不成立")
     sys.exit(1)
 
-print("== [1] 探测块存在且非空（结构精确包裹，防「整份文件搜关键词」恒绿） ==")
-blk = between(s, "# ── ②' 首启初始化状态", "# ── ③ 证书")
+exp = files[EXPOSE]
+exp_code = strip_comments(exp)
+inst = files[INSTALL]
+e2e = files[E2E]
+auth = strip_comments(files[AUTH])
+routes = strip_comments(files[ROUTES])
+serve = strip_comments(files[SERVE])
+doc = files[DOC]
+
+print("== [1] 反代脚本：不再用「必须先初始化」当硬门，且说清新模型 ==")
+if 'needs_bootstrap":false' not in exp_code and "拒绝开放公网反代" not in exp_code:
+    ok("旧的「探测 needs_bootstrap=false 否则 die」已移除（未初始化也能开放注册页）")
+else:
+    bad("反代脚本仍保留「必须先初始化」硬门——新模型下首启页会永远打不开")
+if "未初始化时注册需要" in exp and "/api/v1/auth/bootstrap-token" in exp:
+    ok("脚本文案写明：未初始化也能开放，注册靠服务器终端里的一次性码")
+else:
+    bad("脚本没有把「未初始化也能开放 + 码在终端」说清楚，运维会以为必须先建号")
+
+print("== [2] nginx 模板：精确 deny 取码端点，不得连带封注册端点 ==")
+i = exp.find("    location = /api/v1/auth/bootstrap-token {")
+j = exp.find("    }", i) if i >= 0 else -1
+blk = exp[i:j] if i >= 0 and j >= 0 else ""
 if blk.strip():
-    code = strip_comments(blk)
-    ok("能提取「首启状态探测」到「证书」之间的独立代码块")
+    ok("能提取「取码端点」的精确 location 块（不是整份文件搜关键词）")
 else:
-    code = ""
-    bad("提取不到首启状态探测块（被删/被改名/标记行变了都会让判据塌成空）")
+    bad("提取不到 `location = /api/v1/auth/bootstrap-token` 块（被改名/退回前缀匹配都会塌成空）")
+if "deny all;" in strip_comments(blk):
+    ok("取码端点块内确有 deny all（公网读不到码）")
+else:
+    bad("取码端点块内没有 deny all（白名单内可读码抢注 root 面板）")
+if exp_code.count("location = /api/v1/auth/bootstrap-token") == 1:
+    ok("精确 location 恰好 1 处")
+else:
+    bad("精确 location 不是恰好 1 处（重复/缺失都会让判据失真）")
+if "location ^~ /api/v1/auth/bootstrap" not in exp_code:
+    ok("没有退回前缀 `^~ /api/v1/auth/bootstrap`（那会把注册端点一起封死）")
+else:
+    bad("出现了前缀 `^~ /api/v1/auth/bootstrap`：注册端点被连带封死，公网首启页建不了号")
 
-print("== [2] 探测必须打真实状态端点，且判据不可信时 fail-closed ==")
-if code.count("/api/v1/auth/status") >= 1 and "need_cmd curl" in code:
-    ok("块内向 /api/v1/auth/status 发 curl 且显式要求 curl 存在")
+print("== [3] 后端接线：取码端点回环硬拒；注册必须消费一次性码并删文件 ==")
+btok = fn_body(routes, "pub async fn bootstrap_token(", "\nfn is_loopback(")
+if btok and "is_loopback" in btok and "forbidden(" in btok:
+    ok("bootstrap_token 在非回环分支返回 403（公网拿不到码）")
 else:
-    bad("块内缺少对 /api/v1/auth/status 的 curl 探测或 need_cmd curl")
-if 'case "$STATUS_COMPACT" in' in code and 'needs_bootstrap":false' in code and "*) die" in code:
-    ok("只有拿到明确的 needs_bootstrap:false 才放行，其余一律 die")
-else:
-    bad("缺少 case 判据或 *) die 兜底（放行未初始化 = 抢注 root 面板）")
+    bad("bootstrap_token 缺少回环判定 / 403（远程可读到一次性码）")
 
-print("== [3] nginx 模板必须封死两条引导端点（块内判据） ==")
-i = s.find("    location ^~ /api/v1/auth/bootstrap {")
-j = s.find("    }", i) if i >= 0 else -1
-nginx_blk = s[i:j] if i >= 0 and j >= 0 else ""
-if nginx_blk.strip():
-    ng_code = strip_comments(nginx_blk)
-    ok("能提取引导端点 location 块")
+boot = fn_body(routes, "pub async fn bootstrap(", "\nfn client_ip(")
+if not boot:
+    bad("提取不到 bootstrap 注册处理函数")
 else:
-    ng_code = ""
-    bad("提取不到引导端点 location 块")
-if "deny all;" in ng_code:
-    ok("引导端点块内确有 deny all（不是命中 server 级白名单那条）")
-else:
-    bad("引导端点块内没有 deny all")
+    for needle, desc in [
+        ("bootstrap.peek_valid(", "先做码预检（不消费）"),
+        ("take_if_valid(", "真正消费一次性码"),
+        ("clear_bootstrap_token_file(", "成功后删除 root-only 明文文件"),
+    ]:
+        if needle in boot:
+            ok(f"注册处理函数包含：{desc}")
+        else:
+            bad(f"注册处理函数缺少：{desc}")
+    peek = boot.find("bootstrap.peek_valid(")
+    hash_i = boot.find("hash_password(")
+    if peek >= 0 and hash_i >= 0 and peek < hash_i:
+        ok("码预检在 argon2 之前（匿名端点不会变成哈希放大器）")
+    else:
+        bad("码预检没有排在 argon2 之前（错码请求可逼出一次 19MiB argon2）")
 
-print("== [4] E2E 必须有能区分两种实现的负向场景 ==")
+print("== [4] 有效期唯一事实源：30 分钟（代码/服务/安装文案不得各写一份） ==")
+if "pub const BOOTSTRAP_TTL: Duration = Duration::from_secs(30 * 60)" in auth:
+    ok("panel-api 定义了唯一常量 BOOTSTRAP_TTL = 30 分钟")
+else:
+    bad("找不到 BOOTSTRAP_TTL=30*60 的定义（有效期没有唯一事实源）")
+if "panel_api::auth::BOOTSTRAP_TTL" in serve and "from_secs(30 * 60)" not in serve:
+    ok("serve 引用常量，未在本地另写 30*60")
+else:
+    bad("serve 没引用 BOOTSTRAP_TTL（或又写死了一份 30*60，迟早漂移）")
+if "30 分钟" in inst:
+    ok("安装收尾文案写明 30 分钟有效")
+else:
+    bad("安装输出没有写有效期，用户不知道码什么时候失效")
+
+print("== [5] 安装：默认公网暴露 + 从 root-only 文件读码 ==")
 for needle, desc in [
-    ('"needs_bootstrap":true', "未初始化必须拒绝"),
-    ("CURL_FAIL=1", "状态探测失败必须拒绝"),
-    ("boot_block", "块级断言（不能只搜整份文件的 deny all）"),
-    ("引导端点块内必须 deny all", "nginx 块内 deny 断言"),
+    ("expose --public --yes", "安装时默认执行公网 IP 暴露"),
+    ("PANEL_PUBLIC", "提供关闭开关（PANEL_PUBLIC=0）"),
+    ("bootstrap.token", "从 root-only 文件读取一次性码"),
+    ("创建 owner 后立即失效", "明说码用后即焚"),
 ]:
-    if needle in e:
+    if needle in inst:
+        ok(f"install.sh 包含：{desc}")
+    else:
+        bad(f"install.sh 缺少：{desc}（{needle}）")
+if "http://$PUBLIC_IP:$PORT" in inst or "PUBLIC_URL" in inst:
+    ok("安装输出给出可直接打开的公网地址")
+else:
+    bad("安装输出没有公网地址，用户还得自己拼 IP:端口")
+
+print("== [6] 脚本 E2E 必须能区分新旧两种实现 ==")
+for needle, desc in [
+    ('"needs_bootstrap":true', "未初始化场景"),
+    ("未初始化也放行", "未初始化必须放行（旧实现是拒绝）"),
+    ("location = /api/v1/auth/bootstrap-token", "精确取码端点块"),
+    ("注册端点不得被封", "注册端点不得被 nginx 连带拒绝"),
+]:
+    if needle in e2e:
         ok(f"E2E 含场景：{desc}")
     else:
         bad(f"E2E 缺少场景：{desc}（{needle}）")
 
-print("== [5] 部署文档同步（手写 nginx 示例同样要带 deny） ==")
-if "needs_bootstrap=false" in d and "location ^~ /api/v1/auth/bootstrap" in d:
-    ok("deployment.md 写明前置条件与手写示例的 deny 块")
-else:
-    bad("deployment.md 缺前置条件或手写示例的 deny 块，运维照抄会漏")
+print("== [7] 公网 IP 暴露的零 root E2E 存在且真的接线 ==")
+e2e_ip = files[E2E_IP]
+make = files[MAKE]
+for needle, desc in [
+    ("e2e-expose-public-ip.sh", "Makefile 里有执行入口"),
+    ("--public --yes", "正常路径真的执行 --public"),
+    ("缺 --yes 被拒", "无 --yes 必须拒绝"),
+    ("与域名反代参数混用", "与域名模式互斥"),
+    ("[server.tls]", "自签 HTTPS 必须写 TLS 表"),
+    ("--uninstall", "撤销分支"),
+]:
+    where = make if needle == "e2e-expose-public-ip.sh" else e2e_ip
+    if needle in where:
+        ok(f"公网 IP E2E 包含：{desc}")
+    else:
+        bad(f"公网 IP E2E 缺少：{desc}（{needle}）")
+
+print("== [8] 部署文档同步 ==")
+for needle, desc in [
+    ("--public", "公网 IP + 端口入口"),
+    ("bootstrap-token", "取码端点的 nginx 约束"),
+    ("一次性初始化码", "首启注册的凭据模型"),
+]:
+    if needle in doc:
+        ok(f"deployment.md 写明：{desc}")
+    else:
+        bad(f"deployment.md 缺少：{desc}（{needle}）")
 
 if fail:
-    print("✗ check_expose_bootstrap：首启窗口双保险接线未通过")
+    print("✗ check_expose_bootstrap：首启注册窗口接线未通过")
     sys.exit(1)
-print("PASS：首启引导窗口的脚本前置检查与 nginx deny 均已接线")
+print("PASS：公网首启注册 = 一次性码 + 取码端点回环硬拒 + nginx 精确封禁")
 sys.exit(0)

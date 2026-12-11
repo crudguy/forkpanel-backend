@@ -288,18 +288,19 @@ impl Config {
 
     /// 启动前校验：拒绝「配置了但本构建未实现」的项 —— **配置项假控制**。
     ///
-    /// 目前只有 `[server] tls`：字段存在、旧模板还宣传过"`--features tls` 构建即可"，
-    /// 但**代码里读 `tls` 的地方为零**（`axum_server`/`RustlsConfig`/`TlsAcceptor` 全仓
-    /// 无引用），serve 永远是明文 `axum::serve`。配置了却静默忽略 = 让用户以为有
-    /// HTTPS、实际同端口明文——比不提供 TLS 危险得多（凭据会明文过网）。
-    /// 故宁可拒绝启动，也不留一个"看起来生效"的假开关。
+    /// `[server].tls` 现在是**真实接线**（serve 走 `tls_serve::serve_tls` 分支），
+    /// 故不再拒绝；但证书/私钥是路径而不是内容，这里只做「路径非空」的早期体检，
+    /// 真正的解析与握手交给 `tls_serve::load_server_config`（读不到即启动失败，
+    /// 不会静默回退明文）。历史上它曾是纯占位字段（`bc4b7ac` 直接拒绝启动）；
+    /// 接线后如果谁再把 serve 的 TLS 分支删掉，守卫测试会红。
     pub fn validate_implemented(&self) -> Result<()> {
-        if self.server.tls.is_some() {
-            return Err(PanelError::Unsupported(
-                "config [server].tls 不被支持：本构建无任何 TLS 实现，serve 只提供 http。\
-                 配置它会被静默忽略＝让你以为有 HTTPS、实际是明文。\
-                 请在前置反向代理（nginx / caddy）终结 TLS 后转发到本面板，或删除该段。",
-            ));
+        if let Some(tls) = &self.server.tls {
+            if tls.cert.as_os_str().is_empty() || tls.key.as_os_str().is_empty() {
+                return Err(PanelError::Validation {
+                    field: "server.tls",
+                    reason: "cert / key 路径不能为空".into(),
+                });
+            }
         }
         // 会话时长：解析失败已有 `dur_or` 响亮回落（刻意不让服务起不来），
         // 但 **0 秒是合法字符串**（"0s"/"0m"）会静默通过 ⇒ 会话刚建即失效，
@@ -391,6 +392,69 @@ pub fn write_config_key(path: &Path, section: &str, key: &str, value: &str) -> R
     Ok(())
 }
 
+/// 写入（或替换）一个**嵌套表**的两个键：`[server.tls] cert / key`。
+///
+/// `write_config_key` 的 section 名就是表头文本，故 `server.tls` 天然可用；
+/// 这里只是把「写两个键」收成一次调用，并且**先写完再整体校验**——两次单独写时
+/// 第一次可能成功、第二次失败，留下半张表；本函数任一步失败都会把原文件还原。
+pub fn write_server_tls(path: &Path, cert: &str, key: &str) -> Result<()> {
+    if !path.exists() {
+        return Err(PanelError::NotFound(format!("config not found: {}", path.display())));
+    }
+    let original = std::fs::read_to_string(path)
+        .map_err(|e| PanelError::Internal(format!("read config: {e}")))?;
+    // ⚠ 必须一次改完两键再校验：`Tls` 是 deny_unknown_fields 且两字段都必填，
+    //   写完 cert 还没写 key 的中间态**不可解析**。若照搬 write_config_key 两次，
+    //   第一次就会在「整份重解析」处报 missing field `key`，把功能直接堵死。
+    let updated = replace_in_section(&original, "server.tls", "cert", &format!("{cert:?}"))
+        .and_then(|s| replace_in_section(&s, "server.tls", "key", &format!("{key:?}")))
+        .map_err(|e| PanelError::Internal(format!("patch config: {e}")))?;
+    let tmp = path.with_extension("toml.tls-tmp");
+    std::fs::write(&tmp, &updated)
+        .map_err(|e| PanelError::Internal(format!("write config tmp: {e}")))?;
+    Config::load(&tmp)?;
+    if let Ok(meta) = std::fs::metadata(path) {
+        let _ = std::fs::set_permissions(&tmp, meta.permissions());
+    }
+    std::fs::rename(&tmp, path).map_err(|e| PanelError::Internal(format!("replace config: {e}")))?;
+    Ok(())
+}
+
+/// 删除整个 `[server.tls]` 表（`expose --public --uninstall` 用）。
+///
+/// 幂等：段不存在时直接成功（撤销重复执行不该报错）。删除后整份重新解析，
+/// 解析失败则不替换原文件——与 `write_config_key` 同一纪律。
+pub fn remove_server_tls(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let original = std::fs::read_to_string(path)
+        .map_err(|e| PanelError::Internal(format!("read config: {e}")))?;
+    let mut out = String::with_capacity(original.len());
+    let mut in_tls = false;
+    for line in original.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_tls = trimmed == "[server.tls]";
+            if in_tls { continue; }
+        }
+        if in_tls { continue; }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if out == original {
+        return Ok(());
+    }
+    let tmp = path.with_extension("toml.tls-rm-tmp");
+    std::fs::write(&tmp, &out).map_err(|e| PanelError::Internal(format!("write config tmp: {e}")))?;
+    Config::load(&tmp)?;
+    if let Ok(meta) = std::fs::metadata(path) {
+        let _ = std::fs::set_permissions(&tmp, meta.permissions());
+    }
+    std::fs::rename(&tmp, path).map_err(|e| PanelError::Internal(format!("replace config: {e}")))?;
+    Ok(())
+}
+
 /// 在 TOML 文本的某个 `[table]` 段内替换 `key = ...`；段内不存在则追加到段尾；
 /// 段本身不存在则在文件末尾补整段。仅做行级替换，**不重排、不丢注释**。
 fn replace_in_section(
@@ -469,10 +533,13 @@ port = 2083
 # 前置反代后请保持 true：面板本身不暴露到公网
 localhost_only = true
 
-# 本面板**不提供 HTTPS 监听**：serve 只有 http。TLS 请在前置反向代理
-# （nginx / caddy）终结后转发到本面板。
-# 不要配置 [server.tls]：该字段是历史占位、当前构建没有任何 TLS 实现，
-# 配了会被拒绝启动（宁可报错，也不让你以为有 HTTPS 而实际是明文）。
+# 公网访问有两条受支持入口（不要手改本文件去暴露）：
+#   1) 域名 + 可信证书（推荐）：sudo panel expose -d panel.example.com -a <出口IP>/32
+#   2) 公网 IP + 端口（明文 HTTP）：sudo panel expose --public
+#      需要加密：sudo panel expose --public --self-signed
+#      面板会生成带 IP SAN 的自签证书并自己终结 TLS；浏览器会提示证书不受信任
+#      （自签的必然结果）。
+# 两条都会改写本文件的 [server] 段并在失败时自动回滚；撤销用 sudo panel expose --uninstall。
 
 # [paths]
 # config = "{cfg}"
@@ -603,19 +670,20 @@ mod tests {
         assert!(c.addr().unwrap().ip().is_loopback(), "localhost_only 必须覆盖 bind");
     }
 
-    /// 配置项假控制：`[server] tls` 配了却没有任何 TLS 实现。
-    /// 必须**拒绝启动**并给出可执行出路，而不是静默忽略（那会让人以为有 HTTPS）。
+    /// `[server].tls` 已是真实接线（serve 有 TLS 分支），不再是假控制：
+    /// 配了合法路径必须放行；但 cert/key 为空必须早期拒绝。
     #[test]
-    fn tls_config_is_rejected_not_silently_ignored() {
+    fn tls_config_is_accepted_and_empty_paths_are_rejected() {
         let mut c = Config::default();
         c.server.tls = Some(Tls {
             cert: "/x/fullchain.pem".into(),
             key: "/x/privkey.pem".into(),
         });
+        assert!(c.validate_implemented().is_ok(), "合法 TLS 配置必须放行（serve 真的有 TLS 分支）");
+
+        c.server.tls = Some(Tls { cert: "".into(), key: "".into() });
         let m = c.validate_implemented().unwrap_err().to_string();
-        assert!(m.contains("tls"), "须点名字段：{m}");
-        assert!(m.contains("反向代理"), "须给出可执行出路：{m}");
-        assert!(m.contains("明文"), "须说明真实后果（明文）：{m}");
+        assert!(m.contains("不能为空"), "空路径必须被拒并说明原因：{m}");
     }
 
     /// 反向对照：没配 tls 的正常配置必须放行——否则就是"一律拒绝"的过度拦截。
@@ -648,9 +716,11 @@ mod tests {
         );
     }
 
-    /// 模板不得再宣传不存在的 `--features tls` 路径（那是这次假控制的源头）。
+    /// 模板可以说明 `[server.tls]` 存在，但**不得宣传不存在的构建特性**
+    /// （旧的 `--features tls` 从未接线过，是假控制的源头），且必须把用户
+    /// 指向真正的入口命令而不是让他手改 TOML。
     #[test]
-    fn template_does_not_advertise_a_working_tls_path() {
+    fn template_points_at_the_real_tls_entrypoint() {
         use std::path::PathBuf;
         let t = template(
             &PathBuf::from("/opt/cfg"),
@@ -659,10 +729,37 @@ mod tests {
         );
         assert!(!t.contains("--features tls"), "模板不得宣传不存在的构建特性");
         assert!(
-            !t.contains("[server.tls]\ncert"),
-            "模板不得给出可直接启用的 tls 配置块"
+            t.contains("panel expose --public --self-signed"),
+            "模板须给出真正的 TLS 入口（否则用户只能猜着手改配置）"
         );
-        assert!(t.contains("反向代理"), "模板须把用户指向反向代理终结 TLS");
+    }
+
+    /// `[server.tls]` 的两键写入与整表删除必须保留其它段且可被重新解析。
+    /// 这是 `expose --public --self-signed` / `--uninstall` 的落盘原语：
+    /// 写坏一次，serve 下次启动就 `deny_unknown_fields` 直接拒绝。
+    #[test]
+    fn server_tls_table_write_and_remove_roundtrip() {
+        let d = std::env::temp_dir().join(format!("panel-cfg-tls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("config.toml");
+        std::fs::write(&p, "[server]\nbind = \"127.0.0.1\"\nport = 2083\nlocalhost_only = true\n\n[db]\nsynchronous = \"NORMAL\"\n").unwrap();
+
+        write_server_tls(&p, "/var/lib/forkpanel/ssl/public/fullchain.pem",
+                         "/var/lib/forkpanel/ssl/public/privkey.pem").unwrap();
+        let c = Config::load(&p).unwrap();
+        let tls = c.server.tls.expect("写完后必须能解析出 tls");
+        assert_eq!(tls.cert.to_string_lossy(), "/var/lib/forkpanel/ssl/public/fullchain.pem");
+        assert_eq!(tls.key.to_string_lossy(), "/var/lib/forkpanel/ssl/public/privkey.pem");
+        assert!(std::fs::read_to_string(&p).unwrap().contains("[db]"), "其它段不得丢失");
+
+        remove_server_tls(&p).unwrap();
+        let c = Config::load(&p).unwrap();
+        assert!(c.server.tls.is_none(), "删除后不得残留 tls");
+        assert!(std::fs::read_to_string(&p).unwrap().contains("[db]"), "删除不得误伤其它段");
+        // 幂等：再删一次不报错
+        remove_server_tls(&p).unwrap();
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

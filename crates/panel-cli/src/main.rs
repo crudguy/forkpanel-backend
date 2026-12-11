@@ -10,6 +10,8 @@ mod migrate_snapshot;
 /// 公网 IP 的独立状态文件：与 git 跟踪的 config.toml 解耦，避免真实出口 IP 入库。
 mod public_ip_state;
 mod metrics_token_state;
+/// 面板自身 TLS（[server].tls）：只包装传输层，HTTP 仍走同一份 Router。
+mod tls_serve;
 mod upgrade;
 mod cli;
 
@@ -270,11 +272,11 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Upgrade { check, dry_run, ref version, ref base_url, ref pubkey_file } =>
             cmd::system::upgrade(&cli, os.clone(), check, dry_run, version, base_url, pubkey_file),
 
-        Cmd::Expose { domain, allow, self_signed, fullchain, key, no_firewall, uninstall,
-                      acme, email, no_tls } =>
-            cmd::security::expose(cmd::security::ExposeOpts {
-                domain, allow, self_signed, fullchain, key, no_firewall, uninstall,
-                acme, email, no_tls,
+        Cmd::Expose { public, port, yes, domain, allow, self_signed, fullchain, key,
+                      no_firewall, uninstall, acme, email, no_tls } =>
+            cmd::security::expose(&cli, &os, cmd::security::ExposeOpts {
+                public, port, yes, domain, allow, self_signed, fullchain, key,
+                no_firewall, uninstall, acme, email, no_tls,
             }),
 
         Cmd::Config { action } => run_config(&cli, &os, action),
@@ -416,21 +418,28 @@ fn is_non_loopback_bind(addr: &std::net::SocketAddr) -> bool {
 
 /// 非回环监听的启动横幅。
 ///
-/// 为什么必须说：面板**以 root 运行**，且本构建**不提供 HTTPS 监听**（serve 永远是
-/// 明文 `axum::serve`）。把它绑到 0.0.0.0 或局域网地址，等于把 root 权限的操作入口
-/// 直接放到网上——凭据会明文过网。此前启动只打印一行"监听 {addr}"，与监听回环时
-/// 完全一样，用户无从察觉。
-fn warn_if_exposed(addr: &std::net::SocketAddr) {
+/// 为什么必须说：面板**以 root 运行**。默认绑回环；`panel expose --public` 会显式
+/// 改绑 0.0.0.0（公网 IP+端口），此时必须让运维一眼看到暴露面与传输是否加密。
+/// 判定只用传入的 `tls`（serve 从 `[server].tls` 推导）——与 Cookie Secure 共用
+/// 同一事实，避免"界面说有 HTTPS、cookie 却没 Secure"。**刻意不读环境变量**：
+/// nginx 反代场景的 PANEL_TLS 由 systemd 注入，这里只关心面板自身是否 TLS。
+fn warn_if_exposed(addr: &std::net::SocketAddr, tls: bool) {
     if !is_non_loopback_bind(addr) {
         return;
     }
     eprintln!("════════════════════════════════════════════════════════");
     eprintln!("[panel] ⚠ [security] 监听非回环地址 {addr}");
-    eprintln!("  面板以 root 运行，且本构建不提供 HTTPS：此处监听是明文 HTTP。");
-    eprintln!("  若这台机器能被局域网/公网访问，root 权限的操作入口即已暴露。");
-    eprintln!("  · 需要远程访问：优先 ssh -L {}:127.0.0.1:{} 端口转发；", addr.port(), addr.port());
-    eprintln!("  · 确需直接监听：务必前置反向代理终结 TLS，并用防火墙限制来源 IP；");
-    eprintln!("  · 只想本机访问：把 [server] localhost_only 设为 true（它会强制覆盖 bind）。");
+    if tls {
+        eprintln!("  面板以 root 运行，当前已启用 TLS（自签证书，浏览器会提示不受信任）。");
+        eprintln!("  公网可达不等于可信：仍建议限制来源 IP，并使用强口令 + 双步验证。");
+    } else {
+        eprintln!("  面板以 root 运行，且本次未启用 TLS：此处监听是明文 HTTP。");
+        eprintln!("  若这台机器能被局域网/公网访问，口令与 Cookie 会明文过网。");
+        eprintln!("  · 只想本机访问：把 [server] localhost_only 设为 true（它会强制覆盖 bind）；");
+        eprintln!("  · 需要加密：sudo panel expose --public --self-signed（自签 IP 证书）；");
+        eprintln!("  · 有域名：sudo panel expose -d <域名> -a <出口IP>/32（可信证书，推荐）。");
+    }
+    eprintln!("  · 应急后门始终可用：ssh -L {}:127.0.0.1:{} <user>@<server>", addr.port(), addr.port());
     eprintln!("════════════════════════════════════════════════════════");
 }
 
@@ -1030,6 +1039,9 @@ fn do_expose_from_menu(cli: &Cli) -> Result<()> {
         .map_err(|e| PanelError::Validation { field: "allow", reason: e })?;
     println!("· 域名 {domain}，来源白名单 {allow}（脚本再做 fail-closed 复核）");
     run_subcommand(cli, Cmd::Expose {
+        public: false,
+        port: None,
+        yes: false,
         domain: Some(domain),
         allow: vec![allow],
         self_signed: false,
@@ -1253,6 +1265,36 @@ mod menu_tests {
 
 #[cfg(test)]
 mod wiring_guard_tests {
+    /// ⭐⭐ 配置项不再假控制：`[server].tls` 配了必须真的走 TLS 分支。
+    ///
+    /// 历史教训：这个字段曾是纯占位（代码零引用），配置它只会被拒绝启动。
+    /// 现在接线后，如果有人把分支删掉而只留下 `validate_implemented` 放行，
+    /// 用户会以为开了 HTTPS、实际同端口明文——比不提供更危险。
+    /// 判据必须指向 serve.rs 与 tls_serve.rs 的生产段（剔注释/测试）。
+    #[test]
+    fn tls_config_really_switches_serve_to_tls() {
+        let prod = panel_testutil::production_source(include_str!("cmd/serve.rs"));
+        assert!(prod.contains("cfg.server.tls"), "serve 必须读取 [server].tls");
+        assert!(
+            prod.contains("crate::tls_serve::serve_tls(listener, app, &t.cert, &t.key)"),
+            "配了 tls 必须真的交给 TLS 监听，而不是仍走明文 axum::serve"
+        );
+        assert!(
+            prod.contains("state.set_tls()"),
+            "TLS 模式必须标记 state.set_tls()，否则 cookie 不带 Secure（HTTPS 白装）"
+        );
+        assert!(
+            !prod.contains("std::env::set_var(\"PANEL_TLS\""),
+            "不得在 runtime 起来后用 set_var 改环境（多线程数据竞争）"
+        );
+
+        // TLS 路径也必须注入真实 peer：login 防暴力 / 取码端点的回环判定都靠它。
+        // axum-server 不支持 ConnectInfo，这正是我们不用它的原因（见 tls_serve 头注释）。
+        let tls = panel_testutil::production_source(include_str!("tls_serve.rs"));
+        assert!(tls.contains("insert(ConnectInfo(peer))"), "TLS 路径必须注入 ConnectInfo(peer)");
+        assert!(tls.contains("shutdown_signal()"), "TLS 路径必须接优雅关闭（SIGTERM 不能硬断在途请求）");
+    }
+
     /// **判据必须指向生产代码那一份**：调度表在 `panel-task`、注册在 `panel-cli`，
     /// 只靠名字约定对齐。漏注册时调度器每轮 `jobs.get(name)` 取到 None 就静默跳过
     /// ——页面上配了定时备份却永远不跑，且没有任何报错。
@@ -1374,9 +1416,9 @@ mod wiring_guard_tests {
         let src = include_str!("cmd/serve.rs");
         let code = panel_testutil::production_source(src);
         assert!(
-            code.contains("warn_if_exposed(&addr)"),
-            "serve 启动必须调用 warn_if_exposed(&addr)：面板 root 运行且无 HTTPS，\
-             非回环监听必须在启动日志里说清楚"
+            code.contains("warn_if_exposed(&addr, tls.is_some())"),
+            "serve 启动必须调用 warn_if_exposed(&addr, tls.is_some())：面板 root 运行，\
+             非回环监听必须在启动日志里说清楚，并如实区分明文/TLS"
         );
     }
 

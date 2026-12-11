@@ -85,8 +85,9 @@ guards:
 	# release panic 策略必须与 CatchPanicLayer 兼容：panic="abort" 下兜底层整体失效，
 	# 而 panic_guard 的单测跑在 dev(unwind) 下恒绿 ⇒ 只能源码级守卫钉住（本轮 P0）。
 	bash ci/check-release-panic.sh
-	# 首启引导窗口：expose 脚本必须先确认 needs_bootstrap=false，且生成的 nginx
-	# 配置对 /api/v1/auth/bootstrap* 加 deny（同机反代会让端点误判为 loopback）。
+	# 首启注册窗口：注册凭一次性码（30 分钟、用后即焚），取码端点仅回环可取，
+	# nginx 只精确 deny /api/v1/auth/bootstrap-token（不能连带封注册端点）。
+	# 未初始化也可开放公网；安装默认 --public 并显示码。
 	python3 ci/check_expose_bootstrap.py
 	# 零 root E2E 必须真的接进 CI：此前 18 个 e2e-*.sh + run-e2e-ci.sh 全在门禁外，
 	# 「脚本已为 CI 准备好」和「CI 会跑」是两回事；顺带钉住 [skip] 不得冒充通过。
@@ -308,6 +309,13 @@ e2e-upgrade:
 #   make e2e-expose
 e2e-expose:
 	bash ci/e2e-expose-public.sh
+
+# 公网 IP + 端口暴露（panel expose --public）的零 root E2E：userns + tmpfs 里
+# 真跑二进制，验 bind/localhost_only 改写、自签 IP 证书、--port、--uninstall 与
+# 拒绝分支（无 --yes / 与域名参数混用）。没有 systemd 时只跑 Deferred 分支。
+#   make e2e-expose-ip
+e2e-expose-ip:
+	bash ci/e2e-expose-public-ip.sh "$(REL_BIN)"
 
 # 分发脚本 E2E（deploy/get-panel.sh，离线）：用本地 http 源模拟"死源→好源回退"、
 # 镜像源坏签名/篡改被验签拒绝（防投毒）、PANEL_RELEASE_BASE 钉死单源、内嵌公钥与测试

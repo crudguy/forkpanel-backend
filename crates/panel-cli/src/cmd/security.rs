@@ -22,8 +22,9 @@ use panel_os::PathLayout;
 use panel_core::{now_unix, PanelError, Result};
 
 use crate::{
-    bootstrap, build_layout, detect_tier, invoke_expose, load_cfg, prompt_line,
-    validate_expose_cidr, validate_expose_domain, Cli,
+    apply_network_change, bootstrap, build_layout, detect_tier, invoke_expose, load_cfg,
+    prompt_line, restore_config_from_snapshot, snapshot_config, validate_expose_cidr,
+    validate_expose_domain, Cli,
 };
 
 use panel_api::expose_acme::{self, TlsChoice};
@@ -33,6 +34,12 @@ use panel_api::expose_acme::{self, TlsChoice};
 ///    不放宽）；② arm 里逐个位置传布尔，接错顺序就是静默的安全档位错位。
 #[derive(Debug, Default)]
 pub(crate) struct ExposeOpts {
+    /// 公网 IP + 端口直接暴露（改绑 0.0.0.0；与域名反代互斥）。
+    pub public: bool,
+    /// 公网端口（仅 --public）：省略 = 沿用当前面板端口。
+    pub port: Option<u16>,
+    /// 非交互确认（安装器必须显式给出；交互终端可省略后手输确认词）。
+    pub yes: bool,
     pub domain: Option<String>,
     pub allow: Vec<String>,
     pub self_signed: bool,
@@ -227,22 +234,79 @@ pub(crate) fn mfa_disable(
 /// 开通公网访问：校验域名/来源网段后透传给 `expose-public.sh`；
 /// `--acme` 则改走与网页【公网访问】页共用的四步自动证书编排。
 ///
-/// `--uninstall` 时直接透传，不需要域名与网段（撤销不该被参数校验挡住）。
-/// 注意这只撤反代、面板仍绑回环；卸载面板本体是 `panel uninstall`。
-pub(crate) fn expose(opts: ExposeOpts) -> Result<()> {
+/// `--uninstall` 不需要域名与网段（撤销不该被参数校验挡住）：先识别当前是
+/// 「公网 IP 直连」还是「域名反代」，前者还原 bind / 删 TLS 段，后者透传脚本；
+/// 两条都顺手尝试另一条（幂等），所以一次 `panel expose --uninstall` 能撤干净。
+/// 注意这只撤暴露面、面板仍绑回环；卸载面板本体是 `panel uninstall`。
+pub(crate) fn expose(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>, opts: ExposeOpts) -> Result<()> {
     let ExposeOpts {
-        domain, mut allow, mut self_signed, fullchain, key,
+        public, port, yes, domain, mut allow, mut self_signed, fullchain, key,
         no_firewall, uninstall, acme, email, no_tls,
     } = opts;
     // 写 /etc/nginx 反代、systemd 单元与防火墙规则都需要 root；非 root 提前报错，
     // 绝不半途留下「服务还指着未生效配置」的残态（与 uninstall 同纪律）。
     crate::cmd::require_root(
-        "expose: 需要 root（写 nginx 反代/systemd 单元/防火墙），请用 sudo panel expose",
+        "expose: 需要 root（改监听地址/写 nginx 反代/防火墙），请用 sudo panel expose",
     )?;
 
-    // 卸载模式：直接透传 --uninstall，无需域名/网段。
+    // ── 公网 IP + 端口模式（面板直接监听 0.0.0.0）───────────────────────
+    // 与域名反代模式互斥：一个改 bind、一个依赖 bind=127.0.0.1，混在一起
+    // 会得到「nginx 反代 127.0.0.1，而面板已绑 0.0.0.0」的自相矛盾状态。
+    if public {
+        let conflict = domain.is_some() || !allow.is_empty() || acme
+            || fullchain.is_some() || key.is_some();
+        if conflict {
+            return Err(PanelError::Validation {
+                field: "public",
+                reason: "--public 不能与 -d/--domain、-a/--allow、--acme、--fullchain/--key 同时使用；\
+                         公网 IP 模式由面板自己监听，不再经 nginx 反代。\
+                         要撤销已有的域名反代请先执行 panel expose --uninstall"
+                    .into(),
+            });
+        }
+        if no_tls && self_signed {
+            return Err(PanelError::Validation {
+                field: "tls",
+                reason: "--public 下 --no-tls 与 --self-signed 互斥：默认就是明文，别同时要 HTTPS"
+                    .into(),
+            });
+        }
+        return expose_public(cli, os, PublicOpts {
+            port, self_signed, yes, no_firewall, uninstall,
+        });
+    }
+    if port.is_some() {
+        return Err(PanelError::Validation {
+            field: "port",
+            reason: "--port 只与 --public 搭配；改域名反代端口请用 panel config set port".into(),
+        });
+    }
+
+    // 卸载模式：先看当前是不是 --public 模式（bind 非回环 / 有 [server.tls]），
+    // 是则还原 bind 并删 TLS 段；随后再尽力撤 nginx 反代（幂等，没有就跳过）。
     if uninstall {
-        return invoke_expose(&["--uninstall".to_string()]);
+        let layout0 = build_layout(os, None);
+        let cfgp = config_path(cli, &layout0);
+        if cfgp.exists() {
+            let cfg = crate::config::Config::load(&cfgp)?;
+            let public_mode = !cfg.server.localhost_only
+                || cfg.server.bind != "127.0.0.1"
+                || cfg.server.tls.is_some();
+            if public_mode {
+                expose_public(cli, os, PublicOpts {
+                    port: None, self_signed: false, yes: true, no_firewall: true, uninstall: true,
+                })?;
+            } else {
+                println!("· 当前未处于公网 IP 直连模式（面板仍绑回环）");
+            }
+        }
+        // 脚本属于「域名反代」那半边；没装（纯公网 IP 安装 / 源码树直接跑）
+        // 时不该被判失败——bind 已经还原，撤销目的已达成。
+        if panel_os::paths::panel_expose_script_path().exists() {
+            return invoke_expose(&["--uninstall".to_string()]);
+        }
+        println!("· 未安装 expose-public.sh（没有域名反代可撤），仅还原了监听地址");
+        return Ok(());
     }
 
     // 历史默认：一个 TLS 开关都不给 → 自签 HTTPS（脚本 usage 也是这么写的）。
@@ -403,6 +467,240 @@ fn certbot_install_hint() -> String {
         "也可改用 --self-signed / --fullchain + --key / --no-tls，或在网页【公网访问】页操作。",
     ]
     .join("\n")
+}
+
+/// `panel expose --public` 的入参。
+#[derive(Debug)]
+struct PublicOpts {
+    port: Option<u16>,
+    self_signed: bool,
+    yes: bool,
+    no_firewall: bool,
+    uninstall: bool,
+}
+
+/// 配置路径：显式 `--config` 优先，否则平台默认布局。
+fn config_path(cli: &Cli, layout: &Arc<dyn panel_os::PathLayout>) -> std::path::PathBuf {
+    cli.config.clone().unwrap_or_else(|| layout.config_dir().join("config.toml"))
+}
+
+/// 公网 IP + 端口暴露：面板自己监听 0.0.0.0，不经 nginx。
+///
+/// # 为什么要单独一条路径
+///
+/// 域名反代依赖 nginx + 证书 + 来源白名单，适合长期生产；而「装完先让人打开
+/// 首启注册页」的场景往往没有域名，只有一台带公网 IP 的机器。此时最小可用的
+/// 暴露就是 `http://<公网IP>:<端口>`。
+///
+/// # 安全边界（必须让用户看见）
+///
+/// 面板以 root 运行。默认明文 HTTP 意味着 owner 口令与会话 Cookie 会明文过网；
+/// 初始化窗口由一次性码守住（见 `panel-api::auth::BootstrapGuard`），但登录之后
+/// 的口令没有传输加密。故这里**默认要求确认词/`--yes`**，并在结尾打印风险提示。
+/// 需要加密时用 `--self-signed`（IP SAN 自签证书，浏览器会告警）。
+fn expose_public(
+    cli: &Cli,
+    os: &Arc<dyn panel_os::OsAdapter>,
+    o: PublicOpts,
+) -> Result<()> {
+    let layout0 = build_layout(os, None);
+    let cfgp = config_path(cli, &layout0);
+    if !cfgp.exists() {
+        return Err(PanelError::NotFound(format!("config not found: {}", cfgp.display())));
+    }
+    let cfg = crate::config::Config::load(&cfgp)?;
+    let layout = build_layout(os, Some(&cfg));
+
+    if o.uninstall {
+        return public_uninstall(&cfgp, &layout);
+    }
+
+    // 把 root 面板绑到 0.0.0.0 是对外暴露动作：交互终端要确认词，
+    // 非交互（安装器）必须显式 --yes——不给出就拒绝，绝不"装了就当同意"。
+    if !o.yes {
+        if !std::io::stdin().is_terminal() {
+            return Err(PanelError::Validation {
+                field: "yes",
+                reason: "--public 会把面板改绑 0.0.0.0 对外提供服务；非交互环境请显式加 --yes"
+                    .into(),
+            });
+        }
+        let token = prompt_line(
+            "将把面板改绑 0.0.0.0 并对公网提供服务（root 面板）。输入「确认公网暴露」继续：",
+        )?;
+        if token.trim() != "确认公网暴露" {
+            return Err(PanelError::Validation {
+                field: "yes",
+                reason: "确认词不匹配，已取消（未改动任何配置）".into(),
+            });
+        }
+    }
+
+    // 公网 IP：优先用 init 已探测并写入独立状态文件的值（不写 config.toml，
+    // 避免真实出口 IP 进 git）；没有就当场探测一次。
+    let ip = crate::public_ip_state::read(&layout.data_dir())
+        .or_else(panel_os::publicip::probe_sync)
+        .ok_or_else(|| PanelError::Validation {
+            field: "public_ip",
+            reason: "未能探测公网出口 IP（无外网或回显服务不可达）。\
+                     可先执行 sudo panel init 写入，或检查机器是否能访问外网后重试"
+                .into(),
+        })?;
+    // 已有就保留；新探测到的写回状态文件，重启横幅与安装输出都靠它显示地址。
+    let _ = crate::public_ip_state::write(&layout.data_dir(), &ip);
+
+    let port = o.port.unwrap_or(cfg.server.port);
+    if port == 0 {
+        return Err(PanelError::Validation {
+            field: "port",
+            reason: "端口必须是 1-65535".into(),
+        });
+    }
+
+    let backup = snapshot_config(&cfgp)?;
+    println!("· 已快照配置到 {}", backup.display());
+
+    // TLS：自签证书带 IP SAN（浏览器会告警，但口令不再明文）。
+    let tls_pair = if o.self_signed {
+        Some(ensure_public_cert(&layout, &ip)?)
+    } else {
+        None
+    };
+
+    // 先写完所有键，任一步失败整份还原——不留下「bind 改了、TLS 没写上」的半态。
+    let written = (|| -> Result<()> {
+        crate::config::write_server_key(&cfgp, "bind", "\"0.0.0.0\"")?;
+        crate::config::write_server_key(&cfgp, "localhost_only", "false")?;
+        if port != cfg.server.port {
+            crate::config::write_server_key(&cfgp, "port", &port.to_string())?;
+        }
+        match &tls_pair {
+            Some((cert, key)) => crate::config::write_server_tls(
+                &cfgp,
+                &cert.display().to_string(),
+                &key.display().to_string(),
+            )?,
+            None => crate::config::remove_server_tls(&cfgp)?,
+        }
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = restore_config_from_snapshot(&cfgp, &backup);
+        return Err(e);
+    }
+
+    // 重启 + 可达性验证；失败自动回滚（复用改端口/改 bind 的同一套收尾）。
+    apply_network_change(&cfgp, &backup)?;
+
+    if !o.no_firewall {
+        open_public_port(port);
+    }
+
+    let scheme = if o.self_signed { "https" } else { "http" };
+    println!();
+    println!("公网访问已开启：{scheme}://{ip}:{port}");
+    if o.self_signed {
+        println!("  · 传输已加密，但证书是自签的：浏览器首次访问会提示「不受信任」，");
+        println!("    确认地址无误后手动继续即可（自签证书不可能被公共信任库认可）。");
+    } else {
+        println!("  · ⚠ 当前是明文 HTTP：owner 口令与会话 Cookie 会明文过网。");
+        println!("    初始化完成后建议尽快改成 https（加 --self-signed 或改用域名 + 可信证书）。");
+    }
+    println!("  · 初始化码在安装输出 / 服务器终端（journalctl -u panel）；30 分钟有效，");
+    println!("    创建 owner 后立即失效。");
+    println!("  · 撤销：sudo panel expose --public --uninstall（面板恢复只监听 127.0.0.1）");
+    println!("  · 云厂商安全组脚本碰不到，请确认控制台已放行 {port}/tcp");
+    Ok(())
+}
+
+/// 生成/复用 `--public --self-signed` 的自签证书。返回 `(cert, key)` 绝对路径。
+///
+/// 复用条件：证书、私钥都在，且 `.ip` 记号与本次公网 IP 一致。IP 变了还复用旧证书
+/// 会让浏览器报「证书不属于此地址」，且用户会以为是面板坏了。
+fn ensure_public_cert(
+    layout: &Arc<dyn panel_os::PathLayout>,
+    ip: &str,
+) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let dir = layout.data_dir().join("ssl").join("public");
+    panel_os::fs::ensure_dir(&dir, 0o700)?;
+    let cert = dir.join("fullchain.pem");
+    let key = dir.join("privkey.pem");
+    let marker = dir.join(".ip");
+    let same_ip = std::fs::read_to_string(&marker)
+        .map(|s| s.trim() == ip)
+        .unwrap_or(false);
+    if cert.exists() && key.exists() && same_ip {
+        println!("· 复用已有自签证书（公网 IP 未变）");
+        return Ok((cert, key));
+    }
+
+    println!("· 生成自签证书（IP SAN={ip}；浏览器会提示不受信任，这是自签的必然结果）");
+    let rt = tokio::runtime::Runtime::new()
+        .map_err(|e| PanelError::Internal(format!("tokio runtime: {e}")))?;
+    let (cert_pem, key_pem) = rt.block_on(panel_os::tls::generate_self_signed(
+        &layout.tmp_dir(),
+        std::slice::from_ref(&ip.to_string()),
+        365,
+    ))?;
+    panel_os::fs::write_private(&cert, cert_pem.as_bytes(), 0o644)?;
+    panel_os::fs::write_private(&key, key_pem.as_bytes(), 0o600)?;
+    panel_os::fs::write_private(&marker, format!("{ip}\n").as_bytes(), 0o600)?;
+    Ok((cert, key))
+}
+
+/// 撤销公网 IP 直连：恢复 bind=127.0.0.1 / localhost_only=true，并删除 TLS 段。
+fn public_uninstall(cfgp: &std::path::Path, _layout: &Arc<dyn panel_os::PathLayout>) -> Result<()> {
+    let cfg = crate::config::Config::load(cfgp)?;
+    if cfg.server.localhost_only && cfg.server.bind == "127.0.0.1" && cfg.server.tls.is_none() {
+        println!("· 面板已只监听 127.0.0.1，无需还原");
+        return Ok(());
+    }
+    let backup = snapshot_config(cfgp)?;
+    println!("· 已快照配置到 {}", backup.display());
+    let written = (|| -> Result<()> {
+        crate::config::write_server_key(cfgp, "bind", "\"127.0.0.1\"")?;
+        crate::config::write_server_key(cfgp, "localhost_only", "true")?;
+        crate::config::remove_server_tls(cfgp)?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = restore_config_from_snapshot(cfgp, &backup);
+        return Err(e);
+    }
+    apply_network_change(cfgp, &backup)?;
+    println!("· 已恢复只监听 127.0.0.1（公网端口不再可达）");
+    println!("  ⚠ 防火墙放行没有自动撤销（443/端口上可能有别的服务，误删代价更大）：");
+    println!("     ufw delete allow <端口>/tcp   # 或 firewalld --remove-port=<端口>/tcp");
+    Ok(())
+}
+
+/// 尽力放行本机防火墙端口（ufw / firewalld）。云安全组脚本碰不到，必须显式提醒。
+///
+/// 失败只告警、不返回错误：反代/绑定已经生效，防火墙只是「让端口真的可达」的
+/// 最后一步；把整次暴露判失败会让用户以为配置没写进去（实际写了）。
+fn open_public_port(port: u16) {
+    let spec = format!("{port}/tcp");
+    if let Ok(o) = panel_os::run_sync(panel_os::Bin::Ufw, &["status"]) {
+        if o.stdout.contains("Status: active") {
+            match panel_os::run_sync(panel_os::Bin::Ufw, &["allow", &spec]) {
+                Ok(_) => println!("· ufw 已放行 {spec}"),
+                Err(e) => println!("· ⚠ ufw 放行失败，请手动执行：ufw allow {spec}（{e}）"),
+            }
+            return;
+        }
+    }
+    if panel_os::run_sync(panel_os::Bin::FirewallCmd, &["--state"]).is_ok() {
+        let add = format!("--add-port={spec}");
+        if panel_os::run_sync(panel_os::Bin::FirewallCmd, &["--permanent", &add]).is_ok()
+            && panel_os::run_sync(panel_os::Bin::FirewallCmd, &["--reload"]).is_ok()
+        {
+            println!("· firewalld 已放行 {spec}");
+        } else {
+            println!("· ⚠ firewalld 放行失败，请手动执行：firewall-cmd --permanent {add} && firewall-cmd --reload");
+        }
+        return;
+    }
+    println!("· 未检测到活跃防火墙：端口是否可达取决于云厂商安全组，请去控制台确认 {spec}");
 }
 
 /// CLI 侧的进度出口：把共享编排的逐步事件打到终端（Web 侧转发给 SSE 任务进度）。

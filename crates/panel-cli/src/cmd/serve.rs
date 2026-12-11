@@ -315,6 +315,18 @@ pub(crate) fn run(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
 
         let addr = cfg.addr()?;
 
+        // 面板自身 TLS（`[server].tls`，由 expose --public --self-signed 写入）。
+        // 证书/私钥在读不到时**启动即失败**（load_server_config 返回 ConfigInvalid），
+        // 绝不静默回退明文——那会让用户在不知情的情况下把口令发到公网上。
+        let tls = cfg.server.tls.clone();
+        if tls.is_some() {
+            // Cookie 的 Secure 标记由 state 字段决定（与 nginx 反代的 PANEL_TLS
+            // 环境变量取 OR）。**不用 set_var**：runtime 已多线程，进程内改环境
+            // 有数据竞争风险；state 字段是进程生命周期内的常量，读侧无锁原子。
+            state.set_tls();
+        }
+        let scheme = if tls.is_some() { "https" } else { "http" };
+
         // ── 首启引导：数据库尚无 owner 时生成一次性令牌，打印到终端 ──
         // 查询失败按"有 owner"处理（不打印横幅，避免误导；登录时会自然报错）
         let has_owner = state.pool.with(|conn| {
@@ -323,7 +335,8 @@ pub(crate) fn run(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
         }).await.unwrap_or(1);
         if has_owner == 0 {
             let tok = panel_api::auth::generate_bootstrap_token();
-            state.bootstrap.set(&tok, std::time::Duration::from_secs(30 * 60));
+            // 有效期唯一事实源在 panel-api：安装脚本文案与文档都以它为准。
+            state.bootstrap.set(&tok, panel_api::auth::BOOTSTRAP_TTL);
             // 落盘：让看不到终端的本地用户也能初始化（首启页「从文件读取令牌」按钮）。
             // 文件 0600、属 root；bootstrap 成功后删除。落盘失败不阻断 serve（终端打印仍可用）。
             let tok_path = layout.data_dir().join("bootstrap.token");
@@ -337,7 +350,15 @@ pub(crate) fn run(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
             eprintln!();
             eprintln!("     {tok}");
             eprintln!();
-            eprintln!(" 面板地址：http://{addr}");
+            let shown = if addr.ip().is_unspecified() {
+                // 0.0.0.0 / :: 不是可访问地址：给出真实可点的建议而不是让用户愣一下。
+                crate::public_ip_state::read(&layout.data_dir())
+                    .map(|ip| format!("{ip}:{}", addr.port()))
+                    .unwrap_or_else(|| format!("<本机公网IP>:{}", addr.port()))
+            } else {
+                addr.to_string()
+            };
+            eprintln!(" 面板地址：{scheme}://{shown}");
             eprintln!(" 远程访问：ssh -L {}:127.0.0.1:{} <user>@<server>", addr.port(), addr.port());
             eprintln!(" 令牌过期/丢失：重启 panel serve 重新生成");
             eprintln!("════════════════════════════════════════════════════════");
@@ -348,7 +369,7 @@ pub(crate) fn run(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
 
         // 非回环监听必须当场说清楚：面板 root 运行 + 明文 HTTP，
         // 暴露面是安全边界而不是配置细节（见 warn_if_exposed 的注释）。
-        warn_if_exposed(&addr);
+        warn_if_exposed(&addr, tls.is_some());
         if localhost_only {
             // 一行足够：安装提示与文档已把三条访问方式说过一遍，这里每次重启
             // 再抄一遍只会把真正要看的东西（令牌 / 启动错误）挤出 journal。
@@ -376,10 +397,13 @@ pub(crate) fn run(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
             panel_api::routes::services::prewarm_upgradable(state.clone()).await;
         });
 
-        let serve_result = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-            .with_graceful_shutdown(shutdown_signal())
-            .await
-            .map_err(|e| PanelError::Internal(format!("serve: {e}")));
+        let serve_result = match &tls {
+            Some(t) => crate::tls_serve::serve_tls(listener, app, &t.cert, &t.key).await,
+            None => axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+                .map_err(|e| PanelError::Internal(format!("serve: {e}"))),
+        };
         // HTTP 连接已排空 ⇒ 停调度器，并给在跑的周期任务一个有限收尾窗口。
         // 这两行以前**永远不会执行**（axum::serve 正常运行时不返回），
         // 现在由 SIGTERM/SIGINT 触发 graceful shutdown 后才会走到。
@@ -397,7 +421,7 @@ pub(crate) fn run(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
 /// 没有这层时，SIGTERM 会直接终止进程：正在落盘的备份、站点配置下发、SSE / Web
 /// 终端连接全部硬断，且 `sched.shutdown()` 永远执行不到。项目只支持 Linux，
 /// 故直接用 unix signal，不做 cfg 分支。
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     use tokio::signal::unix::{signal, SignalKind};
     let mut term = match signal(SignalKind::terminate()) {
         Ok(s) => s,

@@ -8,9 +8,13 @@ tier = "auto"
 [server]
 bind = "127.0.0.1"
 port = 2083
-# ★ 面板默认只监听回环：不要改成 0.0.0.0。
+# ★ 面板默认只监听回环：不要手改 bind / localhost_only 去暴露。
 #   远程访问请用 SSH 隧道：ssh -L 2083:127.0.0.1:2083 <user>@<server>
-#   确需公网暴露时，先接 TLS 再改，并自行承担暴露面。
+#   公网访问用受支持入口（会自动改 bind 并在失败时回滚）：
+#     sudo panel expose --public                    # 公网 IP + 端口，明文 HTTP
+#     sudo panel expose --public --self-signed      # 同上，面板自己终结自签 TLS
+#     sudo panel expose -d <域名> -a <出口IP>/32     # 域名反代 + 可信证书（推荐长期）
+#   撤销：sudo panel expose --public --uninstall
 localhost_only = true
 
 [paths]

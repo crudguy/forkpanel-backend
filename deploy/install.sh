@@ -6,8 +6,14 @@
 #
 # 该脚本只做"安装"，不建账号。首个 owner 由 Web 首启向导创建：服务起身后，
 # 收尾输出按 /api/v1/auth/status 给出初始化引导（首次）或登录提示（升级）。
-# 引导令牌不打印到安装输出（一次性凭据不进 CI 日志 / 终端回滚），页面
-# 「从文件读取」经 loopback 端点取用，或 journalctl -u panel 查看。
+#
+# 公网暴露：装完默认尝试探测公网 IP 并执行 `panel expose --public --yes`，
+# 让「首启注册页」可以直接从 http://<公网IP>:<端口> 打开（PANEL_PUBLIC=0 可关闭）。
+# 初始化码由 serve 写入 root-only 文件（0600），安装收尾在尚未初始化时读取并显示；
+# 一次性、30 分钟有效，创建 owner 后立即失效并删文件。
+# ⚠ 默认是明文 HTTP（IP 无法申请可信证书）：口令与会话 Cookie 会明文过网。
+#    需要加密请装完后执行 sudo panel expose --public --self-signed（自签 IP 证书），
+#    或改用域名 + 可信证书。请勿把带初始化码的安装输出存进公开日志/共享终端。
 #
 # 用法一律用 bash：sudo bash deploy/install.sh（勿用 sh，见下方解释器自检）。
 #
@@ -332,7 +338,8 @@ esac
 # 但"不建账号"不等于"把用户丢在半路"：Web 首访本来就会自动进初始化向导，
 # 这里再按 /api/v1/auth/status 把入口、隧道、令牌获取方式直接摊在安装输出里。
 # 判据取运行时真实状态，不猜"是不是首次"（升级 / 重装 / 服务没起结论都不同）。
-# 令牌不打印：它只在 journald 与 0600 文件里，页面「从文件读取」经 loopback 取。
+# 首次（needed）会从 0600 文件读出一次性码并打印；已初始化时绝不打印。
+# 公网访问时页面没有「从文件读取」（取码端点只认回环），故码必须在这里给出。
 BOOTSTRAP_STATE="unknown"
 if [ "$RUN_STATE" = "up" ] && command -v curl >/dev/null 2>&1; then
   # --noproxy '*'：本机设了 http_proxy 时 curl 会把回环请求也发去代理 ⇒ 假阴性
@@ -344,33 +351,104 @@ if [ "$RUN_STATE" = "up" ] && command -v curl >/dev/null 2>&1; then
     BOOTSTRAP_STATE="done"
   fi
 fi
+# ── 公网暴露（默认开启：装完即可打开首启注册页）─────────────────────────
+# 为什么默认开：本项目的目标场景是"一台带公网 IP 的机器，装完就能在浏览器里
+# 初始化"，而不是先教用户建 SSH 隧道。
+# 只在「首次安装且尚无 owner」时执行：升级/重装不应悄悄改变既有网络暴露面。
+# 暴露本身不带登录态：注册必须出示 serve 生成的一次性初始化码
+# （root-only 文件 / 安装输出），30 分钟、用后即焚。
+# 关掉：PANEL_PUBLIC=0（仍可事后 sudo panel expose --public）。
+# 探测不到公网 IP（离线 / 回显服务不可达）不算安装失败：保持只监听回环，
+# 收尾会退回到「ssh -L」引导。
+PUBLIC_URL=""
+if [ "${PANEL_PUBLIC:-1}" != "0" ] && [ "$BOOTSTRAP_STATE" = "needed" ] && [ "$RUN_STATE" = "up" ]; then
+  if EXPOSE_OUT=$("$BIN_DST" --config "$CONF_FILE" expose --public --yes 2>&1); then
+    wait_port_up "$PORT" >/dev/null 2>&1 || true
+    PUBLIC_IP=""
+    if [ -r "$DATA_DIR/public-ip.state" ]; then
+      PUBLIC_IP="$(<"$DATA_DIR/public-ip.state")"
+      PUBLIC_IP="${PUBLIC_IP//$'\r'/}"; PUBLIC_IP="${PUBLIC_IP//$'\n'/}"
+    fi
+    if [ -n "$PUBLIC_IP" ]; then
+      PUBLIC_URL="http://$PUBLIC_IP:$PORT"
+      echo "· 公网访问已开启：$PUBLIC_URL（明文 HTTP；加密见收尾提示）"
+    else
+      echo "· 公网访问配置已写入，但未读到公网 IP；请用面板内【公网访问】页确认地址" >&2
+    fi
+  else
+    echo "· ⚠ 未能自动开启公网访问（面板保持仅本机可用，不影响安装）" >&2
+    printf '%s\n' "$EXPOSE_OUT" | tail -n 8 | sed 's/^/    /' >&2
+  fi
+fi
+
 case "$BOOTSTRAP_STATE:$RUN_STATE" in
   needed:up)
+    BOOTSTRAP_TOKEN=""
+    # serve 刚被 expose 重启过，令牌文件可能还没落盘：最多等 10 秒。
+    for _ in $(seq 1 20); do
+      [ -r "$DATA_DIR/bootstrap.token" ] && break
+      sleep 0.5
+    done
+    if [ -r "$DATA_DIR/bootstrap.token" ]; then
+      BOOTSTRAP_TOKEN="$(<"$DATA_DIR/bootstrap.token")"
+      BOOTSTRAP_TOKEN="${BOOTSTRAP_TOKEN//$'\r'/}"; BOOTSTRAP_TOKEN="${BOOTSTRAP_TOKEN//$'\n'/}"
+    fi
+    if [ -n "$BOOTSTRAP_TOKEN" ]; then
+      INIT_TOKEN_GUIDE="    一次性初始化码（仅本次显示，30 分钟有效，创建 owner 后立即失效）：
+    ${C_CMD}${BOOTSTRAP_TOKEN}${C_OFF}
+    ⚠ 请勿把安装输出存进公开 CI 日志/共享终端；丢了就在服务器执行 journalctl -u panel"
+    else
+      INIT_TOKEN_GUIDE="    初始化码未能从 $DATA_DIR/bootstrap.token 读取：请在服务器执行 journalctl -u panel -n 50 --no-pager"
+    fi
+    if [ -n "$PUBLIC_URL" ]; then
+      INIT_OPEN_GUIDE="    ① 浏览器打开 ${C_CMD}$PUBLIC_URL${C_OFF} → 自动进入「初始化面板」
+        （若打不开：云安全组需放行 $PORT/tcp；也可用 ssh -L $PORT:127.0.0.1:$PORT <user>@<server> 从本机访问）"
+    else
+      INIT_OPEN_GUIDE="    ① 本机浏览器打开  http://127.0.0.1:$PORT  → 自动进入「初始化面板」
+       远程先建隧道  ${C_CMD}ssh -L $PORT:127.0.0.1:$PORT <user>@<server>${C_OFF}"
+    fi
     INIT_GUIDE="  下一步｜首次初始化（必须完成才能登录）
-    ① 本机浏览器打开  http://127.0.0.1:$PORT  → 自动进入「初始化面板」
-       远程先建隧道  ${C_CMD}ssh -L $PORT:127.0.0.1:$PORT <user>@<server>${C_OFF}
-    ② 引导令牌：页面点「从文件读取」自动填入；或 ${C_CMD}journalctl -u panel -n 50 --no-pager${C_OFF}
-    ③ 无人值守：${C_CMD}sudo $BIN_DST --config $CONF_FILE init --owner <用户名> --owner-pass '<强口令>'${C_OFF}" ;;
+$INIT_OPEN_GUIDE
+    ② 输入下面的一次性初始化码，并设置 owner 用户名和密码
+$INIT_TOKEN_GUIDE
+    无人值守初始化可用：${C_CMD}sudo $BIN_DST --config $CONF_FILE init --owner <用户名> --owner-pass '<强口令>'${C_OFF}" ;;
   done:up)
-    INIT_GUIDE="  下一步｜已初始化：打开 http://127.0.0.1:$PORT 用现有 owner 账号登录" ;;
+    if [ -n "$PUBLIC_URL" ]; then
+      INIT_GUIDE="  下一步｜已初始化：用现有 owner 账号登录 $PUBLIC_URL"
+    else
+      INIT_GUIDE="  下一步｜已初始化：打开 http://127.0.0.1:$PORT 用现有 owner 账号登录"
+    fi ;;
   *)
     INIT_GUIDE="  下一步｜⚠ 未能确认服务在监听：先按上面的诊断确认服务，再完成初始化
     ① 本机浏览器打开  http://127.0.0.1:$PORT  → 无 owner 时自动进入「初始化面板」
        远程先建隧道  ${C_CMD}ssh -L $PORT:127.0.0.1:$PORT <user>@<server>${C_OFF}
-    ② 引导令牌：页面点「从文件读取」自动填入；或 ${C_CMD}journalctl -u panel -n 50 --no-pager${C_OFF}" ;;
+    ② 初始化码：页面点「从文件读取」（仅本机）或 ${C_CMD}journalctl -u panel -n 50 --no-pager${C_OFF}" ;;
 esac
+
+if [ -n "$PUBLIC_URL" ]; then
+  ACCESS_TITLE="ForkPanel 已安装（端口 $PORT，公网 $PUBLIC_URL）"
+  ACCESS_ADDR="  面板地址   $PUBLIC_URL   # 明文 HTTP"
+  ACCESS_RISK="⚠ 明文 HTTP：owner 口令与会话 Cookie 会明文过网。创建 owner 后建议尽快加密：
+   sudo panel expose --public --self-signed   # 自签 IP 证书（浏览器会告警，但链路已加密）"
+else
+  ACCESS_TITLE="ForkPanel 已安装（端口 $PORT，当前仅本机可访问）"
+  ACCESS_ADDR="  面板地址   http://127.0.0.1:$PORT"
+  ACCESS_RISK="当前仅监听回环（安全默认）。需要公网：sudo panel expose --public
+   有域名时优先用可信证书：sudo panel expose -d <域名> -a <出口IP>/32"
+fi
 
 cat <<EOF
 
-ForkPanel 已安装（端口 $PORT，默认仅本机可访问）
-  面板地址   http://127.0.0.1:$PORT
+$ACCESS_TITLE
+$ACCESS_ADDR
 $INIT_GUIDE
   配置面板   ${C_CMD}sudo panel${C_OFF}            # TTY 下直接进交互菜单；看状态用 panel config status
   改端口/地址 ${C_CMD}sudo panel config set port <N> --yes${C_OFF}   # 改监听地址用 set bind，非回环需 --yes；改前自动快照、失败回滚
-  公网访问   ${C_CMD}sudo panel expose -d <域名> -a <出口IP>/32${C_OFF}
+  公网访问   ${C_CMD}sudo panel expose --public${C_OFF}              # 公网 IP + 端口（加 --self-signed 走 HTTPS）
+  撤销公网   ${C_CMD}sudo panel expose --public --uninstall${C_OFF}  # 面板恢复只监听 127.0.0.1
   忘记口令   ${C_CMD}sudo panel passwd <user>${C_OFF}
   卸载       ${C_CMD}sudo panel uninstall${C_OFF}   # 保留数据与配置
 
-默认只监听 127.0.0.1 是刻意的安全默认（root 面板 + 无内置 HTTPS）。
+$ACCESS_RISK
 临时远程：${C_CMD}ssh -L $PORT:127.0.0.1:$PORT <user>@<server>${C_OFF}
 EOF

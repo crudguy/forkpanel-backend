@@ -350,8 +350,10 @@ pub async fn login(
     let csrf = auth::generate_csrf_token();
     let mut h = HeaderMap::new();
     // Secure 仅在 TLS 下下发：本地 http 开发时浏览器会丢弃 Secure Cookie，导致会话无法持久。
-    // 生产部署设 PANEL_TLS=1 即恢复 Secure（配合 HSTS）。
-    let secure = std::env::var("PANEL_TLS").map(|v| v == "1").unwrap_or(false);
+    // 两个来源取 OR：面板自身 TLS（state.set_tls，"[server].tls"）或 nginx 反代的
+    // PANEL_TLS=1 drop-in。任一路径都要带上 Secure，否则「HTTPS 装了也白装」。
+    let secure = state.tls_active()
+        || std::env::var("PANEL_TLS").map(|v| v == "1").unwrap_or(false);
     let sf = if secure { "; Secure" } else { "" };
     h.append(header::SET_COOKIE,
              format!("panel_sid={sid}; HttpOnly{sf}; SameSite=Strict; Path=/").parse().unwrap());
@@ -371,7 +373,8 @@ pub async fn logout(State(state): State<Shared>, headers: HeaderMap, Auth(s): Au
     // 「已登出」而 cookie 仍可被后续同源请求携带（虽然服务端会 401）。
     // 显式下发 Max-Age=0，属性与登录时保持一致，避免出现「同名但不同属性」
     // 的残留 cookie。
-    let secure = std::env::var("PANEL_TLS").map(|v| v == "1").unwrap_or(false);
+    let secure = state.tls_active()
+        || std::env::var("PANEL_TLS").map(|v| v == "1").unwrap_or(false);
     let sf = if secure { "; Secure" } else { "" };
     let mut h = HeaderMap::new();
     h.append(
@@ -777,7 +780,16 @@ pub async fn bootstrap(
     let username = auth::validate_username(&req.username).map_err(ApiError::from)?;
     auth::check_password_policy(&req.password).map_err(ApiError::from)?;
 
-    // 3) argon2 较贵（最高 19MiB 瞬时内存），放 blocking 池（同 login）；只读计算
+    // 3) 初始化码预检必须在 argon2 **之前**：首启注册是公开端点（公网暴露后匿名
+    //    可打），argon2 一次要吃 19MiB / 2 轮。若先哈希再验码，任何错码请求都能
+    //    让我们做一次昂贵的计算 —— 按 IP 的限流挡不住分布式刷，等于给公网留了
+    //    一个低成本的 CPU/内存放大器。peek_valid 只做 sha256 + 常数时间比较；
+    //    真正的消费仍放在下方单写事务之前（take_if_valid），避免并发双花。
+    if !state.bootstrap.peek_valid(&req.token) {
+        return Err(ApiError::bootstrap_invalid());
+    }
+
+    // 4) argon2 较贵（最高 19MiB 瞬时内存），放 blocking 池（同 login）；只读计算
     let tier = state.tier;
     let pwd = req.password.clone();
     let hash = tokio::task::spawn_blocking(move || {
@@ -787,12 +799,13 @@ pub async fn bootstrap(
     .map_err(|e| ApiError::new(10999, StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(ApiError::from)?;
 
-    // 4) 令牌校验并消费（唯一不可逆步骤；Mutex take 原子化并发竞态）
+    // 5) 令牌消费（唯一不可逆步骤；Mutex take 原子化并发竞态）。
+    //    与上面的 peek 分开：并发两个正确请求都可能通过 peek，但只有一个能 take。
     if !state.bootstrap.take_if_valid(&req.token) {
         return Err(ApiError::bootstrap_invalid());
     }
 
-    // 5) 单写事务：事务内复查 owner（防极端竞态）→ INSERT → 同事务落审计
+    // 6) 单写事务：事务内复查 owner（防极端竞态）→ INSERT → 同事务落审计
     let uname = username.clone();
     let now = crate::now_unix();
     state.db.exec(move |conn| {
@@ -943,6 +956,25 @@ mod tests {
             "缺动态口令退成 10001 = 输入框永不出现（2026-12-08 真机 bug）");
     }
 
+    /// ⭐ 源码守卫：首启注册的初始化码预检必须排在 argon2 之前。
+    ///
+    /// 公网暴露后该端点是匿名可打的；顺序反了（先 hash 再验码）任何人都能用
+    /// 错码请求逼我们做一次 19MiB / 2 轮的 argon2 —— 一个廉价的资源放大面。
+    /// 纯行为测试很难度量"顺序"，故直接盯生产段里的调用次序。
+    #[test]
+    fn bootstrap_checks_token_before_argon2() {
+        let src = panel_testutil::production_source(include_str!("auth.rs"));
+        let start = src.find("pub async fn bootstrap(").expect("bootstrap 必须在生产段里");
+        let rest = &src[start..];
+        let end = rest.find("\nfn client_ip(").expect("bootstrap 之后应是 client_ip 定义");
+        let body = &rest[..end];
+        let peek = body.find("bootstrap.peek_valid(").expect("必须先做初始化码预检");
+        let hash = body.find("hash_password(").expect("argon2 哈希必须存在");
+        let take = body.find("bootstrap.take_if_valid(").expect("消费令牌必须存在");
+        assert!(peek < hash, "初始化码预检必须在 argon2 之前（否则匿名端点成了哈希放大器）");
+        assert!(hash < take, "消费令牌必须放在哈希之后、写库之前");
+    }
+
     // ── 无终端初始化：引导令牌「仅 localhost 可取」+ bootstrap 后文件即删 ──
 
     /// 回环判定纯函数：IPv4 127/8 与 IPv6 ::1 视为回环；私有/公网/链路本地都不是回环。
@@ -1062,6 +1094,92 @@ mod tests {
             }),
         ).await.expect("bootstrap 应成功");
         assert!(!tok_path.exists(), "bootstrap 成功后令牌文件必须被删除");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// **行为测试**：公网首启注册只凭一次性码，码错不消耗、码对即建号并焚码。
+    ///
+    /// 这是「安装完直接公开注册页」的核心安全断言：端点本身是匿名的，
+    /// 唯一门禁是 128-bit 初始化码。若有人把 `take_if_valid` 改成恒真、
+    /// 或成功建号后忘了删 root-only 文件，这条会红。
+    #[tokio::test]
+    async fn public_bootstrap_is_gated_by_one_time_code() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("panel-bootpub-{}-{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db_path = base.join("t.db");
+        let tier = panel_core::Tier::Nano;
+        {
+            let mut c = panel_db::open(&db_path, tier, "NORMAL").unwrap();
+            panel_db::migrate::apply(&mut c).unwrap();
+        }
+        let writer = std::sync::Arc::new(
+            panel_db::WriterActor::spawn(db_path.clone(), tier, "NORMAL").unwrap());
+        let pool = std::sync::Arc::new(panel_db::ReadPool::new(&db_path, tier).unwrap());
+        let tasks = std::sync::Arc::new(panel_task::TaskRunner::new(
+            writer.clone(), tier, base.join("tasks"), db_path.clone(), "NORMAL".to_string()));
+        let metrics = std::sync::Arc::new(std::sync::Mutex::new(
+            panel_db::aggregator::Aggregator::new(tier)));
+        let os = panel_os::adapter_with(panel_os::PathOverrides {
+            data_dir: Some(data_dir.clone()),
+            ..Default::default()
+        });
+        let state = std::sync::Arc::new(crate::AppState::new(
+            os, writer, pool, tasks, metrics, tier, None, false, 5,
+            std::time::Duration::from_secs(1800), std::time::Duration::from_secs(43_200),
+            90, 50_000, true, true, "NORMAL".to_string(), 7, false, None,
+            std::sync::Arc::new(|_: &str| Ok::<(), panel_core::PanelError>(())), None));
+
+        let tok = "deadbeefdeadbeefdeadbeefdeadbeef";
+        state.bootstrap.set(tok, crate::auth::BOOTSTRAP_TTL);
+        let tok_path = state.os.paths().data_dir().join("bootstrap.token");
+        std::fs::write(&tok_path, tok).unwrap();
+        let app = crate::routes::build_router(state.clone());
+
+        let post = |token: &str| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/bootstrap")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "token": token,
+                        "username": "owner",
+                        "password": "Tr0ub4dor&3xy",
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap()
+        };
+
+        // ① 错码：401 + 10011，且令牌仍有效（128-bit 枚举不可行，不消耗正确码）
+        let res = tower::ServiceExt::oneshot(app.clone(), post("wrongwrongwrongwrongwrongwrong00"))
+            .await.unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::UNAUTHORIZED, "错码必须拒绝");
+        assert!(state.bootstrap.active(), "错码不得消耗初始化码");
+
+        // ② 正确码：204，owner 落库，root-only 令牌文件被删
+        let res = tower::ServiceExt::oneshot(app.clone(), post(tok)).await.unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT, "正确码应完成初始化");
+        assert!(!tok_path.exists(), "初始化成功后必须删除 bootstrap.token");
+        assert!(!state.bootstrap.active(), "初始化码必须用后即焚");
+
+        // ③ 已初始化：再打注册端点必须 409，不能重建 owner
+        let res = tower::ServiceExt::oneshot(app.clone(), post(tok)).await.unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::CONFLICT, "已有 owner 必须 409");
+
+        // ④ 状态端点翻为已初始化
+        let req = axum::http::Request::builder()
+            .uri("/api/v1/auth/status").body(axum::body::Body::empty()).unwrap();
+        let resp = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(bytes.as_ref()).unwrap();
+        assert_eq!(body["data"]["needs_bootstrap"], serde_json::json!(false));
 
         let _ = std::fs::remove_dir_all(&base);
     }

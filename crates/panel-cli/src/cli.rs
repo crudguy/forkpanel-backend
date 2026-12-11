@@ -158,6 +158,16 @@ pub enum Cmd {
     /// 拒绝 0.0.0.0/0（掩码 0）；域名/CIDR 先过 Rust 同款校验，脚本再 fail-closed 复核。
     /// 卸载模式 `--uninstall` 撤下反代、面板恢复只绑回环。
     Expose {
+        /// 公网 IP + 端口直接暴露：把面板改绑 0.0.0.0，不依赖域名 / nginx。
+        ///
+        /// 与域名反代模式互斥。安装器用它实现「装完即可访问首启注册页」；
+        /// 默认明文 HTTP（IP 无法申请可信证书），加 --self-signed 生成 IP 自签证书
+        /// 并由面板自己终结 TLS。撤销：panel expose --public --uninstall。
+        #[arg(long)] public: bool,
+        /// 公网端口（仅 --public 有意义）。省略 = 沿用当前面板端口。
+        #[arg(long, value_name = "PORT")] port: Option<u16>,
+        /// 非交互确认：把 root 面板绑到 0.0.0.0 是对外暴露动作，脚本 / 安装器必须显式给出。
+        #[arg(long)] yes: bool,
         /// 对外域名（如 panel.example.com）。省略则在终端交互询问。
         #[arg(long, short)] domain: Option<String>,
         /// 允许访问的来源 IPv4 CIDR（可重复，如 -a 1.2.3.4/32）。省略则交互询问。

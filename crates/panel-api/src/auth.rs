@@ -89,6 +89,12 @@ pub fn check_password_policy(pwd: &str) -> Result<()> {
 
 // ═══════════════════════════ 引导令牌 ═══════════════════════════
 
+/// 首启初始化码的有效期：30 分钟。
+///
+/// **唯一事实源**：serve 生成令牌、安装脚本收尾文案、部署文档都引用这个值
+/// （文案里写"30 分钟"而代码是别的数，运维按文案判断就会误判窗口）。
+pub const BOOTSTRAP_TTL: Duration = Duration::from_secs(30 * 60);
+
 /// 一次性引导令牌（128-bit 随机 → 32 位 hex）。
 /// serve 首启发现数据库无 owner 时生成并打印到终端，用户在 Web 首启向导提交。
 pub fn generate_bootstrap_token() -> String {
@@ -122,6 +128,24 @@ impl BootstrapGuard {
     pub fn set(&self, token: &str, ttl: Duration) {
         let s = BootstrapSecret { hash: sid_hash(token), expires_at: Instant::now() + ttl };
         *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+    }
+
+    /// 只校验、不消费。正确且未过期 → true。
+    ///
+    /// 用于把「码是否正确」前移到昂贵的 argon2 口令哈希**之前**：首启注册端点
+    /// 在公网暴露后是匿名的，若先哈希再验码，任何人发一个错码请求都能让我们
+    /// 做一次 19MiB / 2 轮的 argon2 —— 10 次/分钟/IP 的限流挡不住分布式刷。
+    /// 这里只做一次 sha256 + 常数时间比较，成本可忽略；真正的消费仍走
+    /// [`Self::take_if_valid`]（单写事务里原子化的那一步）。
+    pub fn peek_valid(&self, candidate: &str) -> bool {
+        let m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match m.as_ref() {
+            Some(s) => {
+                s.expires_at > Instant::now()
+                    && constant_time_eq(s.hash.as_bytes(), sid_hash(candidate).as_bytes())
+            }
+            None => false,
+        }
     }
 
     /// 校验并消费。正确且未过期 → 立即作废并返回 true。
@@ -1028,7 +1052,29 @@ mod tests {
         let g = BootstrapGuard::new();
         g.set("abcd1234", Duration::ZERO);
         assert!(!g.active(), "ttl=0 即立即过期");
+        assert!(!g.peek_valid("abcd1234"), "过期令牌在预检阶段也必须拒绝");
         assert!(!g.take_if_valid("abcd1234"), "过期令牌必须拒绝");
+    }
+
+    /// 预检只读：`peek_valid` 绝不能消耗令牌，否则「先验码、后哈希」的排序
+    /// 会把正确码在哈希前就烧掉，用户拿着正确的码却建不了 owner。
+    #[test]
+    fn bootstrap_peek_does_not_consume() {
+        let g = BootstrapGuard::new();
+        g.set("abcd1234", Duration::from_secs(60));
+        assert!(g.peek_valid("abcd1234"), "正确的码预检应通过");
+        assert!(g.peek_valid("abcd1234"), "预检必须幂等");
+        assert!(g.active(), "预检不得消耗令牌");
+        assert!(!g.peek_valid("wrong-wrong-wrong"));
+        assert!(g.active(), "错误预检也不得消耗令牌");
+        assert!(g.take_if_valid("abcd1234"), "预检后真正的消费仍应成功");
+        assert!(!g.peek_valid("abcd1234"), "消费后预检必须失败");
+    }
+
+    /// 有效期必须与部署文案一致：30 分钟。改这里就得同步安装脚本与文档。
+    #[test]
+    fn bootstrap_ttl_is_thirty_minutes() {
+        assert_eq!(BOOTSTRAP_TTL, Duration::from_secs(30 * 60));
     }
 
     #[test]

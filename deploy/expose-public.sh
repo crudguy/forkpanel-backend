@@ -19,10 +19,11 @@
 #      “装了就安全”，反而掩盖真实风险；
 #   3) 端口探测跑不起来（ss 输出连表头都没有）→ 拒绝：判据不可信时不能放行，
 #      否则“没检测到 = 没监听”会一路放行会把裸奔判成安全。
-#   4) 尚未完成 owner 初始化（或状态探测不可信）→ 拒绝：官方安装不建账号，首个 owner
-#      走 Web 首启向导；而 bootstrap-token 端点只认 TCP peer 是否 loopback，本反代从
-#      127.0.0.1 转发会让公网请求被当成"本机可信"。先开反代再首启 = 白名单网段内
-#      任何人可抢注一个以 root 运行的面板（内置终端等价 root shell）。
+#   4) 取初始化码的端点（/api/v1/auth/bootstrap-token）必须在 nginx 层精确 deny：
+#      该端点只认 TCP peer 是否 loopback，而本反代从 127.0.0.1 转发 ⇒ peer 恒为回环。
+#      不封死的话，白名单网段内任何人都能读到一次性码并抢注 root 面板。
+#      **注册端点（POST /api/v1/auth/bootstrap）是放行的**：未初始化也能开放反代，
+#      凭据是「安装输出/服务器终端里的一次性初始化码」（30 分钟、用后即焚）。
 #
 # ★ 改动本脚本前请看 `ci/e2e-expose-public.sh`：它在 user namespace 里把 /etc、
 #   /var/lib 换成一次性 tmpfs，用 systemctl / nginx / ss / ufw 的 shim 真跑一遍本脚本，
@@ -69,10 +70,11 @@ usage() {
 注意：
   -a 必须填**具体的**出口网段：不给就拒绝；给掩码 0（如 0.0.0.0/0）等于不设限制，
     同样拒绝（查自己的出口 IP：curl -s ifconfig.me，再按 /32 填）。
-  本机需要有 nginx 与 curl；脚本会连带放行防火墙的 **80 与 443**（80 留给证书续期挑战）。
-  ★ 前置条件：必须**先完成 owner 初始化**再跑本脚本。脚本会向面板的
-    /api/v1/auth/status 确认 needs_bootstrap=false；尚未初始化、服务不可达或响应
-    异常一律拒绝。请先经 SSH 隧道或本机完成首启向导（或 panel init --owner）。
+  本机需要有 nginx；脚本会连带放行防火墙的 **80 与 443**（80 留给证书续期挑战）。
+  ★ 初始化状态：未完成 owner 初始化也可以跑本脚本。生成的 nginx 配置会精确
+    拒绝「取初始化码」端点 /api/v1/auth/bootstrap-token（公网读不到码），
+    但放行注册端点；创建 owner 需要在服务器终端/安装输出里拿到一次性初始化码
+    （30 分钟有效，成功后立即失效）。若连码也丢了，先经 SSH 隧道完成首启。
   本脚本只负责反代本身（自签 / 已有证书 / 不启用 HTTPS）。**自动申请 CA 可信证书**
   请用下面两条入口之一，它们共用同一份四步编排（装反代 → 登记续期钩子 →
   HTTP-01 签发 → 切换证书并重载），不必先建站点再申请证书：
@@ -324,24 +326,15 @@ while IFS= read -r addr; do
 done <<< "$HITS"
 echo "· 面板正在 127.0.0.1:$PORT 监听（本体未对外暴露，符合前提）"
 
-# ── ②' 首启初始化状态（fail-closed 第 4 条）────────────────────────────
-# 判据取后端真实状态而非配置：装完面板还没建 owner 时，若先把反代放出去，
-# /api/v1/auth/bootstrap-token 会把经反代进来的请求当成 loopback peer 放行，
-# 白名单网段内任何人都能读到一次性令牌并抢注 owner。故对外开放前必须
-# 确认 needs_bootstrap=false；curl 失败 / 超时 / 响应里没有明确 false 一律拒绝，
-# 绝不把"探测不到"当成"已经初始化"（与第 3 条同款的判据不可信不放行）。
-need_cmd curl
-STATUS_JSON="$(curl -fsS --max-time 5 "http://127.0.0.1:$PORT/api/v1/auth/status" 2>/dev/null || true)"
-STATUS_COMPACT="$(printf '%s' "$STATUS_JSON" | tr -d '[:space:]')"
-case "$STATUS_COMPACT" in
-  *'"needs_bootstrap":false'*) ;;
-  *) die "面板尚未完成 owner 初始化（或状态探测不可信），拒绝开放公网反代。
-  原因：同机反代会让引导令牌端点误判为 loopback，白名单内可抢注 root 面板。
-  请先在本机或 SSH 隧道完成首启向导（或 panel init --owner/--owner-pass），
-  再确认 curl -s http://127.0.0.1:$PORT/api/v1/auth/status 返回 needs_bootstrap=false 后重跑。
-  应急后门：ssh -L $PORT:127.0.0.1:$PORT <user>@<server>" ;;
-esac
-echo "· owner 已初始化（needs_bootstrap=false）"
+# ── ②' 首启初始化窗口（fail-closed 第 4 条）────────────────────────────
+# 这里**不再**用 /api/v1/auth/status 做「必须先初始化」的硬门（旧方案）。
+# 新模型允许装完直接把首启注册页放出去：注册必须出示一次性初始化码，
+# 码只存在于服务器终端 / root-only 文件里。公网侧真正需要封死的是**取码端点**
+# /api/v1/auth/bootstrap-token —— 它在代码里只认 TCP peer 是否 loopback，
+# 而本反代从 127.0.0.1 转发会让 peer 恒为回环。故这一步的正确性不靠运行时探测，
+# 而靠下面生成的 nginx 配置里那条精确 deny（配置层，重启/换库都不会失效）。
+echo "· 初始化窗口由 nginx 精确封死 /api/v1/auth/bootstrap-token（公网读不到码）"
+echo "  未初始化时注册需要安装输出/服务器终端里的初始化码（30 分钟有效，用后即焚）"
 
 # ── ③ 证书 ──────────────────────────────────────────────────────────────
 if [ "$SELF_SIGNED" -eq 1 ]; then
@@ -504,14 +497,14 @@ NGINX
   cat <<NGINX
     deny all;
 
-    # ── 首启引导端点：公网一律拒绝（纵深防御，不依赖运行时探测）──
-    # 面板的 bootstrap-token 只校验 TCP peer 是否 loopback，而本反代从
+    # ── 取初始化码端点：公网一律拒绝（精确匹配，只封这一条）──
+    # /api/v1/auth/bootstrap-token 只校验 TCP peer 是否 loopback，而本反代从
     # 127.0.0.1 转发 ⇒ peer 恒为回环，端点会把公网请求当本机可信请求。
-    # 即使上面已用 /api/v1/auth/status 做过前置检查，这里仍必须封死：
-    # 脚本跑完后若换库 / 重启重新进入首启态，配置层不能依赖一次性探测结果。
-    # ^~ 前缀匹配同时覆盖 /api/v1/auth/bootstrap 与 /bootstrap-token，
-    # 且优先于下面的普通前缀 location /（^~ 命中后不再检查正则 location）。
-    location ^~ /api/v1/auth/bootstrap {
+    # 必须精确匹配：**不能**用前缀 ^~ /api/v1/auth/bootstrap——那会把注册端点
+    # POST /api/v1/auth/bootstrap 一起封死，未初始化时公网首启页就永远建不了号。
+    # 注册端点本身是安全的：它要求一次性初始化码（128-bit、30 分钟、用后即焚），
+    # 码只在服务器终端 / 安装输出里出现。
+    location = /api/v1/auth/bootstrap-token {
         deny all;
     }
 

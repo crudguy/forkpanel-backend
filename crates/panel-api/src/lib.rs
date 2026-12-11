@@ -136,6 +136,13 @@ pub struct AppState {
     pub db_synchronous: String,
     /// 首启引导令牌（一次性、只存内存）。serve 首启无 owner 时生成。
     pub bootstrap: Arc<crate::auth::BootstrapGuard>,
+    /// 面板自身是否以 TLS 监听（来自 `[server].tls`，serve 注入）。
+    ///
+    /// 为什么不读环境变量：`std::env::set_var` 在多线程 runtime 起来之后调用
+    /// 本身就有数据竞争风险（Rust 2024 已把它标成 unsafe）。Cookie 的 `Secure`
+    /// 判据 = **本字段 || `PANEL_TLS` 环境变量**——后者保留给 nginx 反代场景
+    /// （drop-in 里设 `PANEL_TLS=1`），两者任一为真即加 Secure。
+    pub tls: std::sync::atomic::AtomicBool,
     /// 主密钥（32 字节，内存常驻，不落库）。为 None 时所有"写入真实秘密"的操作被拒绝。
     pub master_key: Option<MasterKey>,
     pub started_at: i64,
@@ -169,6 +176,17 @@ pub fn read_only_from(config_read_only: bool) -> bool {
 }
 
 impl AppState {
+    /// 标记「本次进程以 TLS 监听」。serve 在 `[server].tls` 存在时调用一次；
+    /// 之后 Cookie 自动带 `Secure`（与 `PANEL_TLS` 环境变量取 OR，兼容 nginx 反代）。
+    pub fn set_tls(&self) {
+        self.tls.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 面板自身是否以 TLS 监听（不含 nginx 反代场景的 `PANEL_TLS`）。
+    pub fn tls_active(&self) -> bool {
+        self.tls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// `session_idle` / `session_absolute` / `max_login_attempts` 均来自 `config.toml`
     /// 的 `[security]`。**曾经三者都硬编码于此**——配置项形同虚设，用户改了毫无效果
     /// 却以为生效（与 `read_only` 同一类"假控制"）。`session_*` 与 `max_login_attempts`
@@ -212,6 +230,7 @@ impl AppState {
             ip_limits: Arc::new(crate::ratelimit::IpLimiter::new()),
             read_only,
             bootstrap: Arc::new(crate::auth::BootstrapGuard::new()),
+            tls: std::sync::atomic::AtomicBool::new(false),
             master_key,
             started_at: now_unix(),
             last_snapshot: tokio::sync::RwLock::new(None),

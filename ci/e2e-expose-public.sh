@@ -225,28 +225,24 @@ out=$(bash "$SCRIPT" -d panel.example.com -a 203.0.113.0/24 2>&1); rc=$?
 chk "面板已监听 0.0.0.0 必须拒绝" "$rc" "1"
 chk_has "指出已经暴露在外" "$out" "已经自己暴露"
 
-# ── 4.5 首启引导窗口：未初始化 / 判据不可信一律拒绝（fail-closed 第 4 条）──
-say "== 4.5 首启引导窗口必须封死 =="
+# ── 4.5 首启注册窗口：未初始化也放行，凭据是一次性码 ────────────────────
+# 旧实现是「探测 needs_bootstrap=false 否则拒绝」；新模型允许装完直接公开
+# 首启注册页，安全边界改由「取码端点公网不可达 + 128-bit 一次性码」承担。
+# 这里必须能区分两种实现：若有人把旧硬门加回来，下面的 rc 断言立刻变红。
+say "== 4.5 未初始化也放行（注册靠一次性码，取码端点配置层封死）=="
 setss normal "State   Recv-Q  Send-Q  Local Address:Port  Peer Address:Port" \
              "LISTEN  0       128     127.0.0.1:$PORT    0.0.0.0:*"
 
 setstatus '{"code":0,"data":{"needs_bootstrap":true,"token_active":true}}'
 out=$(bash "$SCRIPT" -d panel.example.com -a 203.0.113.0/24 2>&1); rc=$?
-chk "needs_bootstrap=true 必须拒绝" "$rc" "1"
-chk_has "拒绝原因要点明是首启窗口" "$out" "拒绝开放公网反代"
-
-setstatus '{"code":0,"data":{}}'
-out=$(bash "$SCRIPT" -d panel.example.com -a 203.0.113.0/24 2>&1); rc=$?
-chk "响应里没有明确的 needs_bootstrap:false 必须拒绝" "$rc" "1"
-
-CURL_FAIL=1
-out=$(bash "$SCRIPT" -d panel.example.com -a 203.0.113.0/24 2>&1); rc=$?
-chk "状态探测失败（curl 非 0）必须拒绝" "$rc" "1"
-CURL_FAIL=0
+chk "未初始化也放行（注册靠一次性码）" "$rc" "0"
+chk_has "脚本明确说明码在安装输出/服务器终端" "$out" "安装输出/服务器终端"
+chk_has "脚本说明码的有效期" "$out" "30 分钟"
+chk_not "不得再出现「必须先初始化」的拒绝" "$out" "拒绝开放公网反代"
 
 setstatus '{"code":0,"data":{"needs_bootstrap":false,"token_active":false}}'
 out=$(bash "$SCRIPT" -d panel.example.com -a 203.0.113.0/24 2>&1); rc=$?
-chk "已初始化时放行（前置检查不误伤正常路径）" "$rc" "0"
+chk "已初始化路径同样放行" "$rc" "0"
 if [ "$rc" -ne 0 ]; then say "--------- 输出 ---------"; say "$out"; say "------------------------"; fi
 
 # ── 5. 正常路径：生成什么必须逐条核对 ──────────────────────────────────
@@ -263,21 +259,24 @@ if [ -f "$NGINX_CONF" ]; then
   conf=$(cat "$NGINX_CONF")
   # ⚠ 没有 deny all 就意味着"名单内放行、名单外也放行"——这条是整个脚本的安全底线
   chk_has "配置含 deny all（fail-closed 底线）" "$conf" "deny all;"
-  # 引导端点必须在 nginx 层封死，且判据要指向**该 location 块内**：
+  # 取码端点必须在 nginx 层**精确**封死，且判据要指向**该 location 块内**：
   # 只搜整份文件的 "deny all;" 会命中 server 级白名单那条 ⇒ 恒绿。
   # ⚠ 刻意不用 awk：/etc 被 tmpfs 盖空后 /usr/bin/awk -> /etc/alternatives/awk
-  #   软链断裂，awk 会「凭空消失」，命令替换静默返回空串 ⇒ 下面两条断言恒红
+  #   软链断裂，awk 会「凭空消失」，命令替换静默返回空串 ⇒ 下面的断言恒红
   #   （本仓 install.sh / expose-public.sh 都踩过）。纯 bash 内建提取该块。
   boot_block=""; in_block=0
   while IFS= read -r line; do
-    case "$line" in *"location ^~ /api/v1/auth/bootstrap"*) in_block=1 ;; esac
+    case "$line" in *"location = /api/v1/auth/bootstrap-token"*) in_block=1 ;; esac
     if [ "$in_block" -eq 1 ]; then
       boot_block+="$line"$'\n'
       case "$line" in "    }") break ;; esac
     fi
   done < "$NGINX_CONF"
-  chk_has "配置含引导端点 ^~ location" "$boot_block" "location ^~ /api/v1/auth/bootstrap"
-  chk_has "引导端点块内必须 deny all" "$boot_block" "deny all;"
+  chk_has "配置含取码端点精确 location" "$boot_block" "location = /api/v1/auth/bootstrap-token"
+  chk_has "取码端点块内必须 deny all" "$boot_block" "deny all;"
+  # 注册端点必须保持可达：前缀 ^~ 会连 POST /bootstrap 一起封死，
+  # 未初始化时公网首启页就永远建不了号（旧守卫恰好把这条写反了）。
+  chk_not "注册端点不得被封（不得退回 ^~ 前缀）" "$conf" "location ^~ /api/v1/auth/bootstrap"
   chk_has "allow 网段 1"  "$conf" "allow 203.0.113.0/24;"
   chk_has "allow 网段 2"  "$conf" "allow 198.51.100.7/32;"
   chk_has "反代指向面板回环端口" "$conf" "proxy_pass http://127.0.0.1:$PORT;"
