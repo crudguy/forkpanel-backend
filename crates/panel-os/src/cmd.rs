@@ -439,6 +439,74 @@ pub async fn run(bin: Bin, args: &[&str], opt: CmdOpt) -> Result<CmdOutput> {
     })
 }
 
+/// 执行命令并把 stdout/stderr **直接继承给调用进程**（不捕获、不缓冲）。
+///
+/// 唯一用途：面板终端里的 `panel upgrade` 委托给独立 cgroup 的瞬态单元时，
+/// 用 `systemd-run --pipe` 把单元输出接回当前 PTY，用户就能在终端里直接看到
+/// 下载 / 验签 / 安装的实时进度，而不是另开窗口敲 `journalctl -f`。
+///
+/// 与普通 `run` 的三点差异（故单独入口，避免误用）：
+/// 1. 不收集输出，`CmdOutput.stdout/stderr` 恒为空；
+/// 2. stdin 恒为 `/dev/null`（升级无需交互输入，也不占住终端）；
+/// 3. 超时只 kill systemd-run **客户端**，单元自身在独立 cgroup 继续跑——
+///    调用方不得把超时解释成「升级已中止」。
+///
+/// 安全约束不变：`Bin` 白名单 + argv 直传（无 shell）+ 清环境 + 独立进程组。
+/// `run_as` 在此入口显式拒绝，防止「以为降权了实际没有」（假控制）。
+pub async fn run_inherit(bin: Bin, args: &[&str], opt: CmdOpt) -> Result<CmdOutput> {
+    if opt.run_as.is_some() {
+        return Err(PanelError::Validation {
+            field: "run_as",
+            reason: "run_inherit 不支持降权（仅用于 systemd-run --pipe 委托）".into(),
+        });
+    }
+    let program = bin.resolved()?;
+    let start = std::time::Instant::now();
+
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::inherit());
+    cmd.stderr(Stdio::inherit());
+    cmd.env_clear();
+    cmd.env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    cmd.env("LANG", "C");
+    cmd.env("LC_ALL", "C");
+    for (k, v) in &opt.env {
+        if k == "PATH" || k.starts_with("LD_") { continue; }
+        cmd.env(k, v);
+    }
+    if let Some(dir) = &opt.working_dir { cmd.current_dir(dir); }
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::setsid();
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn().map_err(|e| PanelError::Command {
+        bin: bin.as_str().into(), detail: format!("spawn failed: {e}")
+    })?;
+
+    let (code, timed_out) = match timeout(opt.timeout, child.wait()).await {
+        Ok(Ok(st)) => (exit_code(&st), false),
+        Ok(Err(e)) => { tracing::warn!("wait failed: {e}"); (None, false) }
+        Err(_) => {
+            tracing::warn!("command {:?} timed out after {:?}", bin, opt.timeout);
+            let _ = child.kill().await;
+            (None, true)
+        }
+    };
+    Ok(CmdOutput {
+        code,
+        stdout: String::new(),
+        stderr: String::new(),
+        truncated: false,
+        timed_out,
+        elapsed: start.elapsed(),
+    })
+}
+
 /// 退出码归一化：被信号终止时返回 128+signum（POSIX 惯例）
 fn exit_code(st: &std::process::ExitStatus) -> Option<i32> {
     #[cfg(unix)]

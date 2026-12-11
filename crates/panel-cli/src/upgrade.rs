@@ -14,7 +14,7 @@
 //! 4. 只支持 systemd 安装形态；非 systemd 环境由 `install.sh` 明确报错，本命令回滚。
 
 use panel_core::{PanelError, Result};
-use panel_os::cmd::{run as cmd_run, CmdOpt, CmdOutput};
+use panel_os::cmd::{run as cmd_run, run_inherit, CmdOpt, CmdOutput};
 use panel_os::Bin;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -191,6 +191,12 @@ async fn detach_via_systemd(opts: &Opts) -> Result<()> {
     let mut args: Vec<String> = vec![
         "--unit=panel-upgrade-cli".into(),
         "--collect".into(),
+        // --pipe 把瞬态单元的 stdout/stderr 接到当前进程（这里就是面板终端的
+        // PTY），配合 run_inherit 继承标准输出，升级过程逐行直接显示；
+        // --quiet 抑制 systemd-run 自己的 "Running as unit..." 噪声。
+        // 两者都不改变 cgroup 隔离：真正写二进制 / 重启服务的仍是独立单元。
+        "--pipe".into(),
+        "--quiet".into(),
         "--description=ForkPanel upgrade (from panel terminal)".into(),
         "--setenv=PANEL_UPGRADE_NO_DETACH=1".into(),
         bin.display().to_string(),
@@ -209,18 +215,27 @@ async fn detach_via_systemd(opts: &Opts) -> Result<()> {
         args.push(p.display().to_string());
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = cmd_run(
+    // 用继承 stdio 的出口：单元的下载/验签/安装日志会实时写进当前 PTY。
+    // 超时上限覆盖「下载 120s ×2 + 安装 180s」的最坏路径；超时只代表我们不再
+    // 等待回显，独立单元仍会继续跑完（见 run_inherit 文档），文案不得说成已中止。
+    let out = run_inherit(
         panel_os::Bin::SystemdRun,
         &refs,
-        CmdOpt { timeout: Duration::from_secs(15), ..Default::default() },
+        CmdOpt { timeout: Duration::from_secs(420), ..Default::default() },
     )
     .await?;
-    if out.code != Some(0) {
-        return Err(cmd_err("systemd-run(upgrade)", &out));
+    if out.timed_out {
+        println!("\n==> 终端等待输出已超时；升级仍在独立单元 panel-upgrade-cli 中继续");
+        println!("    页面会在面板重启后自动刷新，无需重新登录");
+        return Ok(());
     }
-    println!("==> 升级已交给独立单元 panel-upgrade-cli（脱离面板沙箱）执行");
-    println!("    查看进度：journalctl -u panel-upgrade-cli -f");
-    println!("    完成后页面会自动刷新，无需重新登录");
+    if out.code != Some(0) {
+        return Err(PanelError::Command {
+            bin: "systemd-run(upgrade)".into(),
+            detail: format!("升级单元退出码 {:?}（上方输出即失败原因）", out.code),
+        });
+    }
+    println!("\n==> 升级完成；页面会自动刷新，无需重新登录");
     Ok(())
 }
 
@@ -512,6 +527,14 @@ mod tests {
             code.contains("--unit=panel-upgrade-cli")
                 && code.contains("PANEL_UPGRADE_NO_DETACH"),
             "委托必须用独立单元并带防递归标记"
+        );
+        assert!(
+            code.contains("--pipe") && code.contains("run_inherit("),
+            "委托必须把单元输出接回当前终端：--pipe + 继承 stdio 的出口缺一不可"
+        );
+        assert!(
+            !code.contains("journalctl -u panel-upgrade-cli"),
+            "进度已直接回显到终端，不得再把 journalctl 手动跟随当作用户步骤"
         );
         let at_detach = code.find("return detach_via_systemd(&opts).await").unwrap();
         let at_check = code.find("if opts.check {").unwrap();
