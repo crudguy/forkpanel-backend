@@ -1,10 +1,11 @@
 # 锁定工具链版本，杜绝「latest stable 突然引入新 deprecation/lint 把 -D warnings 打成错误」
 # 这类移动靶破坏 CI。CI（ci.yml / release.yml）与本地 `make check` 都吃这个文件。
 #
-# 选 1.98.1 的理由：本地开发机默认就是它；它已稳定 try_update（1.80 起），
-# 且尚未把 fetch_update 标记 deprecated——但代码侧已改用 try_update，
-# 即便将来升到更新 stable 也不会再触发该 deprecation。
+# 选 1.100.1 的理由：当前最新 stable（2026-11-25 发布）；本机已实测
+# `cargo clippy --workspace --all-targets -- -D warnings` 与全量测试通过，
+# musl 双目标（x86_64 / aarch64）已安装，release 的 cargo-zigbuild 交叉编译不受影响。
+# 代码已改用 try_update（1.95 起稳定），升版不会再触发 fetch_update 的 deprecation。
 [toolchain]
-channel = "1.98.1"
+channel = "1.100.1"
 targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
 components = ["clippy", "rustfmt"]

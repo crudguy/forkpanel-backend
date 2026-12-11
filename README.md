@@ -1,6 +1,6 @@
 # ForkPanel（叉叉面板）· 轻量 Linux 服务器管理面板 · 后端
 
-**技术栈**：Rust（edition 2021，MSRV 1.98，工具链锁 1.98.1）+ axum + rusqlite(SQLite) + tokio
+**技术栈**：Rust（edition 2021，MSRV 1.98，工具链锁 1.100.1）+ axum + rusqlite(SQLite) + tokio
 **形态**：单文件静态二进制，内嵌前端产物，无运行时依赖，面向低配 Linux VPS 单机部署
 **配套前端**：[forkpanel-frontend](https://github.com/crudguy/forkpanel-frontend)（独立仓库）
 
@@ -239,7 +239,7 @@ L6 任务/调度 tokio 后台任务 · 采样 · 续期 · 备份 · cron
 
 | 路径 | 用途 |
 |---|---|
-| `Cargo.toml` · `Cargo.lock` · `rust-toolchain.toml` | workspace 清单（release：`opt-level=z` / `lto=fat` / `panic=abort` / `strip`）、依赖锁、工具链锁 1.98.1 |
+| `Cargo.toml` · `Cargo.lock` · `rust-toolchain.toml` | workspace 清单（release：`opt-level=z` / `lto=fat` / `panic=abort` / `strip`）、依赖锁、工具链锁 1.100.1 |
 | `Makefile` | 门禁单一事实源：`check: guards lint embed-fresh test`，另有 `guards` / `lint` / `embed-fresh` / `audit` / `e2e-*` |
 | `crates/` | 7 个 crate（下表），业务主体 |
 | `migrations/` | 44 个内嵌 SQL 迁移（编号 + 校验和）；`036_dns_credentials.sql` 只是 DDL，不含凭据值 |
@@ -278,7 +278,7 @@ L6 任务/调度 tokio 后台任务 · 采样 · 续期 · 备份 · cron
 ## 构建与运行
 
 ```bash
-# 需要 Rust 工具链（MSRV 1.98，Cargo.toml 的 rust-version；构建实际用 rust-toolchain.toml 钉的 1.98.1；交叉编译用 cargo-zigbuild 出 musl 静态二进制）
+# 需要 Rust 工具链（MSRV 1.98，Cargo.toml 的 rust-version；构建实际用 rust-toolchain.toml 钉的 1.100.1；交叉编译用 cargo-zigbuild 出 musl 静态二进制）
 cargo build --release
 cargo test  --workspace
 
@@ -318,6 +318,6 @@ panel serve                       # 监听地址取自 config.toml 的 [server].
 
 ## 已知约束
 
-- 构建需 Rust ≥ 1.98（工具链锁在 `rust-toolchain.toml`，当前 1.98.1）；首次构建要拉取 crates.io 依赖，离线环境会失败。
+- 构建需 Rust ≥ 1.98（工具链锁在 `rust-toolchain.toml`，当前 1.100.1）；首次构建要拉取 crates.io 依赖，离线环境会失败。
 - 实跑前务必 `cargo build --bin panel`：`cargo test` 不产生可执行，改完需重新构建二进制再起 `panel serve`（见 deploy/ 部署流程）。
 - 业务层不依赖 IO、核心规则测试集中在 `panel-core/src/lib.rs::tests`：改 core 规则补该处用例即可，勿另建镜像测试。

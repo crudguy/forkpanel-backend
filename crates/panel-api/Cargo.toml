@@ -35,7 +35,6 @@ rand       = "0.8"
 hmac       = "0.12"
 sha2       = "0.10"
 sha1       = "0.10"   # TOTP (RFC 6238)：HMAC-**SHA1**，Google Authenticator 只认 SHA1 档位
-time       = { version = "0.3", features = ["formatting", "parsing"] }
 rusqlite   = { workspace = true }
 
 # 外发 HTTP：本仓唯一用途是设置页「测试连接」——探测 OpenAI 兼容的 /v1/models

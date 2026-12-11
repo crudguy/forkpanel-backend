@@ -6,17 +6,12 @@ members = ["crates/panel-core", "crates/panel-os", "crates/panel-db", "crates/pa
 version = "0.1.0"
 edition = "2021"          # 如需 edition 2024，请将 MSRV 提升到 1.85
 # MSRV 1.98：原子 `try_update`（1.95 才稳定，取代已 deprecated 的 `fetch_update`）要求 ≥1.95；
-# 取 1.98 与本仓 rust-toolchain.toml 锁定的 1.98.1 一致，杜绝「本地绿 / CI 红」的工具链漂移。
+# 1.98 是**下限**（代码在该版本仍可编译）；回归验证用 rust-toolchain.toml 锁定的 1.100.1，
+# 两者刻意不必相同——提升锁定版本不应无谓抬高使用者的 MSRV。
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-panel-core = { path = "crates/panel-core" }
-panel-os   = { path = "crates/panel-os" }
-panel-db   = { path = "crates/panel-db" }
-panel-api  = { path = "crates/panel-api" }
-panel-task = { path = "crates/panel-task" }
-panel-cli  = { path = "crates/panel-cli" }
 # ⚠ 只作 dev-dependency：源码守卫的「生产段」提取器，不进生产构建图
 panel-testutil = { path = "crates/panel-testutil" }
 

@@ -49,13 +49,13 @@ jobs:
           ref: ${{ steps.frontend_pin.outputs.sha }}
           token: ${{ secrets.FRONTEND_REPO_TOKEN || github.token }}
 
-      # 工具链版本 / musl 目标 / clippy 锁定 1.98.1（与仓库根 rust-toolchain.toml 一致）：
+      # 工具链版本 / musl 目标 / clippy 锁定 1.100.1（与仓库根 rust-toolchain.toml 一致）：
       # 显式写死，避免 action 默认拉 latest stable 触发「新 deprecation 把 -D warnings 打成错误」
       # 这类移动靶。本地 rustup 也吃 rust-toolchain.toml，故本地与 CI 工具链完全一致。
       - name: Rust 工具链 + musl 目标
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.98.1"
+          toolchain: "1.100.1"
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
 
       # sccache 作为二级编译缓存（content-addressed，对跨 target / 清缓存后重建更有效）
@@ -87,7 +87,7 @@ jobs:
       - name: 安装 Zig 编译器（cargo-zigbuild 的 linker 后端）
         uses: mlugg/setup-zig@v2
         with:
-          # 钉死版本，理由同 rust 1.98.1：留空（""）会 fallback 到 latest，
+          # 钉死版本，理由同 rust 1.100.1：留空（""）会 fallback 到 latest，
           # 某天 zig 发新版改了 musl/CLI 行为就把发版搞红，属于同一类「移动靶」。
           # 0.16.0 = cargo-zigbuild 维护者 Dockerfile 实际验证过的版本。
           version: "0.16.0"

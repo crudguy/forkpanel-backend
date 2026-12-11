@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.98.1"
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
 
       # 契约 / 权限点 / 包白名单 / UI 守卫 / 内嵌新鲜度五个门禁都需要前端。
@@ -108,7 +108,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.98.1"
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
 
       # RustEmbed 的 #[folder="../../web/dist"] 在编译期要求目录存在；
@@ -136,7 +136,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.98.1"
+          toolchain: "1.100.1"
 
       # 预编译二进制，比 cargo install 快得多
       - uses: taiki-e/install-action@cargo-audit
