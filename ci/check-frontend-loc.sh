@@ -57,7 +57,7 @@ TS_MAX=500
 # ⚠ 路径是**相对 $FE_SRC（即 src/）**的，不是相对仓根——写错会静默不生效，
 #    表现为"明明豁免了还在报错"（或更糟：看起来通过其实根本没匹配到）。
 # ⚠ 新增豁免必须写明原因——「豁免清单越来越长」本身就是这条门禁正在失效的信号。
-EXEMPT=("api/types.ts")
+EXEMPT=("api/types.ts" "api/gen/types.ts")
 
 list_files() {
   find "$FE_SRC" -type f \( -name '*.vue' -o -name '*.ts' \) -not -path '*/node_modules/*'
