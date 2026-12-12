@@ -54,8 +54,23 @@ if [ -z "$FE_SRC" ]; then
 fi
 echo "== 前端源码目录：$FE_SRC =="
 
+# 后端路由提取器：只认 routes.rs 里真实的 `.route("...")` 接线（含换行写法），
+# 并在提取前剔掉 // 注释。不能扫整个 src：行为测试里的 `.uri("...")` 会被误判。
+backend_routes() {
+  python3 - "$1" <<'PY'
+import re
+import sys
+src = "\n".join(line.split("//", 1)[0] for line in open(sys.argv[1], encoding="utf-8"))
+for path in sorted(set(re.findall(r'\.route\(\s*"(/api/v1/[^"]+)"', src))):
+    print(path)
+PY
+}
+
 # ── 抽取后端路由（形如 .route("/api/v1/xxx", get(...))）──
-BACKEND=$(grep -rhoE '"/api/v1/[a-zA-Z0-9/_-]+"' crates/panel-api/src/ 2>/dev/null | tr -d '"' | sort -u)
+# ⚠ 只扫 routes.rs 的真实 `.route("...")` 接线，不能扫整个 src：行为测试里的
+#   `.uri("/api/v1/auth/bootstrap-token")` 会被当成"后端仍暴露该路由"，
+#   已删除的端点会让 [J] 反向断言假红，逼人把契约又写回去（2026-12 实测）。
+BACKEND=$(backend_routes crates/panel-api/src/routes.rs | grep -v '[{}]' | sort -u)
 if [ -z "$BACKEND" ]; then
   # ⚠ P1-1：提取为空绝不能静默通过——路由改用非字面量写法 / 目录迁移 / grep 出错，
   #   都会让 [A][B][F] 三项全跳过仍 PASS（脚本 :51 自己写明「绝不能在此静默通过」）。
@@ -155,8 +170,8 @@ echo "== [F] 模板化路由（{param} / \${expr}）两端形状一致 =="
 #   （${q ? ...} 这类是查询后缀而非路径参数，含 ? 的 ${} 一律截断）。
 # 前提断言：归一化后两端模板形状各需达到一定数量，扫不到即失败——
 #   「恒绿的门禁比没有门禁更危险」，提取塌成 0 绝不能算通过。
-BE_TPL=$(grep -rhoE '"/api/v1/[^"]*"' crates/panel-api/src/ 2>/dev/null \
-  | tr -d '"' | sed -E 's/\{[^}]*\}/#/g' | grep '#' | sort -u)
+BE_TPL=$(backend_routes crates/panel-api/src/routes.rs \
+  | sed -E 's/\{[^}]*\}/#/g' | grep '#' | sort -u)
 FE_TPL=$(grep -rhoE '`/api/v1/[^`]*`' "$FE_SRC" 2>/dev/null \
   | tr -d '`' | sed -E 's/\$\{[^}?]*\}/#/g' | sed -E 's/(\$\{|\?).*//' | grep '#' | sort -u)
 BE_TPL_N=$(printf '%s\n' "$BE_TPL" | grep -c .)
@@ -296,8 +311,7 @@ fi
 #   ⚠ 不再用人工 `comm`——手工比对很容易只看差集的一半，且两边空集时假报一致。
 echo
 echo "== [J] 后端路由必须已在契约中声明（反向断言） =="
-BACKEND_ALL=$(grep -rhoE '"/api/v1/[a-zA-Z0-9_{}/_-]+"' crates/panel-api/src/ 2>/dev/null \
-  | tr -d '"' | sort -u)
+BACKEND_ALL=$(backend_routes crates/panel-api/src/routes.rs | sort -u)
 BACKEND_ALL_N=$(printf '%s\n' "$BACKEND_ALL" | grep -c .)
 if [ "$BACKEND_ALL_N" -lt 100 ]; then
   fail "后端路由提取异常：仅 ${BACKEND_ALL_N} 条（应 ≥100）——字面量写法/目录变了，判据前提不成立"

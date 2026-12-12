@@ -339,7 +339,7 @@ esac
 # 这里再按 /api/v1/auth/status 把入口、隧道、令牌获取方式直接摊在安装输出里。
 # 判据取运行时真实状态，不猜"是不是首次"（升级 / 重装 / 服务没起结论都不同）。
 # 首次（needed）会从 0600 文件读出一次性码并打印；已初始化时绝不打印。
-# 公网访问时页面没有「从文件读取」（取码端点只认回环），故码必须在这里给出。
+# Web 侧没有任何取码通道，首启页只接受手工输入，故码必须在这里给出。
 BOOTSTRAP_STATE="unknown"
 if [ "$RUN_STATE" = "up" ] && command -v curl >/dev/null 2>&1; then
   # --noproxy '*'：本机设了 http_proxy 时 curl 会把回环请求也发去代理 ⇒ 假阴性
@@ -422,7 +422,7 @@ $INIT_TOKEN_GUIDE
     INIT_GUIDE="  下一步｜⚠ 未能确认服务在监听：先按上面的诊断确认服务，再完成初始化
     ① 本机浏览器打开  http://127.0.0.1:$PORT  → 无 owner 时自动进入「初始化面板」
        远程先建隧道  ${C_CMD}ssh -L $PORT:127.0.0.1:$PORT <user>@<server>${C_OFF}
-    ② 初始化码：页面点「从文件读取」（仅本机）或 ${C_CMD}journalctl -u panel -n 50 --no-pager${C_OFF}" ;;
+    ② 初始化码：在服务器本地读取 ${C_CMD}cat $DATA_DIR/bootstrap.token${C_OFF} 或执行 ${C_CMD}journalctl -u panel -n 50 --no-pager${C_OFF}" ;;
 esac
 
 if [ -n "$PUBLIC_URL" ]; then

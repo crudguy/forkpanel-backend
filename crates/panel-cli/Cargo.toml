@@ -34,10 +34,10 @@ rust-embed = { version = "8", features = ["mime-guess", "compression"] }
 
 # 面板自身 TLS（`panel expose --public --self-signed` 用）。
 #
-# 为什么不用 axum-server：它的 `serve` 不会注入 `ConnectInfo`，而 login /
-# bootstrap-token 的回环判定完全依赖真实 TCP peer —— 换成它会让这些端点
-# 全部取不到 peer（回环判据形同虚设，或直接 500）。这里用 tokio-rustls 只做
-# TLS 包装，HTTP 仍交给 hyper-util，由我们显式把 ConnectInfo 塞进请求扩展。
+# 为什么不用 axum-server：它的 `serve` 不会注入 `ConnectInfo`，而 login 的
+# 防暴力分桶与审计里的 `actor_ip` 完全依赖真实 TCP peer —— 换成它会让这些
+# 判据取不到 peer（按错误来源分桶 / 审计丢失真实 IP）。这里用 tokio-rustls
+# 只做 TLS 包装，HTTP 仍交给 hyper-util，由我们显式把 ConnectInfo 塞进请求扩展。
 #
 # ring/aws-lc 的口径与 panel-api 的 reqwest(rustls) 保持一致：aws-lc-rs 已在
 # 生产依赖图里（musl 静态构建已在 CI 跑通），不引入第二套 crypto provider。

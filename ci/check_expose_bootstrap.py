@@ -13,7 +13,7 @@
 ## 为什么需要源码守卫
 
 这条链路的失效方式都是「静默」的：
-  ① 有人把「取码端点必须回环」删掉 —— 公网任何人能读到码并抢注 root 面板；
+  ① 有人把 Web 取码路由重新注册 —— 浏览器/反代又能读到码并抢注 root 面板；
   ② nginx 模板从「精确封 bootstrap-token」退回「前缀封 bootstrap」——
      未初始化时公网首启页永远建不了号（而且是 403，不是报错）；
   ③ 有人把「先验码、后哈希」的顺序调回来 —— 匿名端点成了 argon2 放大器；
@@ -35,6 +35,8 @@ INSTALL = "deploy/install.sh"
 E2E = "ci/e2e-expose-public.sh"
 AUTH = "crates/panel-api/src/auth.rs"
 ROUTES = "crates/panel-api/src/routes/auth.rs"
+ROUTE_DECL = "crates/panel-api/src/routes.rs"
+OPENAPI = "docs/api/openapi.yaml"
 SERVE = "crates/panel-cli/src/cmd/serve.rs"
 DOC = "docs/deployment.md"
 
@@ -81,7 +83,7 @@ def fn_body(src, signature, next_marker):
 
 MAKE = "Makefile"
 E2E_IP = "ci/e2e-expose-public-ip.sh"
-files = {rel: read(rel) for rel in (EXPOSE, INSTALL, E2E, AUTH, ROUTES, SERVE, DOC, MAKE, E2E_IP)}
+files = {rel: read(rel) for rel in (EXPOSE, INSTALL, E2E, AUTH, ROUTES, ROUTE_DECL, OPENAPI, SERVE, DOC, MAKE, E2E_IP)}
 if fail:
     print("✗ check_expose_bootstrap：前提不成立")
     sys.exit(1)
@@ -92,6 +94,8 @@ inst = files[INSTALL]
 e2e = files[E2E]
 auth = strip_comments(files[AUTH])
 routes = strip_comments(files[ROUTES])
+route_decl = strip_comments(files[ROUTE_DECL])
+openapi = files[OPENAPI]
 serve = strip_comments(files[SERVE])
 doc = files[DOC]
 
@@ -105,7 +109,7 @@ if "未初始化时注册需要" in exp and "/api/v1/auth/bootstrap-token" in ex
 else:
     bad("脚本没有把「未初始化也能开放 + 码在终端」说清楚，运维会以为必须先建号")
 
-print("== [2] nginx 模板：精确 deny 取码端点，不得连带封注册端点 ==")
+print("== [2] nginx 模板：纵深防御 deny 历史取码路径，不得连带封注册端点 ==")
 i = exp.find("    location = /api/v1/auth/bootstrap-token {")
 j = exp.find("    }", i) if i >= 0 else -1
 blk = exp[i:j] if i >= 0 and j >= 0 else ""
@@ -114,9 +118,9 @@ if blk.strip():
 else:
     bad("提取不到 `location = /api/v1/auth/bootstrap-token` 块（被改名/退回前缀匹配都会塌成空）")
 if "deny all;" in strip_comments(blk):
-    ok("取码端点块内确有 deny all（公网读不到码）")
+    ok("取码端点块内确有 deny all（旧二进制/误配端点也读不到码）")
 else:
-    bad("取码端点块内没有 deny all（白名单内可读码抢注 root 面板）")
+    bad("取码端点块内没有 deny all（历史端点若被误接回，白名单内仍能读码）")
 if exp_code.count("location = /api/v1/auth/bootstrap-token") == 1:
     ok("精确 location 恰好 1 处")
 else:
@@ -126,12 +130,19 @@ if "location ^~ /api/v1/auth/bootstrap" not in exp_code:
 else:
     bad("出现了前缀 `^~ /api/v1/auth/bootstrap`：注册端点被连带封死，公网首启页建不了号")
 
-print("== [3] 后端接线：取码端点回环硬拒；注册必须消费一次性码并删文件 ==")
-btok = fn_body(routes, "pub async fn bootstrap_token(", "\nfn is_loopback(")
-if btok and "is_loopback" in btok and "forbidden(" in btok:
-    ok("bootstrap_token 在非回环分支返回 403（公网拿不到码）")
+print("== [3] 后端接线：Web 无取码端点；注册必须消费一次性码并删文件 ==")
+if "/api/v1/auth/bootstrap-token" not in route_decl:
+    ok("路由表未注册取码端点（公网/回环都拿不到码）")
 else:
-    bad("bootstrap_token 缺少回环判定 / 403（远程可读到一次性码）")
+    bad("路由表又注册了取码端点——UI 隐藏与 peer 判定都不是机密边界")
+if "pub async fn bootstrap_token(" not in routes:
+    ok("handler 文件未定义取码处理函数")
+else:
+    bad("handler 文件又定义取码处理函数，随时可能被误接线")
+if "/api/v1/auth/bootstrap-token" not in openapi:
+    ok("API 契约未声明取码端点")
+else:
+    bad("openapi.yaml 仍声明取码端点，前后端契约说谎")
 
 boot = fn_body(routes, "pub async fn bootstrap(", "\nfn client_ip(")
 if not boot:
@@ -187,7 +198,7 @@ print("== [6] 脚本 E2E 必须能区分新旧两种实现 ==")
 for needle, desc in [
     ('"needs_bootstrap":true', "未初始化场景"),
     ("未初始化也放行", "未初始化必须放行（旧实现是拒绝）"),
-    ("location = /api/v1/auth/bootstrap-token", "精确取码端点块"),
+    ("location = /api/v1/auth/bootstrap-token", "历史取码路径的纵深防御块"),
     ("注册端点不得被封", "注册端点不得被 nginx 连带拒绝"),
 ]:
     if needle in e2e:
@@ -215,7 +226,8 @@ for needle, desc in [
 print("== [8] 部署文档同步 ==")
 for needle, desc in [
     ("--public", "公网 IP + 端口入口"),
-    ("bootstrap-token", "取码端点的 nginx 约束"),
+    ("bootstrap-token", "历史取码路径的 nginx 纵深防御"),
+    ("无 Web 读取通道", "初始化码不从浏览器读取"),
     ("一次性初始化码", "首启注册的凭据模型"),
 ]:
     if needle in doc:
@@ -226,5 +238,5 @@ for needle, desc in [
 if fail:
     print("✗ check_expose_bootstrap：首启注册窗口接线未通过")
     sys.exit(1)
-print("PASS：公网首启注册 = 一次性码 + 取码端点回环硬拒 + nginx 精确封禁")
+print("PASS：公网首启注册 = 一次性码 + 无 Web 取码通道 + nginx 纵深防御")
 sys.exit(0)

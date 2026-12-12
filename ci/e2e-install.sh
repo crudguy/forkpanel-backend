@@ -34,6 +34,7 @@ bad()  { FAIL=$((FAIL+1)); say "  ✗ $1"; }
 skip() { SKIP=$((SKIP+1)); say "  [skip] $1"; }
 chk()     { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1  实际=[$2] 期望=[$3]"; fi; }
 chk_has() { case "$2" in *"$3"*) ok "$1";; *) bad "$1  输出缺少 [$3]；实际=[$2]";; esac; }
+chk_not() { case "$2" in *"$3"*) bad "$1  不该出现 [$3]；实际=[$2]";; *) ok "$1";; esac; }
 chk_rc()  { if [ "$2" = "$3" ]; then ok "$1 (rc=$2)"; else bad "$1  rc 实际=[$2] 期望=[$3]"; fi; }
 
 # ── 0. 前置：二进制 + user namespace 能力 ────────────────────────────────
@@ -71,6 +72,7 @@ bad()  { FAIL=$((FAIL+1)); say "  ✗ $1"; }
 skip() { SKIP=$((SKIP+1)); say "  [skip] $1"; }
 chk()     { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1  实际=[$2] 期望=[$3]"; fi; }
 chk_has() { case "$2" in *"$3"*) ok "$1";; *) bad "$1  输出缺少 [$3]；实际=[$2]";; esac; }
+chk_not() { case "$2" in *"$3"*) bad "$1  不该出现 [$3]；实际=[$2]";; *) ok "$1";; esac; }
 chk_rc()  { if [ "$2" = "$3" ]; then ok "$1 (rc=$2)"; else bad "$1  rc 实际=[$2] 期望=[$3]"; fi; }
 
 # ── 1. 覆盖安装路径 ──────────────────────────────────────────────────────
@@ -153,7 +155,8 @@ else bad "安装输出里没有『监听端口随机分配为 N』"; fi
 chk_has "安装前打印非阻塞影响摘要" "$out" "将以 root 改动本机"
 chk_has "收尾给出下一步引导"        "$out" "下一步｜"
 chk_has "引导含 SSH 隧道命令"        "$out" "ssh -L"
-chk_has "引导含『从文件读取』令牌入口" "$out" "从文件读取"
+chk_not "引导不得暗示 Web 可取码"     "$out" "从文件读取"
+chk_has "引导指向服务器 root-only 文件" "$out" "bootstrap.token"
 # 颜色：非交互输出必须零 ESC，否则污染 CI 日志并打断按字符串匹配的判据
 case "$out" in
   *$'\033'*) bad "非交互安装输出含 ANSI 转义（CI 日志会被污染）" ;;

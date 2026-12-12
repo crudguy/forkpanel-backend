@@ -337,7 +337,7 @@ pub(crate) fn run(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
             let tok = panel_api::auth::generate_bootstrap_token();
             // 有效期唯一事实源在 panel-api：安装脚本文案与文档都以它为准。
             state.bootstrap.set(&tok, panel_api::auth::BOOTSTRAP_TTL);
-            // 落盘：让看不到终端的本地用户也能初始化（首启页「从文件读取令牌」按钮）。
+            // 落盘：仅供服务器本地管理员错过终端输出时取回；Web 没有任何读取通道。
             // 文件 0600、属 root；bootstrap 成功后删除。落盘失败不阻断 serve（终端打印仍可用）。
             let tok_path = layout.data_dir().join("bootstrap.token");
             if let Err(e) = write_bootstrap_token_file(&tok_path, &tok) {

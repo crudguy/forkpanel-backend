@@ -64,10 +64,10 @@ fn atomic_replace_db(plain: &std::path::Path, db: &std::path::Path) -> Result<()
 
 /// 把一次性引导令牌明文落盘（权限 0600、进程用户即属主）。
 ///
-/// 目的：让**看不到终端输出**的本地用户也能初始化——首启页「从文件读取令牌」按钮
-/// 经 `GET /api/v1/auth/bootstrap-token`（仅 localhost）取到这里的明文。
+/// 目的：让管理员错过终端输出时仍能在**服务器本地**取回码（root-only 文件）。
+/// Web 侧刻意没有读取通道：首启页只接受手工输入，不能从浏览器读这个文件。
 /// 与内存守卫不同，这是磁盘上的明文，故权限必须 0600；面板以 root 运行、进程用户即
-/// 文件属主，同机非 root 进程读不到。文件在 bootstrap 成功后由端点删除。
+/// 文件属主，同机非 root 进程读不到。文件在 bootstrap 成功后由注册端点删除。
 fn write_bootstrap_token_file(path: &std::path::Path, tok: &str) -> std::io::Result<()> {
     std::fs::write(path, tok)?;
     // 权限收紧走 `panel_os::fs::set_mode`，平台条件编译只允许出现在 OS 抽象层内

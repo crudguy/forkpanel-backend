@@ -3,10 +3,9 @@
 //! # 为什么不用 axum-server
 //!
 //! `axum::serve` 的 `into_make_service_with_connect_info::<SocketAddr>()` 会为每个
-//! 请求注入真实 TCP 对端；`login` 的防暴力、`bootstrap-token` 的「仅回环可取」、
-//! 审计里的 `actor_ip` 全都靠它。axum-server 的 TLS accept 不提供 ConnectInfo，
-//! 换过去会让这些判据**静默失效**（回环判定拿不到 peer ⇒ 要么一律 403、要么
-//! 一律当成可信）。
+//! 请求注入真实 TCP 对端；`login` 的防暴力与审计里的 `actor_ip` 全都靠它。
+//! axum-server 的 TLS accept 不提供 ConnectInfo，换过去会让这些判据**静默失效**
+//! （来源判定拿不到 peer ⇒ 防暴力按错误 IP 分桶、审计丢失真实来源）。
 //!
 //! 所以这里只把「TLS 包装」交给 tokio-rustls，HTTP 仍走 hyper-util，并且由本
 //! 模块在进入 Router 之前显式 `insert(ConnectInfo(peer))` —— 与明文路径同语义。
