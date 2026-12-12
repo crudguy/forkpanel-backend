@@ -20,6 +20,17 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// 升级后未初始化时的取码/重生成指引模板。
+///
+/// `%s` 只是 data_dir 的显示占位，不是 shell 引号；路径由安装配置决定，
+/// 在 server 上执行时必须带 sudo（文件是 0600 root-only）。
+pub(crate) const UPGRADE_BOOTSTRAP_GUIDE: &str = "\
+初始化码取用/恢复入口（仅当尚未创建 owner 时需要）：Web 没有读取通道，码在服务器 root-only 文件。
+  查看初始化码：sudo cat %s/bootstrap.token
+  查看启动日志：sudo journalctl -u panel -n 50 --no-pager
+  过期或丢失（仅当尚无 owner）：sudo systemctl restart panel   # 重启会重新生成，旧码作废
+⚠ 初始化码 30 分钟有效，创建 owner 后立即失效；不要把输出存进公开日志/共享终端。";
+
 const DEFAULT_BASE: &str = "https://github.com/crudguy/forkpanel-backend/releases/download";
 const API_LATEST: &str = "https://api.github.com/repos/crudguy/forkpanel-backend/releases/latest";
 /// 与 `deploy/get-panel.sh` 内嵌的 RELEASE_PUBKEY 是同一把；由文档一致性门禁比对。
@@ -55,6 +66,40 @@ fn cmd_err(label: &str, out: &CmdOutput) -> PanelError {
         panel_core::sanitize::stderr(&out.stderr)
     };
     PanelError::Command { bin: label.to_string(), detail }
+}
+
+/// 升级成功后，若 `<data_dir>/bootstrap.token` 仍在，说明 owner 还没初始化完。
+///
+/// 这里不猜状态：token 文件是 serve 启动时的唯一落盘物，成功注册后会被 handler
+/// 删除；文件在 = 仍可能可用（或过期但还没重新生成）。两种情况下用户都需要知道
+/// 去哪取码 / 怎么重生成，否则升级完就找不到入口。
+///
+/// 只打印 token 文件的**当前值**，不宣称它一定有效——30 分钟 TTL 在 serve 侧，
+/// 升级命令没有读取内存态的通道；过期提示用重启命令给出。
+fn print_bootstrap_hint_if_needed(data_dir: &Path) {
+    let token_path = data_dir.join("bootstrap.token");
+    // install.sh 刚重启过服务：serve 要等 migration + owner 查询完成才落盘。
+    // 不等待就可能把"文件还没写出来"误报成"已初始化"，用户依然找不到码。
+    // 最多等 10 秒，超时后给出重生成命令，不把升级判成失败。
+    let mut token = String::new();
+    for _ in 0..20 {
+        token = std::fs::read_to_string(&token_path)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if !token.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    println!();
+    if token.is_empty() {
+        println!("· 未检测到未完成的一次性初始化码文件（可能已初始化，或重启后尚未落盘）");
+        println!("  若确实尚未初始化，请在服务器执行：sudo systemctl restart panel（会重新生成码）");
+    } else {
+        println!("· 一次性初始化码（30 分钟有效，创建 owner 后立即失效）：{token}");
+    }
+    println!("{}", UPGRADE_BOOTSTRAP_GUIDE.replace("%s", &data_dir.display().to_string()));
 }
 
 async fn fetch_latest() -> Result<(String, bool, Option<String>)> {
@@ -436,12 +481,56 @@ async fn run_async(opts: Opts) -> Result<()> {
 
     println!("    ✓ 服务已启动（systemd active）");
     println!("升级完成：{current} → {tag}（备份保留在 {}）", bak.display());
+    // 首次安装/升级后还没建 owner 时，用户最容易在这里断线：Web 里没有取码入口，
+    // 终端输出若没跟上就再也找不到码。按 token 文件是否存在给出取码/重生成指引。
+    print_bootstrap_hint_if_needed(&opts.data_dir);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 升级后取码指引必须同时回答三个问题：去哪看、丢了怎么办、为什么不能从 Web 拿。
+    #[test]
+    fn upgrade_bootstrap_guide_has_recovery_paths() {
+        let guide = UPGRADE_BOOTSTRAP_GUIDE;
+        for needle in [
+            "Web 没有读取通道",
+            "sudo cat %s/bootstrap.token",
+            "sudo journalctl -u panel -n 50 --no-pager",
+            "sudo systemctl restart panel",
+            "30 分钟有效",
+            "创建 owner 后立即失效",
+        ] {
+            assert!(guide.contains(needle), "升级取码指引缺少：{needle}");
+        }
+        let rendered = guide.replace("%s", "/var/lib/forkpanel");
+        assert!(rendered.contains("sudo cat /var/lib/forkpanel/bootstrap.token"));
+        assert!(!rendered.contains("%s"), "占位符必须被真实 data_dir 替换");
+    }
+
+    /// 纯指引写对了却没接到成功路径 = 假控制。判据读生产源码（剔注释/测试块）。
+    #[test]
+    fn bootstrap_hint_is_wired_after_upgrade_success() {
+        let code = panel_testutil::production_source(include_str!("upgrade.rs"));
+        assert_eq!(
+            code.matches("print_bootstrap_hint_if_needed(&opts.data_dir)").count(),
+            1,
+            "升级成功路径必须恰好调用一次初始化码提示"
+        );
+        let done = code.find("println!(\"升级完成").expect("升级完成文案存在");
+        let hint = code.find("print_bootstrap_hint_if_needed(&opts.data_dir)").unwrap();
+        assert!(done < hint, "提示必须排在升级完成文案之后，不能只在失败分支出现");
+        assert!(
+            code.contains("std::fs::read_to_string(&token_path)"),
+            "提示函数必须真的读 token 文件，不能只打印一句泛泛的说明"
+        );
+        assert!(
+            code.contains("UPGRADE_BOOTSTRAP_GUIDE.replace("),
+            "提示函数必须输出带 sudo 命令的完整指引"
+        );
+    }
 
     /// P0-9 同型：回滚失败时**不得**宣称「已回滚」。
     #[test]

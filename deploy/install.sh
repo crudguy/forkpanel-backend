@@ -168,7 +168,9 @@ if [ -d "$SUDO_BIN_DIR" ] && [ -w "$SUDO_BIN_DIR" ]; then
     fi
   done
 else
-  echo "· ⚠ $SUDO_BIN_DIR 不可写：sudo 下请写全路径 sudo $PREFIX/bin/$n" >&2
+  # 这里在 for 循环之外，$n 早已不存在；set -u 下引用它会把「软链没建成」
+  # 从一句告警升级成整条安装失败（userns / 只读 /usr/bin 必踩）。
+  echo "· ⚠ $SUDO_BIN_DIR 不可写：sudo 下请写全路径 sudo $PREFIX/bin/panel（forkpanel/fp 同理）" >&2
 fi
 
 # 公网暴露脚本（面板仍绑回环，由它做 nginx 反代 + 防火墙白名单，绝不裸奔到公网）
@@ -396,9 +398,14 @@ case "$BOOTSTRAP_STATE:$RUN_STATE" in
     if [ -n "$BOOTSTRAP_TOKEN" ]; then
       INIT_TOKEN_GUIDE="    一次性初始化码（仅本次显示，30 分钟有效，创建 owner 后立即失效）：
     ${C_CMD}${BOOTSTRAP_TOKEN}${C_OFF}
-    ⚠ 请勿把安装输出存进公开 CI 日志/共享终端；丢了就在服务器执行 sudo journalctl -u panel -n 50 --no-pager"
+    后续查看：${C_CMD}sudo cat $DATA_DIR/bootstrap.token${C_OFF}（root-only 文件）
+    启动日志：${C_CMD}sudo journalctl -u panel -n 50 --no-pager${C_OFF}
+    过期/丢失且仍未初始化：${C_CMD}sudo systemctl restart panel${C_OFF}（重新生成，旧码作废）
+    ⚠ 请勿把安装输出存进公开 CI 日志/共享终端"
     else
-      INIT_TOKEN_GUIDE="    初始化码未能从 $DATA_DIR/bootstrap.token 读取：请在服务器执行 sudo journalctl -u panel -n 50 --no-pager"
+      INIT_TOKEN_GUIDE="    初始化码未能从 $DATA_DIR/bootstrap.token 读取：
+    请在服务器执行 ${C_CMD}sudo journalctl -u panel -n 50 --no-pager${C_OFF}
+    仍未初始化时可 ${C_CMD}sudo systemctl restart panel${C_OFF} 重新生成（旧码作废）"
     fi
     if [ -n "$PUBLIC_URL" ]; then
       INIT_OPEN_GUIDE="    ① 浏览器打开 ${C_CMD}$PUBLIC_URL${C_OFF} → 自动进入「初始化面板」
@@ -422,7 +429,8 @@ $INIT_TOKEN_GUIDE
     INIT_GUIDE="  下一步｜⚠ 未能确认服务在监听：先按上面的诊断确认服务，再完成初始化
     ① 本机浏览器打开  http://127.0.0.1:$PORT  → 无 owner 时自动进入「初始化面板」
        远程先建隧道  ${C_CMD}ssh -L $PORT:127.0.0.1:$PORT <user>@<server>${C_OFF}
-    ② 初始化码：在服务器本地读取 ${C_CMD}sudo cat $DATA_DIR/bootstrap.token${C_OFF} 或执行 ${C_CMD}sudo journalctl -u panel -n 50 --no-pager${C_OFF}" ;;
+    ② 初始化码：在服务器本地读取 ${C_CMD}sudo cat $DATA_DIR/bootstrap.token${C_OFF} 或执行 ${C_CMD}sudo journalctl -u panel -n 50 --no-pager${C_OFF}
+       过期/丢失且仍未初始化：${C_CMD}sudo systemctl restart panel${C_OFF}（重新生成，旧码作废）" ;;
 esac
 
 if [ -n "$PUBLIC_URL" ]; then

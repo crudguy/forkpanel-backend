@@ -157,6 +157,10 @@ chk_has "收尾给出下一步引导"        "$out" "下一步｜"
 chk_has "引导含 SSH 隧道命令"        "$out" "ssh -L"
 chk_not "引导不得暗示 Web 可取码"     "$out" "从文件读取"
 chk_has "引导指向服务器 root-only 文件" "$out" "bootstrap.token"
+chk_has "引导给出后续查看命令"        "$out" "sudo cat /var/lib/forkpanel/bootstrap.token"
+chk_has "引导给出日志查看命令"        "$out" "sudo journalctl -u panel -n 50 --no-pager"
+chk_has "引导给出重生成命令"          "$out" "sudo systemctl restart panel"
+chk_has "引导说明旧码作废"            "$out" "旧码作废"
 # 颜色：非交互输出必须零 ESC，否则污染 CI 日志并打断按字符串匹配的判据
 case "$out" in
   *$'\033'*) bad "非交互安装输出含 ANSI 转义（CI 日志会被污染）" ;;

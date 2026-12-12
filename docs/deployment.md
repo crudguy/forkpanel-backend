@@ -134,9 +134,15 @@ PANEL_MIRRORS=https://mirror-a.example.com/latest,https://mirror-b.example.com/l
 
 > **装完不必先翻日志**：`install.sh` 收尾按 `/api/v1/auth/status` 判断初始化状态，
 > 首次会从 `<data_dir>/bootstrap.token`（0600、root-only）读出初始化码并直接显示在
-> 安装输出里，同时给出公网地址（或 `ssh -L` 命令）。升级/已初始化时不会打印码。
-> ⚠ 请勿把带码的安装输出存进公开 CI 日志 / 共享终端；码丢了可在服务器执行
-> `journalctl -u panel` 或重启面板服务重新生成。
+> 安装输出里，同时给出公网地址（或 `ssh -L` 命令）。已初始化时不会打印码。
+> **命令行 `panel upgrade` 后若仍未初始化，同样会在升级输出里显示当前码**，并给出后续入口。
+> ⚠ 请勿把带码的安装/升级输出存进公开 CI 日志 / 共享终端。后续查看与恢复：
+>
+> ```bash
+> sudo cat /var/lib/forkpanel/bootstrap.token         # 取当前码（root-only）
+> sudo journalctl -u panel -n 50 --no-pager           # 服务器终端里的启动横幅
+> sudo systemctl restart panel                        # 仅当仍无 owner：重新生成，旧码作废
+> ```
 
 首次启动且库中无 owner 时，服务日志会打印醒目横幅：
 
@@ -1036,6 +1042,8 @@ sudo panel uninstall
 > 这样存量实例无需手改配置就能用上 Web 升级。启动时若仍读到该旧值会打印一行迁移提示。
 > 命令行 `panel upgrade` 不受此开关影响——包括面板内嵌终端（会自动委托给独立单元执行），
 > 也是网络中断时唯一可靠的恢复路径，所以**不要**因为有了 Web 升级就关掉 SSH。
+> 升级重启后若库中仍无 owner，升级输出会打印当前一次性初始化码及取码/重生成命令；
+> 已初始化则不会打印。Web 侧始终没有取码端点（见 §2.2）。
 
 卸载保留 `/var/lib/forkpanel`、`/etc/forkpanel`、`/var/log/forkpanel`（含账号与数据），确认后自行删除。
 源码树里的 `deploy/uninstall.sh` 是同一实现的薄包装（有二进制时直接 `exec panel uninstall`），仅供习惯相对路径的人使用。

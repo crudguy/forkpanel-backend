@@ -38,6 +38,7 @@ ROUTES = "crates/panel-api/src/routes/auth.rs"
 ROUTE_DECL = "crates/panel-api/src/routes.rs"
 OPENAPI = "docs/api/openapi.yaml"
 SERVE = "crates/panel-cli/src/cmd/serve.rs"
+UPGRADE = "crates/panel-cli/src/upgrade.rs"
 DOC = "docs/deployment.md"
 
 fail = 0
@@ -65,6 +66,49 @@ def strip_comments(text):
     return "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
 
 
+def production_source(text):
+    """剔注释 + 按花括号配对剥掉 `#[cfg(test)]` 块（与 Rust 侧 panel_testutil 同语义）。
+
+    ⚠ 不能只 strip_comments：测试模块里为了钉接线写的断言字符串本身就含
+    `print_bootstrap_hint_if_needed(&opts.data_dir)`，生产调用被注释掉时守卫仍绿
+    ——「判据指向测试」的恒绿变种。也不能简单 split("#[cfg(test)]")：生产函数
+    可能写在测试块之后。这里按花括号计数精确剥离。
+    """
+    lines = [
+        l for l in text.splitlines()
+        if not l.lstrip().startswith(("//", "/*", "*"))
+    ]
+    out = []
+    i = 0
+    while i < len(lines):
+        if lines[i].lstrip().startswith("#[cfg(test)]"):
+            i += 1
+            while i < len(lines) and lines[i].lstrip().startswith("#["):
+                i += 1
+            if i < len(lines) and (
+                lines[i].lstrip().startswith("mod ")
+                or lines[i].lstrip().startswith("fn ")
+                or "{" in lines[i]
+            ):
+                if "{" not in lines[i]:
+                    i += 1
+                    if i >= len(lines) or not lines[i].lstrip().startswith("{"):
+                        continue
+                depth = 0
+                while i < len(lines):
+                    depth += lines[i].count("{") - lines[i].count("}")
+                    i += 1
+                    if depth == 0:
+                        break
+                continue
+        out.append(lines[i])
+        i += 1
+    result = "\n".join(out)
+    if not result and text.strip():
+        raise RuntimeError("production_source 产出为空——测试块剥离写坏了，守卫整体失效")
+    return result
+
+
 def between(text, start, end):
     i = text.find(start)
     if i < 0:
@@ -83,7 +127,7 @@ def fn_body(src, signature, next_marker):
 
 MAKE = "Makefile"
 E2E_IP = "ci/e2e-expose-public-ip.sh"
-files = {rel: read(rel) for rel in (EXPOSE, INSTALL, E2E, AUTH, ROUTES, ROUTE_DECL, OPENAPI, SERVE, DOC, MAKE, E2E_IP)}
+files = {rel: read(rel) for rel in (EXPOSE, INSTALL, E2E, AUTH, ROUTES, ROUTE_DECL, OPENAPI, SERVE, UPGRADE, DOC, MAKE, E2E_IP)}
 if fail:
     print("✗ check_expose_bootstrap：前提不成立")
     sys.exit(1)
@@ -97,6 +141,7 @@ routes = strip_comments(files[ROUTES])
 route_decl = strip_comments(files[ROUTE_DECL])
 openapi = files[OPENAPI]
 serve = strip_comments(files[SERVE])
+upg = production_source(files[UPGRADE])
 doc = files[DOC]
 
 print("== [1] 反代脚本：不再用「必须先初始化」当硬门，且说清新模型 ==")
@@ -184,6 +229,8 @@ for needle, desc in [
     ("PANEL_PUBLIC", "提供关闭开关（PANEL_PUBLIC=0）"),
     ("bootstrap.token", "从 root-only 文件读取一次性码"),
     ("创建 owner 后立即失效", "明说码用后即焚"),
+    ("后续查看：", "安装后告诉用户去哪看码"),
+    ("sudo systemctl restart panel", "过期/丢失且未初始化时如何重生成"),
 ]:
     if needle in inst:
         ok(f"install.sh 包含：{desc}")
@@ -229,11 +276,32 @@ for needle, desc in [
     ("bootstrap-token", "历史取码路径的 nginx 纵深防御"),
     ("无 Web 读取通道", "初始化码不从浏览器读取"),
     ("一次性初始化码", "首启注册的凭据模型"),
+    ("后若仍未初始化", "升级后未初始化也要展示码"),
 ]:
     if needle in doc:
         ok(f"deployment.md 写明：{desc}")
     else:
         bad(f"deployment.md 缺少：{desc}（{needle}）")
+
+print("== [9] 升级后未初始化也要给取码入口 ==")
+for needle, desc in [
+    ("print_bootstrap_hint_if_needed(&opts.data_dir)", "升级成功路径接线了初始化码提示"),
+    ("UPGRADE_BOOTSTRAP_GUIDE", "提示文案是唯一常量，不是散落的 print"),
+    ("std::fs::read_to_string(&token_path)", "真的读 root-only token 文件"),
+    ("sudo cat %s/bootstrap.token", "给出后续查看命令"),
+    ("sudo journalctl -u panel -n 50 --no-pager", "给出日志入口"),
+    ("sudo systemctl restart panel", "给出过期/丢失后的重生成命令"),
+    ("30 分钟有效", "说明有效期"),
+    ("创建 owner 后立即失效", "说明用后即焚"),
+]:
+    if needle in upg:
+        ok(f"升级链路包含：{desc}")
+    else:
+        bad(f"升级链路缺少：{desc}（{needle}）")
+if "Web 没有读取通道" not in upg:
+    bad("升级提示没说清 Web 无取码通道，用户可能继续去浏览器里找按钮")
+else:
+    ok("升级提示明说 Web 无取码通道")
 
 if fail:
     print("✗ check_expose_bootstrap：首启注册窗口接线未通过")

@@ -38,6 +38,7 @@ skip(){ SKIP=$((SKIP+1)); say "  [skip] $1"; }
 chk()    { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 实际=[$2] 期望=[$3]"; fi; }
 chk_rc() { if [ "$2" = "$3" ]; then ok "$1 (rc=$2)"; else bad "$1 rc 实际=[$2] 期望=[$3]"; fi; }
 chk_has(){ case "$2" in *"$3"*) ok "$1";; *) bad "$1 缺少 [$3]；实际=[$(printf '%s' "$2" | tail -3 | tr '\n' ' ')]";; esac; }
+chk_not(){ case "$2" in *"$3"*) bad "$1 不该出现 [$3]；实际=[$(printf '%s' "$2" | tail -3 | tr '\n' ' ')]";; *) ok "$1";; esac; }
 say() { printf '%s\n' "$*"; }
 
 ip link set lo up 2>/dev/null || { say "  ✗ 无法启用 lo"; exit 1; }
@@ -160,7 +161,12 @@ grep -Eq "start panel|restart panel" /tmp/up-shim/calls.log \
   && bad "篡改包竟触发了 install.sh（start/restart panel 已被调用）" || ok "包内 install.sh 未被执行"
 cp /tmp/good.tar /tmp/up-srv/v0.1.0/panel-linux-amd64.tar.gz
 
-say "== 3. 正常升级：install.sh 成功 =="
+say "== 3. 正常升级：install.sh 成功；未初始化必须展示初始化码 =="
+# shim 里的 systemctl 不真的起面板，所以手工放一个 token 文件模拟「升级重启后仍无 owner」。
+# 升级命令只读这个文件，不猜状态；文件在就必须把取码/重生成入口说清。
+UP_TOKEN=abcdef0123456789abcdef0123456789
+printf '%s\n' "$UP_TOKEN" > /var/lib/forkpanel/bootstrap.token
+chmod 0600 /var/lib/forkpanel/bootstrap.token
 out=$(up --version 0.1.0 $BASE); rc=$?
 chk_rc "升级退出码" "$rc" "0"
 chk_has "升级完成" "$out" "升级完成"
@@ -168,6 +174,20 @@ chk_has "升级完成" "$out" "升级完成"
 chk "备份内容 == 升级前二进制" \
   "$(sha256sum /usr/local/bin/panel.bak | cut -d' ' -f1)" "$SHA_OLD"
 grep -Eq "start panel|restart panel" /tmp/up-shim/calls.log && ok "install.sh 已拉起服务" || bad "install.sh 未拉起服务"
+chk_has "升级后未初始化展示实际初始化码" "$out" "$UP_TOKEN"
+chk_has "升级提示给出取码文件" "$out" "sudo cat /var/lib/forkpanel/bootstrap.token"
+chk_has "升级提示给出日志入口" "$out" "sudo journalctl -u panel -n 50 --no-pager"
+chk_has "升级提示给出重生成命令" "$out" "sudo systemctl restart panel"
+chk_has "升级提示说明 30 分钟有效" "$out" "30 分钟有效"
+chk_has "升级提示说明用后即焚" "$out" "创建 owner 后立即失效"
+chk_has "升级提示明说无 Web 取码通道" "$out" "Web 没有读取通道"
+
+say "== 3b. 已初始化（token 文件已删）不得再展示旧码 =="
+rm -f /var/lib/forkpanel/bootstrap.token
+out=$(up --version 0.1.0 $BASE); rc=$?
+chk_rc "重复升级退出码" "$rc" "0"
+chk_not "已初始化不应展示旧初始化码" "$out" "$UP_TOKEN"
+chk_has "无 token 时如实说明未检测到" "$out" "未检测到未完成的一次性初始化码文件"
 
 say "== 4. install.sh 失败：必须回滚 =="
 # 先把当前二进制换成一个**不同内容**的标记文件：否则新旧都是同一个 release 二进制，
