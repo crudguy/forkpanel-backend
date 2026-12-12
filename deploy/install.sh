@@ -291,8 +291,8 @@ fi
 if [ "$START_OK" != "true" ]; then
   RUN_STATE="failed"
   echo "· ⚠ 服务已安装，但本次自动启动失败。看真实原因（常见：端口 $PORT 被占用 / 配置有误）：" >&2
-  echo "      ${C_CMD}journalctl -u panel -n 50 --no-pager${C_OFF}" >&2
-  echo "      ${C_CMD}systemctl status panel --no-pager${C_OFF}" >&2
+  echo "      ${C_CMD}sudo journalctl -u panel -n 50 --no-pager${C_OFF}" >&2
+  echo "      ${C_CMD}sudo systemctl status panel --no-pager${C_OFF}" >&2
 elif wait_port_up "$PORT"; then
   echo "· 服务已自动启动（端口 $PORT 已在监听）"
 else
@@ -301,8 +301,8 @@ else
   echo "· 服务已安装、启动命令已下发，但端口 $PORT 尚未进入监听。" >&2
   echo "  （Type=simple 单元 fork 即算成功，起来又立刻退出的情况未必反映到退出码里。）" >&2
   echo "  请按下面第 1 步确认实际状态：" >&2
-  echo "      ${C_CMD}systemctl status panel --no-pager${C_OFF}" >&2
-  echo "      ${C_CMD}journalctl -u panel -n 50 --no-pager${C_OFF}" >&2
+  echo "      ${C_CMD}sudo systemctl status panel --no-pager${C_OFF}" >&2
+  echo "      ${C_CMD}sudo journalctl -u panel -n 50 --no-pager${C_OFF}" >&2
 fi
 
 # 外部探活：Restart=on-failure 只覆盖「进程死了」，不覆盖「活着但不服务」
@@ -329,8 +329,8 @@ fi
 
 case "$RUN_STATE" in
   up)      echo "· 服务已启动并在端口 $PORT 监听" ;;
-  unknown) echo "· ⚠ 启动命令已下发，但端口 $PORT 尚未监听：${C_CMD}systemctl status panel --no-pager${C_OFF}" >&2 ;;
-  *)       echo "· ⚠ 已安装但本次未启动：${C_CMD}journalctl -u panel -n 50 --no-pager${C_OFF}" >&2 ;;
+  unknown) echo "· ⚠ 启动命令已下发，但端口 $PORT 尚未监听：${C_CMD}sudo systemctl status panel --no-pager${C_OFF}" >&2 ;;
+  *)       echo "· ⚠ 已安装但本次未启动：${C_CMD}sudo journalctl -u panel -n 50 --no-pager${C_OFF}" >&2 ;;
 esac
 
 # ── 收尾：把"下一步做什么"按真实运行态说清 ────────────────────────────
@@ -396,9 +396,9 @@ case "$BOOTSTRAP_STATE:$RUN_STATE" in
     if [ -n "$BOOTSTRAP_TOKEN" ]; then
       INIT_TOKEN_GUIDE="    一次性初始化码（仅本次显示，30 分钟有效，创建 owner 后立即失效）：
     ${C_CMD}${BOOTSTRAP_TOKEN}${C_OFF}
-    ⚠ 请勿把安装输出存进公开 CI 日志/共享终端；丢了就在服务器执行 journalctl -u panel"
+    ⚠ 请勿把安装输出存进公开 CI 日志/共享终端；丢了就在服务器执行 sudo journalctl -u panel -n 50 --no-pager"
     else
-      INIT_TOKEN_GUIDE="    初始化码未能从 $DATA_DIR/bootstrap.token 读取：请在服务器执行 journalctl -u panel -n 50 --no-pager"
+      INIT_TOKEN_GUIDE="    初始化码未能从 $DATA_DIR/bootstrap.token 读取：请在服务器执行 sudo journalctl -u panel -n 50 --no-pager"
     fi
     if [ -n "$PUBLIC_URL" ]; then
       INIT_OPEN_GUIDE="    ① 浏览器打开 ${C_CMD}$PUBLIC_URL${C_OFF} → 自动进入「初始化面板」
@@ -422,7 +422,7 @@ $INIT_TOKEN_GUIDE
     INIT_GUIDE="  下一步｜⚠ 未能确认服务在监听：先按上面的诊断确认服务，再完成初始化
     ① 本机浏览器打开  http://127.0.0.1:$PORT  → 无 owner 时自动进入「初始化面板」
        远程先建隧道  ${C_CMD}ssh -L $PORT:127.0.0.1:$PORT <user>@<server>${C_OFF}
-    ② 初始化码：在服务器本地读取 ${C_CMD}cat $DATA_DIR/bootstrap.token${C_OFF} 或执行 ${C_CMD}journalctl -u panel -n 50 --no-pager${C_OFF}" ;;
+    ② 初始化码：在服务器本地读取 ${C_CMD}sudo cat $DATA_DIR/bootstrap.token${C_OFF} 或执行 ${C_CMD}sudo journalctl -u panel -n 50 --no-pager${C_OFF}" ;;
 esac
 
 if [ -n "$PUBLIC_URL" ]; then
