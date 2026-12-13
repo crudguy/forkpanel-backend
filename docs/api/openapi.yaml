@@ -1458,7 +1458,8 @@ components:
         active:  { type: boolean }
         backend: { type: string, example: nftables }
         rules:   { type: array, items: { $ref: '#/components/schemas/FirewallRule' } }
-        protected_ports: { type: array, items: { type: integer }, description: "当前受保护的 SSH 端口（服务端现读 sshd 配置，非写死 22）；封禁规则命中这些端口必须提供 new_ssh_port 先迁移" }
+        protected_ports: { type: array, items: { type: integer }, description: "展示用：当前生效端口 + 过渡期旧端口；不再作为必填 new_ssh_port 的判据" }
+        effective_ssh_port: { type: integer, minimum: 1, maximum: 65535, description: "当前生效的 SSH 端口（服务端现读 sshd 配置）；封禁该端口必须提供 new_ssh_port 先迁移，封禁已迁移走的旧端口不需要" }
         default_policy: { type: [string, "null"], description: "面板链的入站默认策略（只读观察值）：accept 表示下方未列出的端口默认可访问；null=读不到" }
         listening_ports: { type: array, items: { type: integer }, description: "本机对外监听的 TCP 端口（只读观察值，非面板规则；不含仅本机可访问的 127.0.0.1/::1）；ss 不可用或读失败时为空" }
     FirewallRuleInput:
@@ -4426,9 +4427,9 @@ paths:
       tags: [firewall]
       summary: 新增/确保规则存在（追加语义）
       description: |
-        只写入本次提交中尚不存在的规则，功能等价的既有规则计为 unchanged，
-        幂等且不重复新增。**不会删除任何既有规则**——删除请走 DELETE 端点。
-        F-20 之前按「期望最终状态」实现，放行第二个端口会把第一个删掉。
+        只写入本次提交中尚不存在的规则，功能等价的既有规则计为 unchanged，幂等且不重复新增。
+        provider 层不会删既有规则（F-20）；但 API 编排层在封禁前会显式删除被其完全覆盖的
+        面板 allow 记录，避免同端口 allow/deny 并存让用户困惑。用户手动规则绝不碰。
       security: [cookieAuth, csrfHeader]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/FirewallRuleApplyReq' } } } }
       responses:
@@ -4436,17 +4437,17 @@ paths:
           description: "已应用；added/unchanged 为本次新增与已存在的条数，warnings 非空表示落盘失败等非致命问题"
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Envelope', properties: { data: { type: object, properties: { added: { type: integer }, removed: { type: integer }, unchanged: { type: integer }, warnings: { type: array, items: { type: string } }, snapshot_bytes: { type: integer }, ssh_migrated_to: { type: integer, description: "本次成功迁移到的新 SSH 端口（未迁移时不出现）" } } } } }
-        '409': { description: "规则命中当前受保护的 SSH 端口但未提供 new_ssh_port，或新端口不安全（与当前端口相同/在本次封禁范围内）：必须先迁移 SSH 到新端口再封禁" }
+              schema: { $ref: '#/components/schemas/Envelope', properties: { data: { type: object, properties: { added: { type: integer }, removed: { type: integer }, unchanged: { type: integer }, warnings: { type: array, items: { type: string } }, snapshot_bytes: { type: integer }, ssh_migrated_to: { type: integer, description: "本次成功迁移到的新 SSH 端口（未迁移时不出现）" }, allow_rules_removed: { type: integer, description: "本次封禁顺带清掉的面板 allow 记录条数" } } } } }
+        '409': { description: "新增放行被现有封禁完全覆盖，写入不会产生效果" }
         '429': { description: '触发限流（写/重活 10 次/60 秒，只读重活 30 次/60 秒）；按 retry_after 秒后重试' }
   /api/v1/firewall/rules/{id}:
     delete:
       operationId: delete_firewall_rules_id
       tags: [firewall]
-      summary: 删除规则
+      summary: 删除规则（删放行等同禁用该端口）
       security: [cookieAuth, csrfHeader]
       parameters: [{ name: id, in: path, required: true, schema: { type: string }, description: "规则 id（GET /rules 返回的 id）；只允许删面板自己创建的规则" }]
-      responses: { '200': { description: "已删除，返回 { deleted: id }" }, '429': { description: '触发限流（写/重活 10 次/60 秒，只读重活 30 次/60 秒）；按 retry_after 秒后重试' } }
+      responses: { '200': { description: "已删除，返回 { deleted, disabled_instead }；删 allow 时后端补同范围 deny，disabled_instead=true" }, '400': { description: "该 allow 命中当前生效 SSH 端口，删除会改为拒绝导致失联；须先用封禁表单迁移 SSH" }, '429': { description: '触发限流（写/重活 10 次/60 秒，只读重活 30 次/60 秒）；按 retry_after 秒后重试' } }
 
   /api/v1/firewall/fail2ban:
     get:

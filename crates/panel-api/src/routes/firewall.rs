@@ -5,13 +5,16 @@
 //! 1. **改规则前必须先快照**：`apply` 之前无条件 `snapshot()`。
 //!    误封 SSH 端口是自建面板最经典的"把自己锁在门外"事故。
 //! 2. **只管理自己写的规则**：幂等比对只认带 `panel-managed` 标记的规则，
-//!    `delete_rule` 拒绝删用户自建规则；`apply` 一律追加，不删既有规则（F-20）。
-//!    面板绝不能清掉用户手动加的规则——那会让用户别的安全措施一起失效。
-//! 3. **SSH 端口保护**：拒绝任何会阻断当前 SSH 连接端口的规则。
-//!    封禁当前 SSH 端口时**必须**同时提供 `new_ssh_port`：先把 SSH 迁到新端口
-//!    并 reload 生效（旧端口过渡期保留），再放行新端口、应用封禁规则；
-//!    任一步失败全程回滚（SSH 配置 + 防火墙快照）。不存在"确认风险就能盲封"
-//!    的逃生阀——允许盲封等于允许把自己永久锁在门外。
+//!    `delete_rule` 拒绝删用户自建规则；provider 的 `apply` 一律追加（F-20）。
+//!    同端口旧 allow 的清理由 API 编排层在 `apply` 前显式完成，面板绝不碰用户手动加的规则。
+//! 3. **SSH 端口保护**：只拦会阻断**当前生效端口**的规则。过渡期旧端口（如迁到
+//!    22222 后的 22）已不再承载 SSH，封它属于正常收尾，不该再要求"再开一个新端口"；
+//!    封当前生效端口则**必须**提供 `new_ssh_port`，走"先迁移后封禁"原子流程：
+//!    先把 SSH 迁到新端口并 reload，再放行新端口、应用封禁；任一步失败全程回滚。
+//!    不存在"确认风险就能盲封"的逃生阀——那等于允许把自己永久锁在门外。
+//! 4. **allow/deny 语义一致**：封禁某端口时清掉被其完全覆盖的面板 allow 记录；
+//!    用户删除一条 allow 记录等同禁用该端口（补一条同范围 deny）。默认策略是
+//!    ACCEPT，只删规则不补 deny 会让端口仍然可达，是用户最容易踩的假控制。
 
 use crate::{
     auth::perm,
@@ -31,23 +34,28 @@ use crate::extract::PanelJson;
 /// 改到 2222 后封 2222 畅通无阻——正是“保护看着有、实际盯错对象”的锁死风险。
 const FALLBACK_SSH_PORT: u16 = 22;
 
-/// 当前受保护的 SSH 端口集合（升序去重）。
+/// 一次性现读 SSH 端口，返回 `(展示用受保护端口集, 当前生效端口)`。
 ///
-/// 22 只是兜底，真实保护对象现读：sshd 的生效端口 + 配置里的全部端口
-/// （过渡期可能同时听 22 与 2222，两个都必须保护）。
-/// 读取失败时保守退回 [22] 并打 warn——绝不能因为读不到就取消保护。
-async fn protected_ports(state: &Shared) -> Vec<u16> {
-    let mut v = vec![FALLBACK_SSH_PORT];
+/// 两个值的用途**不能混**：
+/// - `protected` 含 22 兜底 + 生效端口 + 过渡期配置端口，只用于 GET 列表展示；
+/// - `effective` 才是失联判据：只有封住当前生效端口才要求迁移。过渡期旧端口
+///   （如已迁到 22222 后的 22）仍在 `protected` 里展示，但不再是"必须迁移"的理由。
+///
+/// 读取失败时两者都保守退回 22 并打 warn——绝不因为读不到就取消保护。
+async fn ssh_port_view(state: &Shared) -> (Vec<u16>, u16) {
+    let mut protected = vec![FALLBACK_SSH_PORT];
+    let mut effective = FALLBACK_SSH_PORT;
     match state.os.security().ssh_port().await {
         Ok(st) => {
-            v.push(st.effective);
-            v.extend(st.configured);
+            effective = st.effective;
+            protected.push(effective);
+            protected.extend(st.configured);
         }
         Err(e) => eprintln!("[warn] firewall: 读取 SSH 端口失败，按 {FALLBACK_SSH_PORT} 兜底保护：{e}"),
     }
-    v.sort_unstable();
-    v.dedup();
-    v
+    protected.sort_unstable();
+    protected.dedup();
+    (protected, effective)
 }
 
 #[derive(Debug, Serialize)]
@@ -105,13 +113,16 @@ pub async fn list(
         comment: panel_os::user_comment(r.comment.as_deref()),
     }).collect();
 
-    let protected = protected_ports(&state).await;
+    let (protected, effective_ssh_port) = ssh_port_view(&state).await;
     Ok(ok(serde_json::json!({
         "backend": backend_name(state.os.firewall().backend()),
         "active": active,
         "rules": dtos,
-        // 前端据此在提交前拦“封禁 SSH 端口”；安全边界仍在后端 apply。
+        // 只读展示用：生效端口 + 过渡期旧端口。前端不再拿它判"必须迁移"，
+        // 封旧端口属于正常收尾；安全边界由后端 apply 按 effective 判定。
         "protected_ports": protected,
+        // 前端据此在提交前拦"封禁当前生效 SSH 端口"；安全边界仍在后端 apply。
+        "effective_ssh_port": effective_ssh_port,
         // 只读观察值（不是可编辑规则）：accept = 下方未列出的端口默认可访问。
         "default_policy": inbound.default_policy,
         "listening_ports": inbound.listening_ports,
@@ -186,6 +197,22 @@ pub struct RuleInput {
     pub comment: Option<String>,
 }
 
+/// 一次防火墙写入失败后的统一回滚：先还原规则快照，再把 SSH 配置收回旧端口。
+///
+/// 抽成一个函数是为了让「删旧 allow 失败」与「apply 失败」两条路径**都**走同一套
+/// 回滚；以前只有后者有回滚，新增编排时很容易漏掉前者，留下半删状态还对用户说失败。
+async fn rollback_firewall_change(
+    state: &Shared, snapshot: &[u8], ssh_migration: Option<(u16, u16)>,
+) {
+    if let Err(e) = state.os.firewall().restore_snapshot(snapshot).await {
+        eprintln!("[warn] firewall 回滚快照失败（规则可能处于半应用状态）: {e}");
+    }
+    if let Some((_, old_port)) = ssh_migration {
+        let _ = state.os.security().set_ssh_port(old_port, false).await;
+        if let Ok(unit) = unit_name("sshd") { let _ = state.os.services().reload(&unit).await; }
+    }
+}
+
 pub async fn apply(
     State(state): State<Shared>,
     Auth(s): Auth,
@@ -197,10 +224,10 @@ pub async fn apply(
         return Err(ApiError::unsupported("firewall.manage"));
     }
 
-    // SSH 保护端口必须现读。写死 22 会在用户把 SSH 改到 2222 后失效，
-    // 任由 deny 规则把自己锁在门外（P0）。
-    let protected = protected_ports(&state).await;
-    let ssh_state = state.os.security().ssh_port().await.ok();
+    // 生效端口必须现读。写死 22 会在用户把 SSH 改到 2222 后失效，任由 deny 锁死（P0）。
+    // 注意只取 effective：过渡期旧端口虽仍在监听展示列表里，但已不是 SSH 当前入口，
+    // 封它不该再逼用户"再开一个新端口"。
+    let (_, effective_ssh_port) = ssh_port_view(&state).await;
 
     // 快照必须在任何变更之前取：若放在 SSH 迁移之后，snapshot() 自身失败会直接
     // 返回错误，而 SSH 配置与监听已经改过 —— 用户看到失败提示，机器却处于半迁移态。
@@ -228,7 +255,8 @@ pub async fn apply(
         // 命中当前 SSH 端口的封禁规则不再允许"点个风险确认就盲封"：必须有新端口，
         // 走下面的"先迁移后封禁"原子流程。allow_lockout_risk 仅为兼容旧字段保留，
         // 不再能绕过这道门——否则等于留着一个 API 后门把自己锁死。
-        if action != panel_os::Action::Allow && locks_out_ssh(&ports, &protected) {
+        if action != panel_os::Action::Allow
+            && locks_out_ssh(&ports, &[effective_ssh_port]) {
             blocks_ssh = true;
         }
 
@@ -271,6 +299,24 @@ pub async fn apply(
         }
     }
 
+    // ── 封禁时清掉被完全覆盖的旧 allow ──
+    // 默认策略是 ACCEPT，封禁虽插在链首恒生效，但列表里留着同端口 allow 会让用户
+    // 以为仍可访问（"规则说放行、实际连不上"的困惑）。只删**面板自己写的**、且被
+    // 本次 deny/reject 完全覆盖的 allow：用户手动规则不碰，部分重叠也保留（其余端口仍有效）。
+    // 删除发生在快照之后，失败与后续 apply 失败共用同一回滚路径。
+    let mut allow_ids_to_remove: Vec<String> = rules.iter()
+        .filter(|wanted| matches!(wanted.action, panel_os::Action::Deny | panel_os::Action::Reject))
+        .flat_map(|wanted| {
+            existing_rules.iter()
+                .filter(|e| e.panel_managed
+                    && e.action == panel_os::Action::Allow
+                    && allow_fully_blocked(wanted, e))
+                .map(|e| e.id.clone())
+        })
+        .collect();
+    allow_ids_to_remove.sort_unstable();
+    allow_ids_to_remove.dedup();
+
     // ── SSH 迁移编排 ──
     // 封禁命中当前 SSH 端口时，必须"先迁移、后封禁"：把 SSH 迁到新端口并
     // reload 生效（keep_old=true 让旧端口过渡期仍在听），再在防火墙放行新端口，
@@ -281,10 +327,10 @@ pub async fn apply(
             "new_ssh_port",
             "该规则会封禁当前 SSH 端口，必须同时提供一个新的 SSH 端口用于迁移，避免失联",
         ))?;
-        new_port_is_safe(new_port, &rules, &protected)
+        new_port_is_safe(new_port, &rules)
             .map_err(|reason| ApiError::bad_request("new_ssh_port", reason))?;
 
-        let old_port = ssh_state.as_ref().map(|st| st.effective).unwrap_or(FALLBACK_SSH_PORT);
+        let old_port = effective_ssh_port;
         let sec = state.os.security();
         // 单元名必须在写配置前解析：若解析失败发生在写之后，SSH 配置已改却没回滚。
         let sshd = unit_name("sshd").map_err(|_| ApiError::bad_request("sshd", "invalid unit name"))?;
@@ -322,19 +368,21 @@ pub async fn apply(
         });
     }
 
-    // F-20：apply 是「确保存在」的追加语义，绝不删既有规则；删除走 delete_rule(id)。
+    // 先删同端口旧 allow，再追加新规则。删除失败也必须整单回滚（含 SSH 迁移）。
+    for id in &allow_ids_to_remove {
+        if let Err(e) = state.os.firewall().delete_rule(id).await {
+            rollback_firewall_change(&state, &snapshot, ssh_migration).await;
+            return Err(ApiError::from(e));
+        }
+    }
+
+    // F-20：provider 的 apply 是「确保存在」的追加语义，绝不删既有规则；
+    // 需要删除的只有上面显式列出来的面板 allow，且已纳入同一快照。
     let plan = panel_os::RulePlan { rules };
     let report = match state.os.firewall().apply(plan).await {
         Ok(r) => r,
         Err(e) => {
-            // 失败自动回滚：防火墙快照 + SSH 配置（迁过去的端口必须收回来）
-            if let Err(rollback_err) = state.os.firewall().restore_snapshot(&snapshot).await {
-                eprintln!("[warn] firewall.apply 失败，回滚快照也失败（规则可能处于半应用状态）: {rollback_err}");
-            }
-            if let Some((_, old_port)) = ssh_migration {
-                let _ = state.os.security().set_ssh_port(old_port, false).await;
-                if let Ok(unit) = unit_name("sshd") { let _ = state.os.services().reload(&unit).await; }
-            }
+            rollback_firewall_change(&state, &snapshot, ssh_migration).await;
             return Err(ApiError::from(e));
         }
     };
@@ -354,6 +402,8 @@ pub async fn apply(
         // 快照只用于本次 apply 失败时的自动回滚；前端目前没有撤销入口，别写成已有。
         "snapshot_bytes": snapshot.len(),
         "ssh_migrated_to": ssh_migration.map(|(n, _)| n),
+        // 编排层删掉的旧 allow 条数（provider 的 report.removed 恒为 0，别拿它糊弄用户）
+        "allow_rules_removed": allow_ids_to_remove.len(),
     })))
 }
 
@@ -364,12 +414,10 @@ pub async fn apply(
 /// 2. **不在**本次任何封禁规则的端口集里——否则 SSH 迁过去又被封掉，
 ///    等于白迁还让用户以为有退路（最危险的假保护）。
 ///
-/// ⚠ 第 3 条曾写成「不等于任何受保护端口」，与 SSH 过渡期「旧端口 + 新端口同时监听」
-/// 的真实状态冲突：安全基线把 SSH 迁到 22222 后，`protected=[22,22222]`，用户只想
-/// 封掉过渡期旧端口 22、填已在监听的 22222，却被判「与当前相同，等于没有迁移」而死锁。
-/// 已在监听的端口正是**无需迁移**的合法选择；是否真的要迁移由 apply 按
-/// `new_port != old_port`（生效端口）决定，不受「旧端口仍在监听」干扰。
-fn new_port_is_safe(new_port: u16, rules: &[panel_os::FirewallRule], _protected: &[u16]) -> Result<(), String> {
+/// ⚠ 不再比较"受保护端口集"：过渡期旧端口与新端口同时监听，拿整个集合做排除会把
+/// 「封旧 22、填当前生效 22222」这种**无需迁移**的合法路径堵死。真正是否迁移由
+/// apply 按 `new_port != 当前生效端口` 决定，这里只保证迁过去不会被本批规则再封。
+fn new_port_is_safe(new_port: u16, rules: &[panel_os::FirewallRule]) -> Result<(), String> {
     if new_port == 0 { return Err("新 SSH 端口必须在 1-65535 之间".into()) }
     for r in rules {
         // 只有 deny / reject 才会封住端口；allow 规则里的同端口无妨
@@ -435,8 +483,31 @@ fn allow_fully_blocked(blocker: &panel_os::FirewallRule, wanted: &panel_os::Fire
     }
 }
 
-/// 判断是否会阻断当前 SSH 端口。`protected` 由 [`protected_ports`] 现读，
-/// 不能传常量——否则 SSH 改端口后保护对象错位。
+/// 用户删除一条 allow 时，补上的 deny 必须沿用原规则的端口/协议/方向/来源：
+/// 删除"允许 8080 给 10.0.0.0/8"应当变为"拒绝 8080 给 10.0.0.0/8"，不能擅自扩大到所有来源。
+fn deny_from_allow(r: &panel_os::FirewallRule) -> panel_os::FirewallRule {
+    panel_os::FirewallRule {
+        id: gen_rule_id(),
+        ports: r.ports.clone(),
+        protocol: r.protocol,
+        action: panel_os::Action::Deny,
+        direction: r.direction,
+        source_cidr: r.source_cidr.clone(),
+        comment: r.comment.clone(),
+        panel_managed: true,
+    }
+}
+
+/// 一条规则是否会封住当前 SSH 入口。只对入站 TCP/Any 有意义；
+/// 过渡期旧端口不传进来，故不会误拦正常的旧端口收尾。
+fn rule_locks_out_ssh(rule: &panel_os::FirewallRule, effective: u16) -> bool {
+    if rule.direction != panel_os::Direction::Inbound { return false }
+    if !matches!(rule.protocol, panel_os::Protocol::Tcp | panel_os::Protocol::Any) { return false }
+    locks_out_ssh(&rule.ports, &[effective])
+}
+
+/// 判断端口规格是否封住给定端口集合。调用方传**当前生效端口**（`[effective]`），
+/// 不能传含过渡期旧端口的展示集，也不能传常量——那会把"封已迁移走的 22"误判成失联。
 fn locks_out_ssh(ports: &panel_os::PortSpec, protected: &[u16]) -> bool {
     match ports {
         panel_os::PortSpec::All => true,   // 封全部端口必然封掉 SSH
@@ -511,20 +582,49 @@ pub async fn delete_rule(
     if !state.capabilities.get(cap_keys::FIREWALL_MANAGE).map(|c| c.supported).unwrap_or(false) {
         return Err(ApiError::unsupported("firewall.manage"));
     }
-    // 三条硬约束之一：改规则前先快照（防误操作把自己锁门外）
+    // 改规则前先快照（防误操作把自己锁门外）
     let snapshot = state.os.firewall().snapshot().await?;
-    match state.os.firewall().delete_rule(&id).await {
-        Ok(()) => {
-            audit(&state, &s, "firewall.rule.delete", &id, "ok").await;
-            Ok(ok(serde_json::json!({ "deleted": id })))
+    let existing = state.os.firewall().list_rules().await?;
+    let target = existing.iter().find(|r| r.id == id).cloned();
+
+    // 删除 allow 不是"取消这条规则"而是"禁用这些端口"：链默认策略是 ACCEPT，
+    // 只摘掉 accept 后端口仍可达，是看得见却没生效的假控制。这里补一条同范围 deny。
+    // 删除 deny/reject 则是解除封禁，保持原语义。
+    let mut deny_after_delete = None;
+    if let Some(r) = target.as_ref().filter(|r| r.action == panel_os::Action::Allow) {
+        let deny = deny_from_allow(r);
+        let (_, effective) = ssh_port_view(&state).await;
+        if rule_locks_out_ssh(&deny, effective) {
+            return Err(ApiError::bad_request(
+                "id",
+                "该放行规则命中当前生效 SSH 端口，删除会改为拒绝并导致失联；请先在【端口规则】里用封禁表单提供新 SSH 端口完成迁移，再删除旧规则",
+            ));
         }
-        Err(e) => {
-            if let Err(rollback_err) = state.os.firewall().restore_snapshot(&snapshot).await {
-                eprintln!("[warn] firewall.rule.delete 失败，回滚快照也失败（规则可能处于半应用状态）: {rollback_err}");
-            }
-            Err(ApiError::from(e))
+        // 已有等价或更宽的封禁时不再重复写：删除 allow 后目标已被挡住。
+        if !existing.iter().any(|e| allow_fully_blocked(e, &deny)) {
+            deny_after_delete = Some(deny);
         }
     }
+
+    if let Err(e) = state.os.firewall().delete_rule(&id).await {
+        if let Err(rollback_err) = state.os.firewall().restore_snapshot(&snapshot).await {
+            eprintln!("[warn] firewall.rule.delete 失败，回滚快照也失败: {rollback_err}");
+        }
+        return Err(ApiError::from(e));
+    }
+    if let Some(deny) = &deny_after_delete {
+        let plan = panel_os::RulePlan { rules: vec![deny.clone()] };
+        if let Err(e) = state.os.firewall().apply(plan).await {
+            rollback_firewall_change(&state, &snapshot, None).await;
+            return Err(ApiError::from(e));
+        }
+    }
+    audit(&state, &s, "firewall.rule.delete",
+          if deny_after_delete.is_some() { "allow -> deny" } else { id.as_str() }, "ok").await;
+    Ok(ok(serde_json::json!({
+        "deleted": id,
+        "disabled_instead": deny_after_delete.is_some(),
+    })))
 }
 
 // ─────────────── fail2ban（入侵防御 jail 管理） ───────────────
@@ -727,22 +827,20 @@ mod tests {
 
     #[test]
     fn new_ssh_port_rejects_unsafe_choices() {
-        // 合法：新端口既不是当前 SSH 端口，也不在封禁集里
-        assert!(new_port_is_safe(2222, &[deny_rule("22")], &[22]).is_ok());
+        // 合法：新端口不在封禁集里。是否等于生效端口由 apply 判定，这里不再比较保护集。
+        assert!(new_port_is_safe(2222, &[deny_rule("22")]).is_ok());
+        assert!(new_port_is_safe(22222, &[deny_rule("22")]).is_ok());
         // ① 端口 0
-        assert!(new_port_is_safe(0, &[], &[22]).is_err());
-        // ② 过渡期旧端口仍在监听时，填当前生效端口是「无需迁移」的合法选择
-        assert!(new_port_is_safe(22222, &[deny_rule("22")], &[22, 22222]).is_ok());
-        // 但若本次规则把这个端口也封了，仍然必须拒绝
-        assert!(new_port_is_safe(22, &[deny_rule("22")], &[22, 22222]).is_err());
-        // ③ 迁过去又被同一批规则封掉 = 假保护（最危险）
-        assert!(new_port_is_safe(2222, &[deny_rule("2222")], &[22]).is_err());
-        assert!(new_port_is_safe(2222, &[deny_rule("2200-2300")], &[22]).is_err());
-        assert!(new_port_is_safe(2222, &[deny_rule("22,2222")], &[22]).is_err());
-        assert!(new_port_is_safe(2222, &[deny_rule("all")], &[22]).is_err());
+        assert!(new_port_is_safe(0, &[]).is_err());
+        // ② 迁过去又被同一批规则封掉 = 假保护（最危险）
+        assert!(new_port_is_safe(22, &[deny_rule("22")]).is_err());
+        assert!(new_port_is_safe(2222, &[deny_rule("2222")]).is_err());
+        assert!(new_port_is_safe(2222, &[deny_rule("2200-2300")]).is_err());
+        assert!(new_port_is_safe(2222, &[deny_rule("22,2222")]).is_err());
+        assert!(new_port_is_safe(2222, &[deny_rule("all")]).is_err());
         // allow 规则里的同端口无妨（放行不是封禁）
         let mut allow = deny_rule("2222"); allow.action = panel_os::Action::Allow;
-        assert!(new_port_is_safe(2222, &[allow], &[22]).is_ok());
+        assert!(new_port_is_safe(2222, &[allow]).is_ok());
     }
 
     fn rule(spec: &str, action: panel_os::Action, source: Option<&str>) -> panel_os::FirewallRule {
@@ -770,6 +868,55 @@ mod tests {
             &rule("8080", Action::Allow, None)));
         assert!(allow_fully_blocked(&rule("8080", Action::Deny, None),
             &rule("8080", Action::Allow, Some("10.0.0.0/8"))));
+    }
+
+    #[test]
+    fn deny_covers_allow_and_delete_turns_allow_into_deny() {
+        use panel_os::Action;
+        let allow = rule("8080", Action::Allow, None);
+        let deny = rule("8080", Action::Deny, None);
+        // 封禁完全覆盖放行：apply 时应清掉这条旧 allow
+        assert!(allow_fully_blocked(&deny, &allow));
+        // 删除 allow 生成的 deny 必须沿用端口 / 协议 / 来源，不能擅自扩大范围
+        let converted = deny_from_allow(&allow);
+        assert_eq!(converted.action, Action::Deny);
+        assert_eq!(converted.ports, allow.ports);
+        assert_eq!(converted.protocol, allow.protocol);
+        assert_eq!(converted.source_cidr, allow.source_cidr);
+
+        // 只有命中当前生效端口的 TCP/Any 入站才拒绝删除，过渡期旧端口不误拦
+        let ssh_allow = rule("22", Action::Allow, None);
+        assert!(rule_locks_out_ssh(&deny_from_allow(&ssh_allow), 22));
+        assert!(!rule_locks_out_ssh(&deny_from_allow(&ssh_allow), 22222));
+        let mut udp = deny_from_allow(&ssh_allow); udp.protocol = panel_os::Protocol::Udp;
+        assert!(!rule_locks_out_ssh(&udp, 22), "UDP 22 封不掉 SSH，不该拦删除");
+    }
+
+    /// 判据写对了却没接进 handler = 假控制。两个 handler 都必须真删/真补 deny，
+    /// 且失败走同一套回滚，不能只留一个纯函数自我证明。
+    #[test]
+    fn allow_cleanup_and_delete_disable_are_wired_in_handlers() {
+        let src = panel_testutil::production_source(include_str!("firewall.rs"));
+        let apply_start = src.find("pub async fn apply").expect("apply 必须存在");
+        let apply_end = src.find("fn gen_rule_id").expect("gen_rule_id 锚点存在");
+        let apply_body = &src[apply_start..apply_end];
+        for needle in [
+            "allow_ids_to_remove", "allow_fully_blocked(wanted, e)",
+            "delete_rule(id)", "rollback_firewall_change",
+            "allow_rules_removed",
+        ] {
+            assert!(apply_body.contains(needle), "apply 缺少接线：{needle}");
+        }
+
+        let del_start = src.find("pub async fn delete_rule").expect("delete_rule 必须存在");
+        let del_end = src.find("pub async fn fail2ban_status").expect("结束锚点存在");
+        let del_body = &src[del_start..del_end];
+        for needle in [
+            "deny_from_allow", "rule_locks_out_ssh", "firewall().apply(plan)",
+            "rollback_firewall_change", "disabled_instead",
+        ] {
+            assert!(del_body.contains(needle), "delete_rule 缺少接线：{needle}");
+        }
     }
 
     /// 接线守卫：纯函数单测全绿也挡不住 apply 退回"带 allow_lockout_risk 就盲封"。
@@ -851,33 +998,42 @@ mod tests {
         assert!(!locks_out_ssh(&panel_os::PortSpec::List(vec![panel_os::PortSpec::Single(80), panel_os::PortSpec::Single(443)]), &p));
     }
 
-    /// P0 回归：SSH 已改到 2222 时，封 2222 必须命中、封 22 不再命中。
-    /// 写死 [22] 的实现会让这条测试直接变红。
+    /// P0 回归：失联判据只看**当前生效端口**。SSH 已迁到 22222 后封旧 22 是正常收尾，
+    /// 不该再逼用户"再开一个新端口"；封 22222 仍必须迁移。
+    /// 写死 22 或把过渡期 [22,22222] 整包传进来的实现都会让这条测试变红。
     #[test]
-    fn ssh_lockout_uses_supplied_ports_not_hardcoded_22() {
-        assert!(locks_out_ssh(&panel_os::PortSpec::Single(2222), &[2222]));
-        assert!(!locks_out_ssh(&panel_os::PortSpec::Single(22), &[2222]));
-        // 过渡期两个端口都在听，两个都必须保护
-        assert!(locks_out_ssh(&panel_os::PortSpec::Single(22), &[22, 2222]));
-        assert!(locks_out_ssh(&panel_os::PortSpec::Single(2222), &[22, 2222]));
-        assert!(locks_out_ssh(&panel_os::PortSpec::Range(2200, 2300), &[2222]));
-        assert!(!locks_out_ssh(&panel_os::PortSpec::Single(8080), &[22, 2222]));
+    fn ssh_lockout_uses_only_effective_port_not_transitional_set() {
+        assert!(locks_out_ssh(&panel_os::PortSpec::Single(22222), &[22222]));
+        assert!(!locks_out_ssh(&panel_os::PortSpec::Single(22), &[22222]));
+        assert!(locks_out_ssh(&panel_os::PortSpec::Range(22200, 22300), &[22222]));
+        assert!(!locks_out_ssh(&panel_os::PortSpec::Single(8080), &[22222]));
+        // 范围/列表里夹着生效端口仍要命中
+        assert!(locks_out_ssh(
+            &panel_os::PortSpec::List(vec![
+                panel_os::PortSpec::Single(80), panel_os::PortSpec::Single(22222),
+            ]),
+            &[22222],
+        ));
+        // 只封 untracked 旧端口不命中
+        assert!(!locks_out_ssh(&panel_os::PortSpec::Single(22), &[22222]));
     }
 
-    /// 接线守卫：纯函数单测全绿也挡不住 apply 退回写死常量，必须扫函数体。
+    /// 接线守卫：纯函数单测全绿也挡不住 apply 退回写死 22 或退回整个过渡期保护集。
     #[test]
-    fn firewall_apply_uses_dynamic_ssh_ports_not_hardcoded_constant() {
+    fn firewall_apply_uses_effective_ssh_port_not_transitional_set() {
         let src = panel_testutil::production_source(include_str!("firewall.rs"));
         assert!(!src.contains("PROTECTED_PORTS"), "不得再有写死的受保护端口常量");
-        assert_eq!(src.matches("async fn protected_ports").count(), 1);
+        assert_eq!(src.matches("async fn ssh_port_view").count(), 1);
         let start = src.find("pub async fn apply").expect("apply 必须存在");
         let rest = &src[start..];
         let end = rest.find("fn gen_rule_id").expect("apply 之后应有 gen_rule_id");
         let body = &rest[..end];
-        assert!(body.contains("let protected = protected_ports(&state).await"),
-            "apply 必须现读 SSH 保护端口");
-        assert!(body.contains("locks_out_ssh(&ports, &protected)"),
-            "失联校验必须用现读端口集，不能传常量");
+        assert!(body.contains("ssh_port_view(&state).await"),
+            "apply 必须现读 SSH 端口");
+        assert!(body.contains("locks_out_ssh(&ports, &[effective_ssh_port])"),
+            "失联校验只能用当前生效端口，不能用含过渡期旧端口的保护集");
+        assert!(!body.contains("locks_out_ssh(&ports, &protected)"),
+            "把过渡期旧端口也当失联会让封旧 22 被误拦");
         assert!(!body.contains("locks_out_ssh(&ports, PROTECTED_PORTS)"));
     }
 
