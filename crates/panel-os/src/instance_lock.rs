@@ -75,6 +75,15 @@ fn pid_alive(pid: i32) -> bool {
 /// 尝试获取实例锁。已被占用时返回带持有者 PID 的明确错误，**不等待**。
 /// 调用方应把返回值保存在整个进程生命周期内（如 `let _lock = ...`）。
 pub fn acquire(data_dir: &Path) -> Result<InstanceLock> {
+    acquire_with_hint(data_dir, "")
+}
+
+/// 与 [`acquire`] 相同，但**仅在锁竞争失败时**追加调用方给的行动提示。
+///
+/// `panel init` 的典型冲突是「服务已经在跑」：只说"已有实例持有锁"会让用户
+/// 以为是陈旧锁并想删文件。由调用方注入替代路径（Web 首启 / 先停服务），
+/// 既不把命令专属文案塞进通用锁实现，也避免调用方拿错误字符串去猜场景。
+pub fn acquire_with_hint(data_dir: &Path, hint: &str) -> Result<InstanceLock> {
     std::fs::create_dir_all(data_dir).map_err(|e| PanelError::Internal(
         format!("创建数据目录 {} 失败: {e}", data_dir.display())))?;
     let path = data_dir.join("panel.lock");
@@ -95,10 +104,15 @@ pub fn acquire(data_dir: &Path) -> Result<InstanceLock> {
             let raw = std::fs::read_to_string(&path).unwrap_or_default();
             let holder = classify_holder(&raw, pid_alive);
             let p = path.display();
+            let extra = if hint.is_empty() {
+                String::new()
+            } else {
+                format!(" {hint}")
+            };
             return Err(PanelError::Internal(format!(
                 "已有 panel 实例持有 {p}（{desc}）。同一数据目录只允许一个 serve / migrate / init 进程。\
                  排查：`sudo fuser -v {p}` 或 `sudo ss -lntp | grep panel` 找真正持有者。\
-                 锁由内核持有，仍被占说明必有活进程；确认无活实例前不要删锁文件，否则双实例并发写 SQLite。",
+                 锁由内核持有，仍被占说明必有活进程；确认无活实例前不要删锁文件，否则双实例并发写 SQLite。{extra}",
                 desc = describe_holder(&holder),
             )));
         }
@@ -144,6 +158,22 @@ mod tests {
         assert!(msg.contains(&pid), "诊断应带持有者 pid: {msg}");
         drop(a);
         assert!(acquire(&d).is_ok(), "锁释放后应可再次获取");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// 调用方专属提示只应在竞争失败时出现；拿到锁时不能把 init 文案写进正常路径。
+    #[test]
+    fn caller_hint_appears_only_on_lock_contention() {
+        let d = dir("hint");
+        let hint = "请先 systemctl stop panel 再 init";
+        let a = acquire_with_hint(&d, hint).expect("首个实例应拿到锁");
+        let msg = acquire_with_hint(&d, hint).expect_err("竞争必须被拒绝").to_string();
+        assert!(msg.contains("已有 panel 实例"), "通用诊断仍在: {msg}");
+        assert!(msg.contains("不要删锁文件"), "原有安全警告不能被提示挤掉: {msg}");
+        assert!(msg.contains(hint), "调用方行动提示必须出现: {msg}");
+        drop(a);
+        let b = acquire_with_hint(&d, hint).expect("锁释放后应可再次获取");
+        drop(b);
         std::fs::remove_dir_all(&d).ok();
     }
 

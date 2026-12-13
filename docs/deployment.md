@@ -21,6 +21,12 @@
 | **② CLI init** | 自动化 / 无人值守 / 无浏览器 | `panel init --owner admin` | 有服务器终端 |
 | **③ 服务器本地读文件** | 错过安装输出 / 终端 | `sudo cat /var/lib/forkpanel/bootstrap.token` 后手工输入 | 能登录服务器且为 root |
 
+> **CLI init 注意**：安装器会自动拉起 `serve`，它与 `panel init` 共用 `<data_dir>/panel.lock`，
+> 服务运行时直接 `panel init` 会被硬拒（这是防双实例并发写 SQLite，不是锁文件损坏，别删锁）。
+> 无人值守请按安装输出给的三段式执行：
+> `sudo systemctl stop panel && sudo panel init --owner <用户名> --owner-pass '<强口令>' && sudo systemctl start panel`。
+> 日常首选仍是 Web 首启向导。
+
 被否决的方案：**无口令首启 setup 窗口**（首启 N 分钟内回环可直接建号）。弱点与"开放注册"同源——同机进程无需任何凭据即可创建 owner。
 
 ---

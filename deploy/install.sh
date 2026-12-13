@@ -418,7 +418,9 @@ case "$BOOTSTRAP_STATE:$RUN_STATE" in
 $INIT_OPEN_GUIDE
     ② 输入下面的一次性初始化码，并设置 owner 用户名和密码
 $INIT_TOKEN_GUIDE
-    无人值守初始化可用：${C_CMD}sudo $BIN_DST --config $CONF_FILE init --owner <用户名> --owner-pass '<强口令>'${C_OFF}" ;;
+    Web 首启向导是推荐路径；若要无人值守 CLI 初始化，须先停掉正在运行的服务：
+      ${C_CMD}sudo systemctl stop panel && sudo $BIN_DST --config $CONF_FILE init --owner <用户名> --owner-pass '<强口令>' && sudo systemctl start panel${C_OFF}
+    （init 与 serve 共用 panel.lock，不能同时跑；不要手动删锁文件）" ;;
   done:up)
     if [ -n "$PUBLIC_URL" ]; then
       INIT_GUIDE="  下一步｜已初始化：用现有 owner 账号登录 $PUBLIC_URL"

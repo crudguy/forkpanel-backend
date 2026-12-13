@@ -231,6 +231,8 @@ for needle, desc in [
     ("创建 owner 后立即失效", "明说码用后即焚"),
     ("后续查看：", "安装后告诉用户去哪看码"),
     ("sudo systemctl restart panel", "过期/丢失且未初始化时如何重生成"),
+    ("sudo systemctl stop panel && sudo", "CLI init 必须先停掉持有锁的服务"),
+    ("不要手动删锁文件", "CLI init 与 serve 的排他锁纪律"),
 ]:
     if needle in inst:
         ok(f"install.sh 包含：{desc}")
@@ -277,6 +279,7 @@ for needle, desc in [
     ("无 Web 读取通道", "初始化码不从浏览器读取"),
     ("一次性初始化码", "首启注册的凭据模型"),
     ("后若仍未初始化", "升级后未初始化也要展示码"),
+    ("CLI init 注意", "CLI init 与运行中的 serve 共用锁，需先停服"),
 ]:
     if needle in doc:
         ok(f"deployment.md 写明：{desc}")

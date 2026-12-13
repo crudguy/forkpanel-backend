@@ -59,7 +59,12 @@ pub(crate) fn init(
     let layout = build_layout(&os, Some(&cfg));
     bootstrap::ensure_dirs(&layout)?;
     // 与 serve / panel migrate 共用实例锁，避免 init 与正在跑的实例并发改库。
-    let _instance_lock = panel_os::instance_lock::acquire(&layout.data_dir())?;
+    // 装完默认已自动拉起 serve，所以这里的冲突最常见；错误里必须直接给替代路径，
+    // 否则用户会以为锁文件坏了去删它（那正是双实例并发写 SQLite 的入口）。
+    let _instance_lock = panel_os::instance_lock::acquire_with_hint(
+        &layout.data_dir(),
+        "如果你是想执行 panel init：面板服务已在运行；请改用 Web 首启页，或先 `sudo systemctl stop panel`，init 完成后再 `sudo systemctl start panel`。",
+    )?;
     let _key = bootstrap::ensure_master_key(&layout.data_dir())?;
     let tier = detect_tier(&*os, &cfg);
     let db_path = layout.sqlite_path();
@@ -117,5 +122,32 @@ pub(crate) fn doctor(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> 
     print!("{}", doctor::render(&checks));
     if doctor::has_fail(&checks) { std::process::exit(1); }
     Ok(())
+}
+
+#[cfg(test)]
+mod lock_hint_tests {
+    /// 装完服务已在跑，`init` 撞锁是最常见路径；只报「已有实例」而不给替代路径
+    /// 等于把用户推向删锁文件（那会造成双实例并发写 SQLite）。判据读生产源码，
+    /// 剔注释与测试块，避免把测试里的断言字符串当接线。
+    #[test]
+    fn init_lock_conflict_points_to_web_or_stop_service() {
+        let src = panel_testutil::production_source(include_str!("init.rs"));
+        assert_eq!(
+            src.matches("instance_lock::acquire_with_hint(").count(),
+            1,
+            "`init` 必须恰好一次走带场景提示的锁入口"
+        );
+        assert!(
+            !src.contains("instance_lock::acquire("),
+            "不能退回无提示的 acquire——那正是用户看不懂报错的根因"
+        );
+        for needle in [
+            "Web 首启页",
+            "sudo systemctl stop panel",
+            "sudo systemctl start panel",
+        ] {
+            assert!(src.contains(needle), "锁冲突提示缺少行动路径：{needle}");
+        }
+    }
 }
 
