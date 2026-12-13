@@ -898,8 +898,9 @@ fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
         println!("  7) 卸载面板");
         println!("  8) 查看全部命令");
         println!("  9) 重启面板");
+        println!("  A) 运维工具（自检/备份/校验/排障/服务，部分需 sudo）");
         println!("  0) 退出（直接回车同样是退出）");
-        let choice = match read_menu_choice("选择 [1-9，回车退出]：", false)? {
+        let choice = match read_menu_choice("选择 [1-9，A 运维工具，回车退出]：", false)? {
             MenuChoice::Value(v) => v,
             MenuChoice::Back | MenuChoice::Exit => break,
         };
@@ -992,6 +993,14 @@ fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
             "9" => {
                 if let Err(e) = do_restart_from_menu(cli, os) {
                     eprintln!("panel: {e}");
+                }
+            }
+            "A" | "a" => {
+                match do_ops_tools_from_menu(cli) {
+                    Ok(SubmenuFlow::Done) => {}
+                    Ok(SubmenuFlow::Back) => continue,
+                    Ok(SubmenuFlow::Exit) => exit_now = true,
+                    Err(e) => eprintln!("panel: {e}"),
                 }
             }
             // "0" / q / Q / 空行已由 read_menu_choice 归类为 Exit，不会走到这里。
@@ -1134,6 +1143,80 @@ fn init_tracing() {
         .with_env_filter(filter)
         .with_target(false)
         .try_init();
+}
+
+/// 菜单 A：运维工具箱，承载 doctor / backup / verify-backup / ops(log,monitor,proc top)
+/// / resource service(list,restart) 五组命令的 8 个叶子动作。
+///
+/// 每一项都走 `run_subcommand` 进程内委派给真实 `Cmd`，不退化成只打印引导命令。
+/// 只问「必填且无安全默认」的参数：备份产物路径、日志源（默认 panel）、服务单元名；
+/// 其余沿用 CLI 既有默认值（备份默认加密、日志 200 行、进程 Top 15）。
+fn do_ops_tools_from_menu(cli: &Cli) -> Result<SubmenuFlow> {
+    println!("运维工具：自检 / 备份 / 校验 / 排障 / 服务管理。");
+    println!("  1) 启动自检（doctor）");
+    println!("  2) 在线备份（backup，默认加密）");
+    println!("  3) 校验备份产物（verify-backup）");
+    println!("  4) 查看日志（ops log）");
+    println!("  5) 系统指标快照（ops monitor）");
+    println!("  6) 进程 Top（ops proc top）");
+    println!("  7) 列出服务（resource service list）");
+    println!("  8) 重启服务（resource service restart）");
+    let pick = read_menu_choice("选择 [1-8，r 返回上级，回车退出]：", true)?;
+    let choice = match pick {
+        MenuChoice::Value(v) => v,
+        MenuChoice::Back => return Ok(SubmenuFlow::Back),
+        MenuChoice::Exit => return Ok(SubmenuFlow::Exit),
+    };
+    match choice.as_str() {
+        "1" => run_subcommand(cli, Cmd::Doctor)?,
+        "2" => run_subcommand(cli, Cmd::Backup { out: None, no_encrypt: false })?,
+        "3" => {
+            let raw = prompt_line("备份产物路径（.db / .db.enc / .tar.gz）：")?;
+            let path = PathBuf::from(raw.trim());
+            if path.as_os_str().is_empty() {
+                return Err(PanelError::Validation {
+                    field: "path", reason: "备份产物路径不能为空".into(),
+                });
+            }
+            run_subcommand(cli, Cmd::VerifyBackup { path })?;
+        }
+        "4" => {
+            let raw = prompt_line("日志源（回车=panel；可填 system / service:<unit> / site:<name>/access）：")?;
+            let source = if raw.trim().is_empty() {
+                "panel".to_string()
+            } else {
+                raw.trim().to_string()
+            };
+            run_subcommand(cli, Cmd::Ops { action: OpsAction::Log {
+                source, n: 200, grep: None, level: None,
+            } })?;
+        }
+        "5" => run_subcommand(cli, Cmd::Ops {
+            action: OpsAction::Monitor { since: None },
+        })?,
+        "6" => run_subcommand(cli, Cmd::Ops { action: OpsAction::Proc {
+            action: ProcAction::Top { n: 15, mem: false, pid: false },
+        } })?,
+        "7" => run_subcommand(cli, Cmd::Resource { action: ResourceAction::Service {
+            action: ServiceAction::List { filter: None, state: None },
+        } })?,
+        "8" => {
+            let raw = prompt_line("服务单元名（如 nginx.service）：")?;
+            let unit = raw.trim().to_string();
+            if unit.is_empty() {
+                return Err(PanelError::Validation {
+                    field: "unit", reason: "服务单元名不能为空".into(),
+                });
+            }
+            run_subcommand(cli, Cmd::Resource { action: ResourceAction::Service {
+                action: ServiceAction::Restart { unit },
+            } })?;
+        }
+        _ => return Err(PanelError::Validation {
+            field: "choice", reason: "无效选择".into(),
+        }),
+    }
+    Ok(SubmenuFlow::Done)
 }
 
 #[cfg(test)]
@@ -1287,6 +1370,35 @@ mod menu_tests {
         assert!(banner.contains("旧码作废"), "启动横幅须说明旧码作废");
         assert!(banner.contains("Web 无取码通道"), "启动横幅须说明 Web 无取码通道");
         assert!(banner.contains("bootstrap.token"), "启动横幅须给出 root-only 查看路径");
+    }
+
+    /// 菜单 A 的 8 个叶子动作必须真委派给 Cmd，不能退化成只打印引导命令。
+    /// 判据剔注释后分别指向 run_menu 主菜单段与 do_ops_tools_from_menu 生产段。
+    #[test]
+    fn ops_tools_menu_really_delegates_all_eight_actions() {
+        let src = panel_testutil::production_source(include_str!("main.rs"));
+        let body = src.split("fn run_menu(").nth(1).expect("run_menu 存在")
+            .split("fn run_subcommand(").next().expect("结束锚点存在");
+        assert!(body.contains("A) 运维工具"), "主菜单须展示 A 入口");
+        assert!(body.contains("选择 [1-9，A 运维工具"), "选择提示须包含 A 入口");
+        assert!(body.contains("do_ops_tools_from_menu(cli)"), "A 项必须真进入子菜单");
+
+        let arm = src.split("fn do_ops_tools_from_menu(").nth(1).expect("执行函数存在");
+        for needle in [
+            "Cmd::Doctor",
+            "Cmd::Backup { out: None, no_encrypt: false }",
+            "Cmd::VerifyBackup { path }",
+            "OpsAction::Log {",
+            "OpsAction::Monitor { since: None }",
+            "ProcAction::Top {",
+            "ServiceAction::List {",
+            "ServiceAction::Restart { unit }",
+        ] {
+            assert!(arm.contains(needle), "运维工具子菜单缺少真实委派：{needle}");
+        }
+        assert_eq!(arm.matches("run_subcommand(cli,").count(), 8,
+            "8 个叶子动作都必须走 run_subcommand，不能只打印命令");
+        assert_eq!(arm.matches("read_menu_choice(").count(), 1, "子菜单只读一次选择");
     }
 }
 
