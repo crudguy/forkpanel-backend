@@ -884,6 +884,11 @@ fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
         if !panel_os::fs::is_root() {
             println!("  ⚠ 当前非 root：2/3/5/6/7/9 项需 sudo panel 重新进入才能执行");
         }
+        // 初始化码没有 Web 取码通道，也没有独立的 reset 命令；唯一重生成入口是
+        // 「尚无 owner 时重启服务」。刚装完就进菜单的用户最容易在这里找不到，故常驻提示。
+        println!("  初始化码：没有单独的取码/重置命令；Web 无取码通道。");
+        println!("            若尚未创建 owner，过期/丢失可执行 sudo systemctl restart panel 重新生成");
+        println!("            （旧码作废、30 分钟有效；已有 owner 后本条不再适用）");
         println!("  1) 查看状态");
         println!("  2) 修改监听端口");
         println!("  3) 修改监听地址（含公网风险确认）");
@@ -1260,6 +1265,28 @@ mod menu_tests {
             .split("/// 调用 `deploy/expose-public.sh`").next().expect("结束锚点存在");
         assert!(restart.contains("RestartOutcome::Deferred"), "未真正重启须如实说明");
         assert!(restart.contains("verify_panel_reachable("), "重启后须验证可达，不能谎报成功");
+    }
+
+    /// 初始化码没有 Web 取码通道，也没有 reset 假命令；菜单与启动横幅必须给出同一
+    /// 口径的可执行指引（重启重新生成 + 旧码作废 + root-only 查看路径），否则用户
+    /// 装完找不到恢复入口。判据剔注释后分别指向菜单生产段与 serve 首启分支。
+    #[test]
+    fn bootstrap_reset_guidance_is_wired_into_menu_and_serve_banner() {
+        let src = panel_testutil::production_source(include_str!("main.rs"));
+        let body = src.split("fn run_menu(").nth(1).expect("run_menu 存在")
+            .split("fn run_subcommand(").next().expect("结束锚点存在");
+        assert!(body.contains("没有单独的取码/重置命令"), "菜单须明确没有 reset 命令");
+        assert!(body.contains("Web 无取码通道"), "菜单须说明 Web 不能取码");
+        assert!(body.contains("sudo systemctl restart panel 重新生成"), "菜单须给出重生成命令");
+        assert!(body.contains("旧码作废"), "菜单须说明旧码作废");
+
+        let serve = panel_testutil::production_source(include_str!("cmd/serve.rs"));
+        let banner = serve.split("if has_owner == 0 {").nth(1).expect("首启分支存在")
+            .split("\n        } else {").next().expect("结束锚点存在");
+        assert!(banner.contains("sudo systemctl restart panel"), "启动横幅须给出重生成命令");
+        assert!(banner.contains("旧码作废"), "启动横幅须说明旧码作废");
+        assert!(banner.contains("Web 无取码通道"), "启动横幅须说明 Web 无取码通道");
+        assert!(banner.contains("bootstrap.token"), "启动横幅须给出 root-only 查看路径");
     }
 }
 

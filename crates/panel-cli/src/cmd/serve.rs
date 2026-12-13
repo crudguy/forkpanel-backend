@@ -360,7 +360,8 @@ pub(crate) fn run(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
             };
             eprintln!(" 面板地址：{scheme}://{shown}");
             eprintln!(" 远程访问：ssh -L {}:127.0.0.1:{} <user>@<server>", addr.port(), addr.port());
-            eprintln!(" 令牌过期/丢失：重启 panel serve 重新生成");
+            eprintln!(" 令牌过期/丢失：sudo systemctl restart panel（仅当尚无 owner 时重新生成，旧码作废）");
+            eprintln!(" Web 无取码通道；也可 sudo cat {}/bootstrap.token 查看当前码", layout.data_dir().display());
             eprintln!("════════════════════════════════════════════════════════");
         } else {
             // 防御：owner 已存在却残留令牌文件（上一轮 bootstrap 后崩溃未删干净）。
