@@ -354,6 +354,25 @@ pub(crate) mod test_support {
         let dir = std::env::temp_dir().join(format!("panel-captest-{}-{}", std::process::id(), n));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
+        build_state(std::sync::Arc::new(panel_os::mock::MockOsAdapter::new()), dir)
+    }
+
+    /// 供行为测试预置防火墙规则（复现「已有 deny 挡住新 allow」等真实交互）。
+    pub fn mock_app_state_with_firewall_rules(rules: Vec<panel_os::FirewallRule>) -> crate::AppState {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("panel-captest-fw-{}-{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let mock_os = panel_os::mock::MockOsAdapter::new();
+        for r in rules { mock_os.mock_firewall().seed_rule(r); }
+        build_state(std::sync::Arc::new(mock_os), dir)
+    }
+
+    fn build_state(
+        os: std::sync::Arc<dyn panel_os::OsAdapter>,
+        dir: std::path::PathBuf,
+    ) -> crate::AppState {
         let db_path = dir.join("t.db");
         let tier = panel_core::Tier::Nano;
         {
@@ -367,8 +386,6 @@ pub(crate) mod test_support {
             writer.clone(), tier, dir.join("tasks"), db_path.clone(), "NORMAL".to_string()));
         let metrics = std::sync::Arc::new(std::sync::Mutex::new(
             panel_db::aggregator::Aggregator::new(tier)));
-        let os: std::sync::Arc<dyn panel_os::OsAdapter> =
-            std::sync::Arc::new(panel_os::mock::MockOsAdapter::new());
         crate::AppState::new(
             os, writer, pool, tasks, metrics, tier, None, false, 5,
             std::time::Duration::from_secs(1800), std::time::Duration::from_secs(43_200),

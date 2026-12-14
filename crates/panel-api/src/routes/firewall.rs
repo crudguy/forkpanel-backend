@@ -333,6 +333,29 @@ pub async fn apply(
             .map_err(|reason| ApiError::bad_request("new_ssh_port", reason))?;
 
         let old_port = effective_ssh_port;
+
+        // ── 新端口不能被已有封禁挡住（老板场景）──
+        // new_port_is_safe 只看本次 batch，看不到 existing 里的旧 deny。若之前封过
+        // 新端口（如 deny 22222），现在迁过去，自动加的 allow 22222 会被链首 deny
+        // 完全挡住 → 失联。面板自己写的旧 deny 可以在这里清掉；用户手写的规则不碰，
+        // 明确拒绝并提示先处理，绝不制造"allow 写入成功却连不上"的假控制。
+        let blocking = blocking_denies_for_port(&existing_rules, new_port, None);
+        if !blocking.is_empty() {
+            let user_owned: Vec<&panel_os::FirewallRule> = existing_rules.iter()
+                .filter(|e| blocking.contains(&e.id) && !e.panel_managed)
+                .collect();
+            if !user_owned.is_empty() {
+                return Err(ApiError::bad_request("new_ssh_port", format!(
+                    "新 SSH 端口 {new_port} 被你手动添加的封禁规则挡住（{}），面板不会删除你手动写的规则；请先删除该封禁，或换一个未被封禁的端口",
+                    user_owned.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(", "),
+                )));
+            }
+            // 面板自己写的旧 deny：并入删除列表，走下方已有的删除 + 回滚路径。
+            allow_ids_to_remove.extend(blocking);
+            allow_ids_to_remove.sort_unstable();
+            allow_ids_to_remove.dedup();
+        }
+
         let sec = state.os.security();
         // 单元名必须在写配置前解析：若解析失败发生在写之后，SSH 配置已改却没回滚。
         let sshd = unit_name("sshd").map_err(|_| ApiError::bad_request("sshd", "invalid unit name"))?;
@@ -429,6 +452,35 @@ fn new_port_is_safe(new_port: u16, rules: &[panel_os::FirewallRule]) -> Result<(
         }
     }
     Ok(())
+}
+
+/// 现有规则里会把「放行 `port`」完全挡住的 deny/reject 规则（返回其 id）。
+///
+/// 这是老板场景的根因判据：把 SSH 迁到 22222 时，面板自动加一条 allow 22222，
+/// 但如果之前已有 `deny 22222`（封禁插链首恒优先），这条 allow 永不生效 → 失联。
+/// 判据复用 `rule_fully_blocks`：把目标端口构造成 allow 规则，现有 deny 完全覆盖它
+/// 才算冲突；部分 CIDR 重叠 / 协议不同不算（那些 allow 仍对其余流量有效）。
+///
+/// `exclude_id` 用于排除本次将要删除的同端口旧规则（如 auto-allow 的幂等 id），
+/// 避免把自己算成阻塞者。目标规则用 panel_managed=true 占位，判据本身不看该字段。
+pub(crate) fn blocking_denies_for_port(
+    existing: &[panel_os::FirewallRule], port: u16, exclude_id: Option<&str>,
+) -> Vec<String> {
+    let wanted = panel_os::FirewallRule {
+        id: String::new(),
+        ports: panel_os::PortSpec::Single(port),
+        protocol: panel_os::Protocol::Tcp,
+        action: panel_os::Action::Allow,
+        direction: panel_os::Direction::Inbound,
+        source_cidr: None,
+        comment: None,
+        panel_managed: true,
+    };
+    existing.iter()
+        .filter(|e| exclude_id.map(|x| e.id != x).unwrap_or(true))
+        .filter(|e| allow_fully_blocked(e, &wanted))
+        .map(|e| e.id.clone())
+        .collect()
 }
 
 /// 生成规则 id（写入 comment，用于精确定位待删规则）。
@@ -904,6 +956,10 @@ mod tests {
         let body = &rest[..end];
         assert!(body.contains("allow_fully_blocked"),
             "apply 必须拒绝被现有封禁完全覆盖的 allow（假控制）");
+        assert!(body.contains("blocking_denies_for_port(&existing_rules, new_port"),
+            "SSH 迁移必须查已有 deny 是否挡住新端口，否则 allow 是假控制（老板场景）");
+        assert!(body.contains("!e.panel_managed"),
+            "用户手写的封禁规则不能擅自删，必须拒绝并提示");
         assert!(body.contains("blocks_ssh"), "apply 必须检测封禁是否命中 SSH");
         assert!(body.contains("new_ssh_port"), "apply 必须要求新 SSH 端口");
         assert!(body.contains("if new_port != old_port"),
@@ -956,6 +1012,49 @@ mod tests {
         assert!(parse_ports("-1").is_none());
         assert!(parse_ports("").is_none());
         assert!(parse_ports("100-50").is_none(), "反向区间应拒绝");
+    }
+
+    /// 老板场景复现：之前封了 22222，再把 SSH 迁到 22222，自动加的 allow 22222
+    /// 会被链首 deny 22222 完全挡住（假控制→失联）。判据必须能揪出这条旧 deny。
+    #[test]
+    fn ssh_switch_to_previously_blocked_port_detects_the_blocker() {
+        use panel_os::Action;
+        // existing: deny 22222 + 一条无害的 allow 80
+        let deny_22222 = rule("22222", Action::Deny, None);
+        let allow_80 = rule("80", Action::Allow, None);
+        let existing = vec![deny_22222.clone(), allow_80];
+
+        let blockers = blocking_denies_for_port(&existing, 22222, None);
+        assert_eq!(blockers, vec![deny_22222.id.clone()],
+                   "迁到 22222 必须查出已有 deny 22222，否则 allow 是假控制");
+        assert!(blocking_denies_for_port(&existing, 22223, None).is_empty(),
+                "换成未被封的端口不应有误报");
+
+        // 范围封禁同样要命中（deny 22200-22300 覆盖 22222）
+        let range_deny = rule("22200-22300", Action::Deny, None);
+        assert_eq!(blocking_denies_for_port(&[range_deny], 22222, None).len(), 1,
+                   "范围封禁覆盖目标端口也要拦");
+
+        // 来源不同的封禁不完全覆盖任意来源的放行，不算阻塞
+        let scoped = rule("22222", Action::Deny, Some("10.0.0.0/8"));
+        assert!(blocking_denies_for_port(&[scoped], 22222, None).is_empty(),
+                "只封特定来源时，任意来源的放行仍有效，不该误判阻塞");
+
+        // exclude_id：排除本次将删除的旧规则，避免自算阻塞
+        assert!(blocking_denies_for_port(&existing, 22222, Some(&deny_22222.id)).is_empty());
+    }
+
+    /// 回归：`new_port_is_safe` 只看本次请求里的 rules，看不到 existing 里已有的
+    /// deny——这正是「封了 22222 再迁过去」能通过校验的原因。此测试钉住这个已知盲区，
+    /// 真正的修复在调用方用 blocking_denies_for_port 补查 existing。
+    #[test]
+    fn new_port_is_safe_only_sees_current_batch_not_existing_rules() {
+        // 本次没有封禁规则 → new_port_is_safe 放行 22222（它看不到已有的 deny）
+        assert!(new_port_is_safe(22222, &[]).is_ok(),
+                "本函数只看本次 batch；已有 deny 的排查是调用方职责");
+        // 本次 batch 里若也封了新端口，仍要拦
+        let deny = rule("22222", panel_os::Action::Deny, None);
+        assert!(new_port_is_safe(22222, &[deny]).is_err());
     }
 
     #[test]

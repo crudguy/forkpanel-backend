@@ -47,6 +47,11 @@ impl MockOsAdapter {
 
 impl Default for MockOsAdapter { fn default() -> Self { Self::new() } }
 
+impl MockOsAdapter {
+    /// 测试辅助：拿到具体 MockFirewall 以预置/查询规则（trait object 上做不到的）。
+    pub fn mock_firewall(&self) -> &MockFirewall { &self.firewall }
+}
+
 // ───────────────────────── 指标 ─────────────────────────
 
 pub struct MockMetrics;
@@ -207,7 +212,17 @@ impl MockServices {
 
 pub struct MockFirewall { state: Arc<Mutex<State>> }
 
-impl MockFirewall { pub(crate) fn new(state: Arc<Mutex<State>>) -> Self { Self { state } } }
+impl MockFirewall {
+    pub(crate) fn new(state: Arc<Mutex<State>>) -> Self { Self { state } }
+    /// 测试辅助：预置一条规则（用于复现「已有封禁挡住新放行」等真实交互）。
+    pub fn seed_rule(&self, rule: FirewallRule) {
+        panel_core::sync::lock_recover(&self.state).rules.insert(rule.id.clone(), rule);
+    }
+    /// 测试辅助：查询规则是否还在（验证旧封禁被清除）。
+    pub fn has_rule(&self, id: &str) -> bool {
+        panel_core::sync::lock_recover(&self.state).rules.contains_key(id)
+    }
+}
 
 #[async_trait]
 impl FirewallProvider for MockFirewall {

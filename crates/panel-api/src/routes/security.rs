@@ -226,6 +226,30 @@ pub async fn ssh_port_set(
         None
     };
 
+    // 自动放行前必须确认新端口没有被已有封禁挡住。老板场景：之前 deny 22222，
+    // 现在把 SSH 迁到 22222，自动加的 allow 会被链首 deny 完全挡住 → 假控制 + 失联。
+    // 这个检查必须在写 SSH 配置之前：拒绝时不留任何半应用状态。
+    // 面板自己写的旧 deny 可以清掉（纳入快照回滚）；用户手写规则不碰，明确拒绝。
+    let mut blocking_denies: Vec<String> = Vec::new();
+    let port_will_change = state.os.security().ssh_port().await
+        .map(|st| st.effective != req.port)
+        .unwrap_or(true); // 读不到端口时保守当成"会变"，宁可多查一次也别漏掉阻塞
+    if auto && port_will_change {
+        let existing = state.os.firewall().list_rules().await.map_err(ApiError::from)?;
+        blocking_denies = crate::routes::firewall::blocking_denies_for_port(
+            &existing, req.port, Some(&crate::routes::firewall::auto_allow_rule_id(req.port)));
+        let user_owned: Vec<&panel_os::FirewallRule> = existing.iter()
+            .filter(|e| blocking_denies.contains(&e.id) && !e.panel_managed)
+            .collect();
+        if !user_owned.is_empty() {
+            return Err(ApiError::bad_request("port", format!(
+                "新 SSH 端口 {} 被你手动添加的封禁规则挡住（{}），面板不会删除你手动写的规则；请先删除该封禁，或换一个未被封禁的端口",
+                req.port,
+                user_owned.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(", "),
+            )));
+        }
+    }
+
     let mut r = state
         .os
         .security()
@@ -236,6 +260,18 @@ pub async fn ssh_port_set(
     let mut allowed = false;
     let mut reloaded = false;
     if auto && r.changed {
+        // 删掉面板自己写的旧 deny（老板场景：之前封过新端口），否则新加的 allow
+        // 被链首 deny 完全挡住，等于没放行。删除纳入同一快照，失败整单回滚。
+        for id in &blocking_denies {
+            if let Err(e) = state.os.firewall().delete_rule(id).await {
+                if let Some(snap) = snapshot.as_deref() {
+                    if let Err(rb) = state.os.firewall().restore_snapshot(snap).await {
+                        eprintln!("[warn] 清除旧封禁失败后恢复快照也失败：{rb}");
+                    }
+                }
+                return Err(ApiError::from(e));
+            }
+        }
         // 放行规则与封禁迁移用同一套字段语义（panel_managed，可被用户后续删除）。
         // 所有失败路径都恢复快照，避免"SSH 改了但防火墙没放行"的半应用态。
         let rule = panel_os::FirewallRule {
@@ -482,6 +518,9 @@ mod tests {
         for (needle, why) in [
             ("auto_allow_supported(&state.capabilities)", "必须按能力位决定是否自动放行"),
             (".firewall().snapshot()", "任何变更之前必须取防火墙快照"),
+            ("blocking_denies_for_port(", "自动放行前必须查已有 deny 是否挡住新端口，否则是假控制（老板场景）"),
+            ("!e.panel_managed", "用户手写的封禁不能擅自删，必须拒绝并提示"),
+            (".firewall().delete_rule(id)", "面板自己写的旧 deny 必须清掉，否则 allow 被链首拦"),
             (".firewall()\n            .apply(", "必须真的下发放行规则"),
             (".services().reload(&unit)", "必须 reload 让新端口真正监听"),
             (".restore_snapshot(snap)", "放行/reload 失败必须恢复快照"),
@@ -531,6 +570,67 @@ mod tests {
             steps.iter().any(|s| s.as_str().unwrap_or("").contains("22222")),
             "仍须给出用新端口验证的动作：{steps:?}"
         );
+    }
+
+    /// 老板场景的行为测试：之前封了 22222，再把 SSH 迁到 22222。
+    /// 面板必须清掉那条旧 deny 再放行，否则 allow 被链首 deny 挡住 = 假控制 + 失联。
+    /// 这里预置真实规则走完整 handler，用 list_rules 验证结果（不是只查源码字符串）。
+    #[tokio::test]
+    async fn ssh_switch_clears_existing_panel_deny_on_new_port() {
+        use panel_core::{Capability, cap_keys};
+        use panel_os::{Action, FirewallRule, PortSpec, Direction};
+        let old_deny = FirewallRule {
+            id: "deny22222".into(), ports: PortSpec::Single(22222), protocol: panel_os::Protocol::Tcp,
+            action: Action::Deny, direction: Direction::Inbound, source_cidr: None,
+            comment: Some("old block".into()), panel_managed: true,
+        };
+        let mut st = crate::test_support::mock_app_state_with_firewall_rules(vec![old_deny]);
+        st.capabilities.insert(cap_keys::FIREWALL_MANAGE.into(), Capability::yes("mock"));
+        st.capabilities.insert(cap_keys::SERVICE_MANAGE.into(), Capability::yes("mock"));
+        let state = std::sync::Arc::new(st);
+        let resp = ssh_port_set(
+            State(state.clone()),
+            Auth(sess(&[perm::SECURITY_MANAGE])),
+            PanelJson(SshPortReq {
+                port: 22222, keep_old: Some(true),
+                confirm_token: SSH_PORT_CONFIRM_WORD.into(),
+            }),
+        ).await.expect("mock 下改端口必须成功");
+
+        assert_eq!(resp.0["data"]["auto_allowed"], true, "能力齐备应自动放行");
+        let rules = state.os.firewall().list_rules().await.expect("list rules");
+        assert!(!rules.iter().any(|r| r.id == "deny22222"),
+                "旧 deny 22222 必须被清除，否则新 allow 永不生效（假控制）");
+        assert!(rules.iter().any(|r| r.id == crate::routes::firewall::auto_allow_rule_id(22222)
+                && r.action == Action::Allow),
+                "新端口的 allow 规则必须存在");
+    }
+
+    /// 用户手写的封禁不能擅自删：迁到被用户规则挡住的端口必须明确拒绝。
+    #[tokio::test]
+    async fn ssh_switch_refuses_when_user_manual_deny_blocks_new_port() {
+        use panel_core::{Capability, cap_keys};
+        use panel_os::{Action, FirewallRule, PortSpec, Direction};
+        let user_deny = FirewallRule {
+            id: "userdeny".into(), ports: PortSpec::Single(22222), protocol: panel_os::Protocol::Tcp,
+            action: Action::Deny, direction: Direction::Inbound, source_cidr: None,
+            comment: Some("my own rule".into()), panel_managed: false,
+        };
+        let mut st = crate::test_support::mock_app_state_with_firewall_rules(vec![user_deny]);
+        st.capabilities.insert(cap_keys::FIREWALL_MANAGE.into(), Capability::yes("mock"));
+        st.capabilities.insert(cap_keys::SERVICE_MANAGE.into(), Capability::yes("mock"));
+        let state = std::sync::Arc::new(st);
+        let resp = ssh_port_set(
+            State(state.clone()),
+            Auth(sess(&[perm::SECURITY_MANAGE])),
+            PanelJson(SshPortReq {
+                port: 22222, keep_old: Some(true),
+                confirm_token: SSH_PORT_CONFIRM_WORD.into(),
+            }),
+        ).await.expect_err("用户手写封禁挡住新端口必须拒绝，不能擅自删");
+        let msg = format!("{resp:?}");
+        assert!(msg.contains("手动添加") || msg.contains("userdeny"),
+                "拒绝信息必须点明是用户手写的封禁：{msg}");
     }
 
     /// 能力不足时必须诚实回 false，并把手工放行/重启留在待办里——
