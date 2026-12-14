@@ -13,8 +13,9 @@
 //!    先把 SSH 迁到新端口并 reload，再放行新端口、应用封禁；任一步失败全程回滚。
 //!    不存在"确认风险就能盲封"的逃生阀——那等于允许把自己永久锁在门外。
 //! 4. **allow/deny 语义一致**：封禁某端口时清掉被其完全覆盖的面板 allow 记录；
-//!    用户删除一条 allow 记录等同禁用该端口（补一条同范围 deny）。默认策略是
-//!    ACCEPT，只删规则不补 deny 会让端口仍然可达，是用户最容易踩的假控制。
+//!    用户删除一条 allow 记录等同禁用该端口。默认策略按后端而变（nft=accept、
+//!    ufw=deny incoming），真实值由 `inbound_state()` 上报给前端，文案据此分支，
+//!    绝不能写死"默认放行"。只删规则不补 deny 在 nft 下会让端口仍可达，是假控制。
 
 use crate::{
     auth::perm,
@@ -300,9 +301,10 @@ pub async fn apply(
     }
 
     // ── 封禁时清掉被完全覆盖的旧 allow ──
-    // 默认策略是 ACCEPT，封禁虽插在链首恒生效，但列表里留着同端口 allow 会让用户
-    // 以为仍可访问（"规则说放行、实际连不上"的困惑）。只删**面板自己写的**、且被
-    // 本次 deny/reject 完全覆盖的 allow：用户手动规则不碰，部分重叠也保留（其余端口仍有效）。
+    // 两个后端的默认策略相反：nft 是 accept（未列端口放行），ufw 是 deny(incoming)
+    // （未列端口拒绝）。无论哪种，链首 deny 恒先生效，列表里留着同端口 allow 都会
+    // 让用户困惑。只删**面板自己写的**、且被本次 deny/reject 完全覆盖的 allow：
+    // 用户手动规则不碰，部分重叠也保留（其余端口仍有效）。
     // 删除发生在快照之后，失败与后续 apply 失败共用同一回滚路径。
     let mut allow_ids_to_remove: Vec<String> = rules.iter()
         .filter(|wanted| matches!(wanted.action, panel_os::Action::Deny | panel_os::Action::Reject))
@@ -444,43 +446,13 @@ pub(crate) fn auto_allow_rule_id(port: u16) -> String {
     format!("sshallow{port}")
 }
 
-/// `cover` 是否完全包含 `target` 的端口集合。
-/// 只判「完全覆盖」：部分重叠时新增 allow 仍有一部分有效，不该一棍子打死。
-fn port_spec_covers(cover: &panel_os::PortSpec, target: &panel_os::PortSpec) -> bool {
-    use panel_os::PortSpec::*;
-    fn has(spec: &panel_os::PortSpec, p: u16) -> bool {
-        match spec {
-            panel_os::PortSpec::All => true,
-            panel_os::PortSpec::Single(x) => *x == p,
-            panel_os::PortSpec::Range(a, b) => p >= *a && p <= *b,
-            panel_os::PortSpec::List(v) => v.iter().any(|x| has(x, p)),
-        }
-    }
-    match target {
-        All => matches!(cover, All),
-        Single(p) => has(cover, *p),
-        Range(a, b) => (*a..=*b).all(|p| has(cover, p)),
-        List(v) => v.iter().all(|x| port_spec_covers(cover, x)),
-    }
-}
-
 /// 现有 `deny/reject` 是否把新 allow 完全挡住。
 ///
-/// 方向 / 协议 / 端口 / 来源四项都要覆盖才算。来源只认「封禁任意来源」或
-/// 「来源字符串完全相同」——部分 CIDR 重叠时 allow 仍对其它来源有效，
-/// 不做过度拦截。nft/ufw 都是 deny 插链首，覆盖时新增 allow 是**假控制**，
-/// 必须在写入前拒绝并提示用户先删封禁规则。
+/// 判据本体抽在 panel-os::traits::rule_fully_blocks，与 nft 后端的存量自愈共用同一份：
+/// 两处各写一份会在 List/Range 组合上漂移，出现「写入时拦、自愈时漏」的假控制。
+/// 这里保留薄封装名，既不破坏现有守卫的字面量，也让调用点语义清晰。
 fn allow_fully_blocked(blocker: &panel_os::FirewallRule, wanted: &panel_os::FirewallRule) -> bool {
-    use panel_os::Action;
-    if !matches!(blocker.action, Action::Deny | Action::Reject) { return false }
-    if blocker.direction != wanted.direction { return false }
-    if blocker.protocol != panel_os::Protocol::Any && blocker.protocol != wanted.protocol { return false }
-    if !port_spec_covers(&blocker.ports, &wanted.ports) { return false }
-    match (&blocker.source_cidr, &wanted.source_cidr) {
-        (None, _) => true,
-        (Some(a), Some(b)) => a == b,
-        (Some(_), None) => false,
-    }
+    panel_os::rule_fully_blocks(blocker, wanted)
 }
 
 /// 用户删除一条 allow 时，补上的 deny 必须沿用原规则的端口/协议/方向/来源：
@@ -587,9 +559,10 @@ pub async fn delete_rule(
     let existing = state.os.firewall().list_rules().await?;
     let target = existing.iter().find(|r| r.id == id).cloned();
 
-    // 删除 allow 不是"取消这条规则"而是"禁用这些端口"：链默认策略是 ACCEPT，
-    // 只摘掉 accept 后端口仍可达，是看得见却没生效的假控制。这里补一条同范围 deny。
-    // 删除 deny/reject 则是解除封禁，保持原语义。
+    // 删除 allow 等同禁用这些端口：nft 默认 accept，只摘 accept 端口仍可达，必须补
+    // 同范围 deny；ufw 默认 deny(incoming)，删 allow 本身已禁用，补 deny 只是让禁用
+    // 在列表里显式可见（幂等且无害）。两条路径最终语义一致。删除 deny/reject 则是
+    // 解除封禁，保持原语义。
     let mut deny_after_delete = None;
     if let Some(r) = target.as_ref().filter(|r| r.action == panel_os::Action::Allow) {
         let deny = deny_from_allow(r);
@@ -597,7 +570,7 @@ pub async fn delete_rule(
         if rule_locks_out_ssh(&deny, effective) {
             return Err(ApiError::bad_request(
                 "id",
-                "该放行规则命中当前生效 SSH 端口，删除会改为拒绝并导致失联；请先在【端口规则】里用封禁表单提供新 SSH 端口完成迁移，再删除旧规则",
+                "该放行规则命中当前生效 SSH 端口，删除后该端口将不再放行并导致失联；请先在【端口规则】里用封禁表单提供新 SSH 端口完成迁移，再删除旧规则",
             ));
         }
         // 已有等价或更宽的封禁时不再重复写：删除 allow 后目标已被挡住。

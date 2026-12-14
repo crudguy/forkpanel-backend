@@ -245,6 +245,27 @@ impl FirewallProvider for LinuxFirewall {
         }).collect())
     }
 
+    async fn inbound_state(&self) -> Result<InboundState> {
+        self.ensure_ufw()?;
+        // 默认策略来自 `ufw status verbose`，不读 /etc/default/ufw（那是敏感文件，只读
+        // 白名单明确禁止）。命令失败 / 未激活（无 Default 行）时返回 None，如实说读不到，
+        // 绝不猜「放行」——ufw 的真实默认是 deny(incoming)，猜错会让用户把端口暴露出去。
+        let out = self.ufw(&["status", "verbose"], Duration::from_secs(10)).await?;
+        let default_policy = if out.code == Some(0) {
+            parse_ufw_incoming_policy(&out.stdout)
+        } else {
+            None
+        };
+        let listening_ports = match crate::linux::ssh_port::probe_public_listening().await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[warn] firewall inbound_state(ufw): 读取本机监听端口失败: {e}");
+                Vec::new()
+            }
+        };
+        Ok(InboundState { default_policy, listening_ports })
+    }
+
     async fn apply(&self, plan: RulePlan) -> Result<ApplyReport> {
         self.ensure_ufw()?;
         // 现状：只取面板自有规则，**仅用于幂等判定**。
@@ -429,6 +450,32 @@ fn proto_str(p: Protocol) -> &'static str {
     match p { Protocol::Udp => "udp", Protocol::Icmp => "icmp", Protocol::Any => "any", _ => "tcp" }
 }
 
+/// 从 `ufw status verbose` 解析入站默认策略。
+///
+/// ufw 的行业默认是 `deny (incoming)`——即「不显式 allow 即禁用」，与 nft 后端的
+/// `policy accept` 恰好相反。面板此前没上报这个值，前端只能显示「读不到」，删除
+/// 放行规则时文案还写死「默认放行」，在 ufw 机器上完全说反。
+///
+/// 真实输出（status active）：
+///   `Default: deny (incoming), allow (outgoing), disabled (routed)`
+/// status inactive 时没有 Default 行 → 返回 None（未启用就没有生效的默认策略，如实说不知道）。
+/// 只认 `incoming` 那一段，不能把 outgoing 的 allow 误当入站放行。
+fn parse_ufw_incoming_policy(text: &str) -> Option<String> {
+    let line = text.lines()
+        .find(|l| l.trim_start().starts_with("Default:"))?;
+    // 必须先剥掉 `Default:` 标签再按逗号分段：否则第一段是 `Default: deny (incoming)`，
+    // 取首个 token 会得到 `Default:` 而不是策略值（曾因此解析恒 None）。
+    let rest = line.trim_start().strip_prefix("Default:")?.trim();
+    let incoming = rest.split(',')
+        .map(|seg| seg.trim())
+        .find(|seg| seg.contains("(incoming)"))?;
+    let policy = incoming.split_whitespace().next()?;
+    match policy.to_ascii_lowercase().as_str() {
+        "deny" | "reject" | "allow" => Some(policy.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
 /// ufw 与 nft 同样是顺序匹配：封禁必须插到第 1 条，追加到末尾会被既有 allow 遮蔽。
 /// 放行保持追加语义（F-20：apply 不删既有规则）。
 ///
@@ -531,5 +578,39 @@ Status: active
             assert!(!LinuxFirewall { backend: b }.capability().supported,
                     "{b:?} 不应报为支持");
         }
+    }
+
+    #[test]
+    fn ufw_incoming_policy_parsed_from_status_verbose() {
+        // ufw 真实默认是 deny(incoming)；必须取 incoming 段，不能被 outgoing 的 allow 截胡。
+        assert_eq!(
+            parse_ufw_incoming_policy(
+                "Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n"),
+            Some("deny".into()));
+        assert_eq!(
+            parse_ufw_incoming_policy("Default: allow (incoming), deny (outgoing)\n"),
+            Some("allow".into()));
+        assert_eq!(
+            parse_ufw_incoming_policy("Default: reject (incoming)\n"),
+            Some("reject".into()));
+        // 未激活 / 没有 Default 行 / 未知值 → 读不到，不猜放行。
+        assert_eq!(parse_ufw_incoming_policy("Status: inactive\n"), None);
+        assert_eq!(parse_ufw_incoming_policy(""), None);
+        assert_eq!(parse_ufw_incoming_policy("Default: allow (outgoing)\n"), None);
+        assert_eq!(parse_ufw_incoming_policy("Default: weird (incoming)\n"), None);
+    }
+
+    /// 接线守卫：纯函数写了没人用就是假绿。判据剔注释后必须命中 ufw 后端
+    /// 真实实现的 inbound_state，且确实调 `ufw status verbose` 而非读敏感文件。
+    #[test]
+    fn ufw_inbound_state_is_wired_and_never_reads_sensitive_file() {
+        let src = panel_testutil::production_source(include_str!("firewall.rs"));
+        let body = src.split("async fn inbound_state").nth(1)
+            .expect("ufw 后端必须实现 inbound_state")
+            .split("async fn apply(").next().expect("结束锚点存在");
+        assert!(body.contains("parse_ufw_incoming_policy("), "必须解析真实默认策略");
+        assert!(body.contains("\"status\", \"verbose\""), "必须从 ufw 命令读，不猜");
+        assert!(!body.contains("/etc/default/ufw"), "敏感文件禁止读取");
+        assert!(body.contains("probe_public_listening()"), "监听端口须共享同一探测实现");
     }
 }

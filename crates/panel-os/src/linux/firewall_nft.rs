@@ -158,6 +158,46 @@ impl NftFirewall {
         }
         Ok(upgraded)
     }
+
+    /// 存量自愈：删掉被**面板自己的**封禁规则完全覆盖的面板放行规则。
+    ///
+    /// 现场实证：`tcp dport 8080 drop`（链首）与 `tcp dport 8080 accept`（链尾）并存，
+    /// 后者永远不匹配（nft 首个 verdict 终止），列表却仍显示「已放行 8080」=假控制。
+    /// 根因是旧版本写入时没有「封禁清 allow」逻辑，历史数据遗留。
+    ///
+    /// 判据与 routes 层共用 `rule_fully_blocks`：方向/协议/端口/来源全覆盖才算，
+    /// 部分重叠保留（其余端口仍有效）。**只删 panel-managed allow**，用户手动规则不碰。
+    /// 必须在读 existing 做幂等判定之前执行（apply 已保证顺序），否则残留 allow 会被
+    /// 当成现状保留。删除失败必须冒泡，不能吞成自愈跳过（否则假控制继续存在）。
+    async fn self_heal_shadowed_allow(&self) -> Result<usize> {
+        let out = self.nft(&["-a", "list", "table", "inet", TABLE], Duration::from_secs(10)).await?;
+        if out.code != Some(0) {
+            return Ok(0); // 表不存在 → 没有存量规则
+        }
+        let entries: Vec<(u32, FirewallRule)> = parse_panel_rules(&out.stdout)
+            .into_iter()
+            .filter_map(|(h, comment, expr)| to_rule((h, comment, expr)).map(|r| (h, r)))
+            .collect();
+        let blockers: Vec<&FirewallRule> = entries.iter()
+            .map(|(_, r)| r)
+            .filter(|r| matches!(r.action, Action::Deny | Action::Reject))
+            .collect();
+        let mut removed = 0;
+        for (handle, rule) in &entries {
+            if rule.action != Action::Allow || !rule.panel_managed { continue }
+            if !blockers.iter().any(|b| rule_fully_blocks(b, rule)) { continue }
+            let h = handle.to_string();
+            self.nft_checked(
+                &["delete", "rule", "inet", TABLE, CHAIN, "handle", &h],
+                Duration::from_secs(15),
+            ).await?;
+            removed += 1;
+        }
+        if removed > 0 {
+            self.persist_warn("self_heal_shadowed_allow").await;
+        }
+        Ok(removed)
+    }
 }
 
 #[async_trait]
@@ -229,6 +269,9 @@ impl FirewallProvider for NftFirewall {
         // 方案 C 存量自愈：旧版封禁规则没有 lo 排除，会把本机回环也封掉。
         // 必须在读 existing 之前替换，否则幂等判定会把旧规则当成"已存在"而跳过升级。
         self.upgrade_legacy_deny().await?;
+        // 存量自愈：删掉被面板封禁完全覆盖的面板 allow（历史数据里的假控制）。
+        // 同样必须在读 existing 之前，否则残留 allow 会被幂等判定当成有效现状。
+        self.self_heal_shadowed_allow().await?;
 
         // 现状：只取面板自有规则，**仅用于幂等判定**。
         // ⚠ F-20：apply 是追加语义，绝不删既有规则；删除只走 delete_rule(id)。
@@ -336,6 +379,8 @@ impl FirewallProvider for NftFirewall {
             // 表已在内核中（进程重启但机器没重启）：仍要自愈方案 C 的旧规则，
             // 否则用户升级面板后只重启服务，旧封禁规则会一直连本机回环一起封。
             self.upgrade_legacy_deny().await?;
+            // 存量 deny/allow 同端口冲突也在此自愈：只重启服务的升级路径同样会带历史数据。
+            self.self_heal_shadowed_allow().await?;
             return Ok(());
         }
 
@@ -367,6 +412,8 @@ impl FirewallProvider for NftFirewall {
         })?;
         // 持久化文件是旧版本写的（无 lo 排除），加载后立刻自愈并回写新格式。
         self.upgrade_legacy_deny().await?;
+        // 同上：从文件恢复的历史规则里若有被封禁完全覆盖的 allow，一并清掉。
+        self.self_heal_shadowed_allow().await?;
         Ok(())
     }
 
@@ -772,6 +819,58 @@ mod tests {
         let body = &src[start..end];
         assert_eq!(body.matches("upgrade_legacy_deny()").count(), 2,
                    "进程重启与机器重启两条恢复路径都必须自愈旧规则");
+    }
+
+    /// 自愈判据必须与 routes 层同源：被封禁完全覆盖的 allow 才算假控制。
+    /// 部分重叠 / 来源不同都要保留，否则会误删用户仍可用的放行。
+    #[test]
+    fn shadowed_allow_judgement_uses_shared_rule_fully_blocks() {
+        let allow = |ports: PortSpec, src: Option<&str>| FirewallRule {
+            id: "a".into(), ports, protocol: Protocol::Tcp, action: Action::Allow,
+            direction: Direction::Inbound, source_cidr: src.map(str::to_string),
+            comment: None, panel_managed: true,
+        };
+        let deny = |ports: PortSpec, src: Option<&str>| FirewallRule {
+            id: "d".into(), action: Action::Deny, ..allow(ports, src)
+        };
+        // 同端口：封禁完全覆盖 → 该 allow 永不生效，应自愈删除。
+        assert!(rule_fully_blocks(
+            &deny(PortSpec::Single(8080), None), &allow(PortSpec::Single(8080), None)));
+        // 部分重叠：allow 仍有可用端口 → 保留。
+        assert!(!rule_fully_blocks(
+            &deny(PortSpec::Single(8080), None),
+            &allow(PortSpec::List(vec![PortSpec::Single(8080), PortSpec::Single(8081)]), None)));
+        // 来源不同 → 保留（对其余来源仍有效）。
+        assert!(!rule_fully_blocks(
+            &deny(PortSpec::Single(8080), Some("10.0.0.0/8")),
+            &allow(PortSpec::Single(8080), None)));
+    }
+
+    /// 接线守卫：自愈函数写了却没在三条加载路径调用就是假绿。
+    /// 判据剔注释后逐段指向 apply 与 restore_persisted 的两条分支，
+    /// 且 apply 里必须在读 existing（幂等判定）之前完成，否则残留 allow 被当现状。
+    #[test]
+    fn shadowed_allow_self_heal_is_wired_into_all_load_paths() {
+        let src = panel_testutil::production_source(include_str!("firewall_nft.rs"));
+        let apply = src.split("async fn apply").nth(1).expect("apply 存在")
+            .split("async fn delete_rule").next().expect("结束锚点");
+        assert!(apply.contains("self_heal_shadowed_allow()"), "apply 必须自愈存量冲突");
+        let at_heal = apply.find("self_heal_shadowed_allow()").expect("自愈调用存在");
+        let at_existing = apply.find("list_panel_handles()").expect("幂等判定存在");
+        assert!(at_heal < at_existing, "自愈必须在幂等判定前，否则残留 allow 被当有效现状");
+
+        let persisted = src.split("async fn restore_persisted").nth(1).expect("restore_persisted 存在")
+            .split("fn fail2ban_capability").next().expect("结束锚点");
+        assert_eq!(persisted.matches("self_heal_shadowed_allow()").count(), 2,
+                   "进程重启与机器重启两条恢复路径都必须自愈存量冲突");
+
+        // 自愈本体必须只删面板自己的 allow，且用共享判据、失败冒泡。
+        let heal = src.split("async fn self_heal_shadowed_allow").nth(1).expect("自愈函数存在")
+            .split("fn fail2ban_capability").next().expect("结束锚点");
+        assert!(heal.contains("rule_fully_blocks("), "必须用共享判据，不能自写一份");
+        assert!(heal.contains("rule.action != Action::Allow"), "只处理 allow");
+        assert!(heal.contains("!rule.panel_managed"), "用户手动规则不碰");
+        assert!(heal.contains("nft_checked("), "删除失败必须冒泡，不能吞成跳过");
     }
 
     #[test]

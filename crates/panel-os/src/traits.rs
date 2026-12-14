@@ -633,6 +633,45 @@ pub fn plan_additions(existing: &[FirewallRule], wanted: &[FirewallRule]) -> Vec
         .collect()
 }
 
+/// `cover` 的端口规格是否完全包含 `target`（target 的每个端口都在 cover 内）。
+///
+/// 作为公共函数放在 panel-os：routes 层判「新 allow 是否被现有封禁完全挡住」、
+/// nft 后端自愈「存量 allow 是否被链首 deny 完全覆盖」必须用同一份判据，
+/// 各自复制会漂移（尤其 List/Range 的组合），出现「两处结论相反」的假控制。
+pub fn port_spec_covers(cover: &PortSpec, target: &PortSpec) -> bool {
+    fn has(spec: &PortSpec, p: u16) -> bool {
+        match spec {
+            PortSpec::All => true,
+            PortSpec::Single(x) => *x == p,
+            PortSpec::Range(a, b) => p >= *a && p <= *b,
+            PortSpec::List(v) => v.iter().any(|x| has(x, p)),
+        }
+    }
+    match target {
+        PortSpec::All => matches!(cover, PortSpec::All),
+        PortSpec::Single(p) => has(cover, *p),
+        PortSpec::Range(a, b) => (*a..=*b).all(|p| has(cover, p)),
+        PortSpec::List(v) => v.iter().all(|x| port_spec_covers(cover, x)),
+    }
+}
+
+/// `blocker`（deny/reject）是否完全挡住 `wanted`（通常是 allow）。
+///
+/// 方向、协议、端口、来源四项都覆盖才算；来源只认「封禁任意来源」或「来源完全相同」，
+/// 部分 CIDR 重叠时 wanted 仍对其余来源有效，不做过度拦截。nft/ufw 都是封禁插链首，
+/// 被完全覆盖的 allow 是永不生效的假控制，写入前应拒、存量应自愈。
+pub fn rule_fully_blocks(blocker: &FirewallRule, wanted: &FirewallRule) -> bool {
+    if !matches!(blocker.action, Action::Deny | Action::Reject) { return false }
+    if blocker.direction != wanted.direction { return false }
+    if blocker.protocol != Protocol::Any && blocker.protocol != wanted.protocol { return false }
+    if !port_spec_covers(&blocker.ports, &wanted.ports) { return false }
+    match (&blocker.source_cidr, &wanted.source_cidr) {
+        (None, _) => true,
+        (Some(a), Some(b)) => a == b,
+        (Some(_), None) => false,
+    }
+}
+
 /// 把内部标记 comment 洗成用户备注，供规则列表展示。
 ///
 /// 面板写入格式是 `panel-managed <id> <用户备注>`；路由层与实现层历史上各拼过一次
