@@ -118,9 +118,14 @@ r=$(post /firewall/rules '{"rules":[{"ports":"80","action":"drop"}]}');         
 # SSH 失联保护：封当前 SSH 端口/全端口必须同时给 new_ssh_port 走原子迁移，
 # 没给就 10001 且错误字段指向 new_ssh_port（allow_lockout_risk 不再是逃生阀）。
 # 两条都钉死具体 code 与字段，URL 写错命中 404 或换个字段都不能假绿。
-r=$(post /firewall/rules '{"rules":[{"ports":"22","action":"deny"}]}')
-chk "封 SSH(22) 未给新端口 → 10001" "$(echo "$r" | jcode)" "10001"
-chk "封 SSH(22) 错误字段=new_ssh_port" "$(echo "$r" | jerrfield field)" "new_ssh_port"
+#
+# ⚠ 不能写死 22：该主机 SSH 可能已迁到 221/22222，后端只保护**当前生效端口**。
+# 写死 22 会在已迁端口的主机上被正确判定为「封旧端口无需迁移」，测试反而假红。
+ssh_eff=$(get /firewall/rules | jget effective_ssh_port)
+[ -n "$ssh_eff" ] || ssh_eff=22
+r=$(post /firewall/rules "{\"rules\":[{\"ports\":\"$ssh_eff\",\"action\":\"deny\"}]}")
+chk "封 SSH($ssh_eff) 未给新端口 → 10001" "$(echo "$r" | jcode)" "10001"
+chk "封 SSH($ssh_eff) 错误字段=new_ssh_port" "$(echo "$r" | jerrfield field)" "new_ssh_port"
 r=$(post /firewall/rules '{"rules":[{"ports":"1-65535","action":"reject"}]}')
 chk "封全端口未给新端口 → 10001" "$(echo "$r" | jcode)" "10001"
 chk "封全端口错误字段=new_ssh_port" "$(echo "$r" | jerrfield field)" "new_ssh_port"

@@ -224,15 +224,6 @@ pub async fn apply(
     if !state.capabilities.get(cap_keys::FIREWALL_MANAGE).map(|c| c.supported).unwrap_or(false) {
         return Err(ApiError::unsupported("firewall.manage"));
     }
-    // 未启用时不允许写规则：nft 后端 apply 会建表，等于把防火墙**悄悄启用**，
-    // 下一次刷新就可能因为默认拒绝而断 Web。启用是独立动作（走 set_active）。
-    if !state.os.firewall().is_active().await.map_err(ApiError::from)? {
-        return Err(ApiError::bad_request(
-            "firewall",
-            "防火墙未启用：请先启用防火墙，再添加放行规则",
-        ));
-    }
-
     // 生效端口必须现读。写死 22 会在用户把 SSH 改到 2222 后失效，任由 deny 锁死（P0）。
     // 注意只取 effective：过渡期旧端口虽仍在监听展示列表里，但已不是 SSH 当前入口，
     // 封它不该再逼用户"再开一个新端口"。
@@ -279,6 +270,29 @@ pub async fn apply(
             if locks_out_ssh(&rule.ports, &[effective_ssh_port]) { blocks_ssh = true; }
             block_specs.push(rule);
         }
+    }
+
+    // 纯参数校验必须全部早于「防火墙未启用」与任何状态变更：
+    // 否则 E2E/客户端会先收到 firewall 错误，看不到真正该改的字段（如 new_ssh_port）。
+    let new_ssh_port = if blocks_ssh {
+        let p = req.new_ssh_port.ok_or_else(|| ApiError::bad_request(
+            "new_ssh_port",
+            "该规则会禁用当前 SSH 端口，必须同时提供一个新的 SSH 端口用于迁移，避免失联",
+        ))?;
+        new_port_is_safe(p, &block_specs)
+            .map_err(|reason| ApiError::bad_request("new_ssh_port", reason))?;
+        Some(p)
+    } else {
+        None
+    };
+
+    // 未启用时不允许写规则：nft 后端 apply 会建表，等于把防火墙**悄悄启用**，
+    // 下一次刷新就可能因为默认拒绝而断 Web。启用是独立动作（走 set_active）。
+    if !state.os.firewall().is_active().await.map_err(ApiError::from)? {
+        return Err(ApiError::bad_request(
+            "firewall",
+            "防火墙未启用：请先启用防火墙，再添加放行规则",
+        ));
     }
 
     // 先补齐「面板自身 / SSH / 旧 nft accept 的监听端口」放行。
@@ -343,13 +357,10 @@ pub async fn apply(
     // 全程任一步失败都回滚到操作前状态。
     let mut ssh_migration: Option<(u16, u16)> = None; // (新端口, 迁移前的生效端口)
     if blocks_ssh {
-        let new_port = req.new_ssh_port.ok_or_else(|| ApiError::bad_request(
+        let new_port = new_ssh_port.ok_or_else(|| ApiError::bad_request(
             "new_ssh_port",
             "该规则会禁用当前 SSH 端口，必须同时提供一个新的 SSH 端口用于迁移，避免失联",
         ))?;
-        new_port_is_safe(new_port, &block_specs)
-            .map_err(|reason| ApiError::bad_request("new_ssh_port", reason))?;
-
         let old_port = effective_ssh_port;
         // 用户手写的封禁不碰：挡住新端口就明确拒绝。面板自己写的（迁移残留）并入删除。
         let blocking = blocking_denies_for_port(&existing_rules, new_port, None);
@@ -1095,6 +1106,13 @@ mod tests {
             "用户手写的封禁规则不能擅自删，必须拒绝并提示");
         assert!(body.contains("blocks_ssh"), "apply 必须检测封禁是否命中 SSH");
         assert!(body.contains("new_ssh_port"), "apply 必须要求新 SSH 端口");
+        // 顺序守卫：纯参数校验必须早于「防火墙未启用」——否则未启用实例上
+        // 封 SSH 会先报 firewall，E2E/客户端看不到真正该填的 new_ssh_port。
+        let at_pure_port = body.find("new_port_is_safe(p, &block_specs)")
+            .expect("apply 必须校验新 SSH 端口是否落在本批封禁范围");
+        let at_inactive = body.find("防火墙未启用").expect("apply 必须有未启用门");
+        assert!(at_pure_port < at_inactive,
+            "new_ssh_port 校验必须先于防火墙未启用检查，否则错误字段会答错");
         assert!(body.contains("if new_port != old_port"),
             "apply 必须在目标端口已是生效端口时跳过重复迁移，否则过渡旧端口封禁会死锁");
         assert!(body.contains("set_ssh_port(new_port, false)"),
