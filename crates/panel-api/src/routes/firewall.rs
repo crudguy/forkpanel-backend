@@ -12,10 +12,10 @@
 //!    封当前生效端口则**必须**提供 `new_ssh_port`，走"先迁移后封禁"原子流程：
 //!    先把 SSH 迁到新端口并 reload，再放行新端口、应用封禁；任一步失败全程回滚。
 //!    不存在"确认风险就能盲封"的逃生阀——那等于允许把自己永久锁在门外。
-//! 4. **allow/deny 语义一致**：封禁某端口时清掉被其完全覆盖的面板 allow 记录；
-//!    用户删除一条 allow 记录等同禁用该端口。默认策略按后端而变（nft=accept、
-//!    ufw=deny incoming），真实值由 `inbound_state()` 上报给前端，文案据此分支，
-//!    绝不能写死"默认放行"。只删规则不补 deny 在 nft 下会让端口仍可达，是假控制。
+//! 4. **白名单模型**：端口只有「显式放行」与「未放行（即禁用）」两种状态。
+//!    provider 只写 allow（nft 链 policy drop、ufw default deny incoming），
+//!    禁用某端口 = 删除覆盖它的面板 allow；删除 allow 也等同禁用，不补写任何 deny。
+//!    旧版的 deny/reject 规则由 `migrate_to_allowlist()` 一次性清理。
 
 use crate::{
     auth::perm,
@@ -224,6 +224,14 @@ pub async fn apply(
     if !state.capabilities.get(cap_keys::FIREWALL_MANAGE).map(|c| c.supported).unwrap_or(false) {
         return Err(ApiError::unsupported("firewall.manage"));
     }
+    // 未启用时不允许写规则：nft 后端 apply 会建表，等于把防火墙**悄悄启用**，
+    // 下一次刷新就可能因为默认拒绝而断 Web。启用是独立动作（走 set_active）。
+    if !state.os.firewall().is_active().await.map_err(ApiError::from)? {
+        return Err(ApiError::bad_request(
+            "firewall",
+            "防火墙未启用：请先启用防火墙，再添加放行规则",
+        ));
+    }
 
     // 生效端口必须现读。写死 22 会在用户把 SSH 改到 2222 后失效，任由 deny 锁死（P0）。
     // 注意只取 effective：过渡期旧端口虽仍在监听展示列表里，但已不是 SSH 当前入口，
@@ -234,38 +242,24 @@ pub async fn apply(
     // 返回错误，而 SSH 配置与监听已经改过 —— 用户看到失败提示，机器却处于半迁移态。
     let snapshot = state.os.firewall().snapshot().await?;
 
-    let mut rules = Vec::new();
+    // 白名单模型：deny/reject/block 是「禁用端口」语义，只删除对应 allow，
+    // 绝不写新的封禁规则。真正下发给 provider 的只有 allow。
+    let mut allow_rules: Vec<panel_os::FirewallRule> = Vec::new();
+    let mut block_specs: Vec<panel_os::FirewallRule> = Vec::new();
     let mut blocks_ssh = false;
     for r in &req.rules {
         let ports = parse_ports(&r.ports)
             .ok_or_else(|| ApiError::bad_request("ports", format!("invalid port spec: {}", r.ports)))?;
-
-        // CIDR 必须能被解析，绝不让原始串进命令
         if let Some(src) = &r.source {
             parse_cidr(src).ok_or_else(|| ApiError::bad_request("source", "invalid CIDR"))?;
         }
-
         let action = match r.action.as_deref().unwrap_or("allow") {
             "allow" => panel_os::Action::Allow,
-            "deny" => panel_os::Action::Deny,
-            "reject" => panel_os::Action::Reject,
+            "deny" | "reject" | "block" => panel_os::Action::Deny,
             other => return Err(ApiError::bad_request("action", format!("unknown: {other}"))),
         };
-
-        // ── 失联保护 ──
-        // 命中当前 SSH 端口的封禁规则不再允许"点个风险确认就盲封"：必须有新端口，
-        // 走下面的"先迁移后封禁"原子流程。allow_lockout_risk 仅为兼容旧字段保留，
-        // 不再能绕过这道门——否则等于留着一个 API 后门把自己锁死。
-        if action != panel_os::Action::Allow
-            && locks_out_ssh(&ports, &[effective_ssh_port]) {
-            blocks_ssh = true;
-        }
-
-        // id 必须唯一**并写进 comment**：删除时靠 `panel-managed <id>` 定位规则。
-        // 若只写用户备注，两条同名规则会撞 id → 删除命中第一条，删错规则。
-        let rid = gen_rule_id();
-        rules.push(panel_os::FirewallRule {
-            id: rid.clone(),
+        let rule = panel_os::FirewallRule {
+            id: gen_rule_id(),
             ports,
             protocol: match r.protocol.as_deref().unwrap_or("tcp") {
                 "udp" => panel_os::Protocol::Udp,
@@ -276,124 +270,149 @@ pub async fn apply(
             action,
             direction: panel_os::Direction::Inbound,
             source_cidr: r.source.clone(),
-            // 只存用户备注：面板标记由实现层（nft / ufw）写 comment 时统一加一次。
-            // 这里再拼一次会得到 `panel-managed <impl_id> panel-managed <rid>` 的双层前缀
-            // （现场已有这类数据），回滚重放还会层层累加，最终撞上 comment 长度上限。
             comment: r.comment.clone(),
             panel_managed: true,
-        });
-    }
-
-    // ── 同端口 allow / deny 语义 ──
-    // nft/ufw 的封禁规则都插在链首，**封禁恒优先于放行**。因此：
-    // - 先 allow 后 deny：允许原规则保留，但 deny 先生效；不需要（也不应该）自动删用户规则。
-    // - 先 deny 后 allow：新增 allow 会被现有 deny 完全挡住，是「看着加上了其实没生效」的
-    //   假控制。这里显式拒绝并要求先删封禁规则，而不是悄悄写一条无效规则。
-    let existing_rules = state.os.firewall().list_rules().await?;
-    for wanted in &rules {
-        if wanted.action != panel_os::Action::Allow { continue }
-        if let Some(_blocker) = existing_rules.iter().find(|e| allow_fully_blocked(e, wanted)) {
-            return Err(ApiError::conflict(format!(
-                "端口 {} 已被现有封禁规则拦截，新增放行不会产生效果；请先删除对应封禁规则再放行",
-                render_ports(&wanted.ports),
-            )));
+        };
+        if action == panel_os::Action::Allow {
+            allow_rules.push(rule);
+        } else {
+            if locks_out_ssh(&rule.ports, &[effective_ssh_port]) { blocks_ssh = true; }
+            block_specs.push(rule);
         }
     }
 
-    // ── 封禁时清掉被完全覆盖的旧 allow ──
-    // 两个后端的默认策略相反：nft 是 accept（未列端口放行），ufw 是 deny(incoming)
-    // （未列端口拒绝）。无论哪种，链首 deny 恒先生效，列表里留着同端口 allow 都会
-    // 让用户困惑。只删**面板自己写的**、且被本次 deny/reject 完全覆盖的 allow：
-    // 用户手动规则不碰，部分重叠也保留（其余端口仍有效）。
-    // 删除发生在快照之后，失败与后续 apply 失败共用同一回滚路径。
-    let mut allow_ids_to_remove: Vec<String> = rules.iter()
-        .filter(|wanted| matches!(wanted.action, panel_os::Action::Deny | panel_os::Action::Reject))
-        .flat_map(|wanted| {
-            existing_rules.iter()
-                .filter(|e| e.panel_managed
-                    && e.action == panel_os::Action::Allow
-                    && allow_fully_blocked(wanted, e))
-                .map(|e| e.id.clone())
-        })
-        .collect();
+    // 先补齐「面板自身 / SSH / 旧 nft accept 的监听端口」放行。
+    // 迁移会把链改成默认拒绝；若面板端口不在 allow 里，用户下一次刷新就再也进不来。
+    // 本批要禁用的端口必须排除，不能借迁移的 sweep 重新放行。
+    let blocked_specs: Vec<panel_os::PortSpec> = block_specs.iter().map(|r| r.ports.clone()).collect();
+    if let Err(e) = ensure_essential_allows(&state, &blocked_specs).await {
+        let _ = state.os.firewall().restore_snapshot(&snapshot).await;
+        return Err(e);
+    }
+
+    // 先读现状并完成校验，再迁移：migrate 会删面板旧 deny、把链改成默认拒绝，
+    // 若先迁移再校验，用户手写封禁导致的 409 会让防火墙已经变了才报错。
+    let existing_before = state.os.firewall().list_rules().await?;
+
+    // 新增 allow 若被用户手写封禁完全覆盖，仍是假控制；面板自己写的旧 deny
+    // 直接纳入删除列表，不再拿它当"不能放行"的理由。
+    let mut allow_ids_to_remove: Vec<String> = Vec::new();
+    for wanted in &allow_rules {
+        for blocker in existing_before.iter().filter(|e| allow_fully_blocked(e, wanted)) {
+            if blocker.panel_managed {
+                allow_ids_to_remove.push(blocker.id.clone());
+            } else {
+                return Err(ApiError::conflict(format!(
+                    "端口 {} 被你手动添加的封禁规则挡住，面板不会删除用户手写规则；请先自行处理后再放行",
+                    render_ports(&wanted.ports),
+                )));
+            }
+        }
+    }
+
+    // 同一批里 deny 覆盖 allow 时以禁用为准：先把这些 allow 从下发列表摘掉，
+    // 否则下面删完旧 allow、apply 又把同端口放行写回去，等于禁用没生效。
+    allow_rules.retain(|a| !block_specs.iter().any(|b| allow_fully_blocked(b, a)));
+
+    // 禁用 = 删除被该规格完全覆盖的面板 allow；未放行即默认拒绝，不写任何新规则。
+    for blocked in &block_specs {
+        for e in &existing_before {
+            if e.panel_managed
+                && e.action == panel_os::Action::Allow
+                && allow_fully_blocked(blocked, e)
+            {
+                allow_ids_to_remove.push(e.id.clone());
+            }
+        }
+    }
     allow_ids_to_remove.sort_unstable();
     allow_ids_to_remove.dedup();
 
+    // 存量迁移：去掉面板旧 deny，链策略改为默认拒绝。必须在上面所有校验之后。
+    state.os.firewall().migrate_to_allowlist().await?;
+    let existing_rules = state.os.firewall().list_rules().await?;
+
+    // 迁移已经删掉面板旧 deny，之前按「阻塞者」记下的 id 可能已不存在；
+    // 不过滤会让后续 delete_rule 报 NotFound，把一次成功操作误判成失败并回滚。
+    let alive: std::collections::HashSet<&str> =
+        existing_rules.iter().map(|r| r.id.as_str()).collect();
+    allow_ids_to_remove.retain(|id| alive.contains(id.as_str()));
+
     // ── SSH 迁移编排 ──
-    // 封禁命中当前 SSH 端口时，必须"先迁移、后封禁"：把 SSH 迁到新端口并
-    // reload 生效（keep_old=true 让旧端口过渡期仍在听），再在防火墙放行新端口，
-    // 最后才应用用户的封禁规则。全程任一步失败都回滚到操作前状态。
+    // 禁用当前 SSH 端口 = 先把 SSH 迁到新端口并放行新端口，再删除旧端口放行。
+    // 全程任一步失败都回滚到操作前状态。
     let mut ssh_migration: Option<(u16, u16)> = None; // (新端口, 迁移前的生效端口)
     if blocks_ssh {
         let new_port = req.new_ssh_port.ok_or_else(|| ApiError::bad_request(
             "new_ssh_port",
-            "该规则会封禁当前 SSH 端口，必须同时提供一个新的 SSH 端口用于迁移，避免失联",
+            "该规则会禁用当前 SSH 端口，必须同时提供一个新的 SSH 端口用于迁移，避免失联",
         ))?;
-        new_port_is_safe(new_port, &rules)
+        new_port_is_safe(new_port, &block_specs)
             .map_err(|reason| ApiError::bad_request("new_ssh_port", reason))?;
 
         let old_port = effective_ssh_port;
-
-        // ── 新端口不能被已有封禁挡住（老板场景）──
-        // new_port_is_safe 只看本次 batch，看不到 existing 里的旧 deny。若之前封过
-        // 新端口（如 deny 22222），现在迁过去，自动加的 allow 22222 会被链首 deny
-        // 完全挡住 → 失联。面板自己写的旧 deny 可以在这里清掉；用户手写的规则不碰，
-        // 明确拒绝并提示先处理，绝不制造"allow 写入成功却连不上"的假控制。
+        // 用户手写的封禁不碰：挡住新端口就明确拒绝。面板自己写的（迁移残留）并入删除。
         let blocking = blocking_denies_for_port(&existing_rules, new_port, None);
-        if !blocking.is_empty() {
-            let user_owned: Vec<&panel_os::FirewallRule> = existing_rules.iter()
-                .filter(|e| blocking.contains(&e.id) && !e.panel_managed)
-                .collect();
-            if !user_owned.is_empty() {
-                return Err(ApiError::bad_request("new_ssh_port", format!(
-                    "新 SSH 端口 {new_port} 被你手动添加的封禁规则挡住（{}），面板不会删除你手动写的规则；请先删除该封禁，或换一个未被封禁的端口",
-                    user_owned.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(", "),
-                )));
-            }
-            // 面板自己写的旧 deny：并入删除列表，走下方已有的删除 + 回滚路径。
-            allow_ids_to_remove.extend(blocking);
-            allow_ids_to_remove.sort_unstable();
-            allow_ids_to_remove.dedup();
+        let user_owned: Vec<&panel_os::FirewallRule> = existing_rules.iter()
+            .filter(|e| blocking.contains(&e.id) && !e.panel_managed)
+            .collect();
+        if !user_owned.is_empty() {
+            return Err(ApiError::bad_request("new_ssh_port", format!(
+                "新 SSH 端口 {new_port} 被你手动添加的封禁规则挡住（{}），面板不会删除你手动写的规则；请先删除该封禁，或换一个未被封禁的端口",
+                user_owned.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(", "),
+            )));
         }
+        allow_ids_to_remove.extend(blocking);
 
         let sec = state.os.security();
-        // 单元名必须在写配置前解析：若解析失败发生在写之后，SSH 配置已改却没回滚。
         let sshd = unit_name("sshd").map_err(|_| ApiError::bad_request("sshd", "invalid unit name"))?;
 
         if new_port != old_port {
-            // ① 写新端口配置：keep_old=true 是安全关键——在 reload 前后旧端口都在听，
-            //    不存在"新端口没起来、旧端口又没了"的窗口。方法自带 sshd -t 校验与写失败回滚。
-            sec.set_ssh_port(new_port, true).await.map_err(ApiError::from)?;
-
-            // ② reload 让新端口真正监听。失败则回滚 SSH 配置（回到只有旧端口）再 reload。
+            // keep_old=false：白名单模型下「改端口」就是只留新端口。旧端口不再监听，
+            // 随后的旧 allow 删除才是真的无法访问；保留双监听会让用户以为旧端口已关。
+            sec.set_ssh_port(new_port, false).await.map_err(ApiError::from)?;
+            // reload 先做：新端口必须真的在听，再摘掉旧端口的放行。
             if let Err(e) = state.os.services().reload(&sshd).await {
-                let _ = sec.set_ssh_port(old_port, false).await;           // 尽力回滚配置
-                let _ = state.os.services().reload(&sshd).await;           // 尽力回滚监听
+                let _ = sec.set_ssh_port(old_port, false).await;
+                let _ = state.os.services().reload(&sshd).await;
                 return Err(ApiError::from(e));
             }
             ssh_migration = Some((new_port, old_port));
         } else {
-            // 典型场景：安全基线已迁到 22222（过渡期 22 仍在听），用户只想封掉 22。
-            // 新端口就是当前生效端口——无需再写 sshd 配置，只需保证它不被本次规则封掉
-            // （new_port_is_safe 已校验）并放行，然后应用封禁。
             eprintln!("[info] firewall.apply: SSH 生效端口已是 {new_port}，跳过重复迁移");
         }
 
-        // ③ 把"放行新端口"前置到规则列表：封禁旧端口之前，新端口必须已通。
-        //    用面板托管的 allow 规则，跟随同一份快照，回滚时一起撤销。
-        rules.insert(0, panel_os::FirewallRule {
-            id: gen_rule_id(),
-            ports: panel_os::PortSpec::Single(new_port),
-            protocol: panel_os::Protocol::Tcp,
-            action: panel_os::Action::Allow,
-            direction: panel_os::Direction::Inbound,
-            source_cidr: None,
-            comment: Some("panel ssh migration".into()),
-            panel_managed: true,
-        });
+        // 放行新端口（确定性 id，与 security.rs 自动放行共用幂等身份）。
+        let new_id = auto_allow_rule_id(new_port);
+        if !allow_rules.iter().any(|r| r.id == new_id)
+            && !allow_ids_to_remove.contains(&new_id)
+        {
+            allow_rules.push(panel_os::FirewallRule {
+                id: new_id,
+                ports: panel_os::PortSpec::Single(new_port),
+                protocol: panel_os::Protocol::Tcp,
+                action: panel_os::Action::Allow,
+                direction: panel_os::Direction::Inbound,
+                source_cidr: None,
+                comment: Some("panel ssh migration".into()),
+                panel_managed: true,
+            });
+        }
+
+        // 删除旧 SSH 端口的放行：白名单模型下这就是「禁用旧端口」。
+        // 只删面板托管的单端口 allow，不动用户规则，也不动覆盖多端口的宽范围放行。
+        if new_port != old_port {
+            allow_ids_to_remove.extend(single_port_allow_ids(&existing_rules, old_port));
+            let old_id = auto_allow_rule_id(old_port);
+            if existing_rules.iter().any(|r| r.id == old_id) {
+                allow_ids_to_remove.push(old_id);
+            }
+        }
+        allow_ids_to_remove.sort_unstable();
+        allow_ids_to_remove.dedup();
     }
 
-    // 先删同端口旧 allow，再追加新规则。删除失败也必须整单回滚（含 SSH 迁移）。
+    // 先删旧放行，再追加新放行。删除失败也必须整单回滚（含 SSH 迁移）。
     for id in &allow_ids_to_remove {
         if let Err(e) = state.os.firewall().delete_rule(id).await {
             rollback_firewall_change(&state, &snapshot, ssh_migration).await;
@@ -401,9 +420,7 @@ pub async fn apply(
         }
     }
 
-    // F-20：provider 的 apply 是「确保存在」的追加语义，绝不删既有规则；
-    // 需要删除的只有上面显式列出来的面板 allow，且已纳入同一快照。
-    let plan = panel_os::RulePlan { rules };
+    let plan = panel_os::RulePlan { rules: allow_rules };
     let report = match state.os.firewall().apply(plan).await {
         Ok(r) => r,
         Err(e) => {
@@ -483,6 +500,20 @@ pub(crate) fn blocking_denies_for_port(
         .collect()
 }
 
+/// 面板托管的「恰好放行单个 TCP 端口」规则 id。SSH 迁移时用它摘掉旧端口放行，
+/// 不碰用户手写规则，也不碰覆盖多端口的宽范围放行。
+pub(crate) fn single_port_allow_ids(
+    existing: &[panel_os::FirewallRule], port: u16,
+) -> Vec<String> {
+    existing.iter()
+        .filter(|e| e.panel_managed && e.action == panel_os::Action::Allow)
+        .filter(|e| matches!(e.protocol, panel_os::Protocol::Tcp | panel_os::Protocol::Any))
+        .filter(|e| e.source_cidr.is_none())
+        .filter(|e| matches!(&e.ports, panel_os::PortSpec::Single(p) if *p == port))
+        .map(|e| e.id.clone())
+        .collect()
+}
+
 /// 生成规则 id（写入 comment，用于精确定位待删规则）。
 fn gen_rule_id() -> String {
     let nanos = std::time::SystemTime::now()
@@ -505,21 +536,6 @@ pub(crate) fn auto_allow_rule_id(port: u16) -> String {
 /// 这里保留薄封装名，既不破坏现有守卫的字面量，也让调用点语义清晰。
 fn allow_fully_blocked(blocker: &panel_os::FirewallRule, wanted: &panel_os::FirewallRule) -> bool {
     panel_os::rule_fully_blocks(blocker, wanted)
-}
-
-/// 用户删除一条 allow 时，补上的 deny 必须沿用原规则的端口/协议/方向/来源：
-/// 删除"允许 8080 给 10.0.0.0/8"应当变为"拒绝 8080 给 10.0.0.0/8"，不能擅自扩大到所有来源。
-fn deny_from_allow(r: &panel_os::FirewallRule) -> panel_os::FirewallRule {
-    panel_os::FirewallRule {
-        id: gen_rule_id(),
-        ports: r.ports.clone(),
-        protocol: r.protocol,
-        action: panel_os::Action::Deny,
-        direction: r.direction,
-        source_cidr: r.source_cidr.clone(),
-        comment: r.comment.clone(),
-        panel_managed: true,
-    }
 }
 
 /// 一条规则是否会封住当前 SSH 入口。只对入站 TCP/Any 有意义；
@@ -560,11 +576,104 @@ pub fn parse_cidr(s: &str) -> Option<(IpAddr, Option<u8>)> {
 #[derive(Debug, Deserialize)]
 pub struct ActiveReq { pub active: bool }
 
+/// 启用默认拒绝前必须补的放行：当前 SSH 端口、对外监听时的面板端口，以及
+/// 升级迁移时按当前监听端口生成的一次性白名单（标记 `wl-sweep`，只做一次）。
+/// provider 的 apply 是幂等追加，重复调用不会堆规则。
+pub(crate) async fn ensure_essential_allows(
+    state: &Shared, excluded: &[panel_os::PortSpec],
+) -> ApiResult<()> {
+    let (_, ssh_port) = ssh_port_view(state).await;
+    let existing = state.os.firewall().list_rules().await.map_err(ApiError::from)?;
+    let inbound = state.os.firewall().inbound_state().await.unwrap_or_default();
+    let mut wanted: Vec<panel_os::FirewallRule> = Vec::new();
+
+    let ssh_id = auto_allow_rule_id(ssh_port);
+    if !existing.iter().any(|r| r.id == ssh_id
+        || (r.panel_managed && r.action == panel_os::Action::Allow
+            && panel_os::port_spec_covers(&r.ports, &panel_os::PortSpec::Single(ssh_port))))
+    {
+        wanted.push(panel_os::FirewallRule {
+            id: ssh_id, ports: panel_os::PortSpec::Single(ssh_port),
+            protocol: panel_os::Protocol::Tcp, action: panel_os::Action::Allow,
+            direction: panel_os::Direction::Inbound, source_cidr: None,
+            comment: Some("panel ssh essential".into()), panel_managed: true,
+        });
+    }
+
+    // 回环监听不需要额外放行（后端基线规则已 accept lo）；对外监听才必须显式放行面板端口。
+    if !state.localhost_only {
+        let id = format!("panelallow{}", state.panel_port);
+        let target = panel_os::PortSpec::Single(state.panel_port);
+        if !existing.iter().any(|r| r.id == id
+            || (r.panel_managed && r.action == panel_os::Action::Allow
+                && panel_os::port_spec_covers(&r.ports, &target)))
+        {
+            wanted.push(panel_os::FirewallRule {
+                id, ports: target, protocol: panel_os::Protocol::Tcp,
+                action: panel_os::Action::Allow, direction: panel_os::Direction::Inbound,
+                source_cidr: None, comment: Some("panel self".into()), panel_managed: true,
+            });
+        }
+    }
+
+    // 白名单迁移：**只**对旧 nft 模型（链默认 accept）做一次性收口。旧模型下所有
+    // 监听端口本来就可达，直接切 drop 会让现有站点全断；把当前监听端口显式放行，
+    // 等于原样保留既有暴露面，之后用户可逐条删除。
+    //
+    // 首个启用/ufw 默认拒绝时不做 sweep：那会把本来就被挡住的端口全部打开，与
+    // 「不显式允许即禁用」直接冲突。被现有 deny 覆盖的端口同样排除，不能借迁移复活。
+    let legacy_open = matches!(state.os.firewall().backend(), panel_core::FirewallBackend::Nftables)
+        && inbound.default_policy.as_deref() == Some("accept");
+    if legacy_open && !existing.iter().any(|r| r.id == "wl-sweep") {
+        let allow_for = |port: u16| panel_os::FirewallRule {
+            id: String::new(), ports: panel_os::PortSpec::Single(port),
+            protocol: panel_os::Protocol::Tcp, action: panel_os::Action::Allow,
+            direction: panel_os::Direction::Inbound, source_cidr: None,
+            comment: None, panel_managed: true,
+        };
+        let ports: Vec<panel_os::PortSpec> = inbound.listening_ports.into_iter()
+            .filter(|p| *p != 0)
+            // SSH / 面板端口已单独生成 allow，不能再进 sweep 列表，否则同一端口
+            // 会写两条 allow（幂等比对只看 existing，不看同批 plan 内部）。
+            .filter(|p| *p != ssh_port && (state.localhost_only || *p != state.panel_port))
+            // 本次要禁用的端口绝不能进 sweep：否则「删 allow / 禁用」会被一次性
+            // 迁移重新放行，等于操作没生效。
+            .filter(|p| !excluded.iter().any(|s|
+                panel_os::port_spec_covers(s, &panel_os::PortSpec::Single(*p))))
+            .filter(|p| !existing.iter().any(|r| matches!(r.action, panel_os::Action::Deny | panel_os::Action::Reject)
+                && panel_os::rule_fully_blocks(r, &allow_for(*p))))
+            .map(panel_os::PortSpec::Single)
+            .filter(|p| !existing.iter().any(|r| r.action == panel_os::Action::Allow
+                && panel_os::port_spec_covers(&r.ports, p)))
+            .collect();
+        if !ports.is_empty() {
+            let spec = if ports.len() == 1 { ports[0].clone() } else { panel_os::PortSpec::List(ports) };
+            wanted.push(panel_os::FirewallRule {
+                id: "wl-sweep".into(), ports: spec, protocol: panel_os::Protocol::Tcp,
+                action: panel_os::Action::Allow, direction: panel_os::Direction::Inbound,
+                source_cidr: None, comment: Some("whitelist migration".into()), panel_managed: true,
+            });
+        }
+    }
+
+    if !wanted.is_empty() {
+        state.os.firewall().apply(panel_os::RulePlan { rules: wanted }).await.map_err(ApiError::from)?;
+    }
+    Ok(())
+}
+
 pub async fn set_active(
     State(state): State<Shared>, Auth(s): Auth, PanelJson(req): PanelJson<ActiveReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::FIREWALL_MANAGE)?;
     crate::ratelimit::check_heavy(&state, &s.username, "firewall.set_active")?;
+    if req.active {
+        let snapshot = state.os.firewall().snapshot().await.map_err(ApiError::from)?;
+        if let Err(e) = ensure_essential_allows(&state, &[]).await {
+            let _ = state.os.firewall().restore_snapshot(&snapshot).await;
+            return Err(e);
+        }
+    }
     // 关闭防火墙会暴露所有端口 —— 这是高危操作，必须留痕
     state.os.firewall().set_active(req.active).await?;
     audit(&state, &s, "firewall.set_active",
@@ -611,23 +720,37 @@ pub async fn delete_rule(
     let existing = state.os.firewall().list_rules().await?;
     let target = existing.iter().find(|r| r.id == id).cloned();
 
-    // 删除 allow 等同禁用这些端口：nft 默认 accept，只摘 accept 端口仍可达，必须补
-    // 同范围 deny；ufw 默认 deny(incoming)，删 allow 本身已禁用，补 deny 只是让禁用
-    // 在列表里显式可见（幂等且无害）。两条路径最终语义一致。删除 deny/reject 则是
-    // 解除封禁，保持原语义。
-    let mut deny_after_delete = None;
-    if let Some(r) = target.as_ref().filter(|r| r.action == panel_os::Action::Allow) {
-        let deny = deny_from_allow(r);
+    // 白名单模型：删除 allow 即禁用（默认拒绝），不再补任何 deny 规则。
+    // 删除当前 SSH 生效端口的放行仍须走「提供新 SSH 端口后迁移」的封禁表单，
+    // 防止一键把自己锁在门外。
+    let deleted_allow = matches!(
+        target.as_ref().map(|r| &r.action),
+        Some(panel_os::Action::Allow)
+    );
+    let mut panel_managed_allow = false;
+    if deleted_allow {
         let (_, effective) = ssh_port_view(&state).await;
-        if rule_locks_out_ssh(&deny, effective) {
+        let target_rule = target.as_ref().expect("checked above");
+        if rule_locks_out_ssh(target_rule, effective) {
             return Err(ApiError::bad_request(
                 "id",
-                "该放行规则命中当前生效 SSH 端口，删除后该端口将不再放行并导致失联；请先在【端口规则】里用封禁表单提供新 SSH 端口完成迁移，再删除旧规则",
+                "该放行规则命中当前生效 SSH 端口，删除后该端口将不再放行并导致失联；请先到【安全】页修改 SSH 端口（面板会自动放行新端口并删除旧放行），再删除旧规则",
             ));
         }
-        // 已有等价或更宽的封禁时不再重复写：删除 allow 后目标已被挡住。
-        if !existing.iter().any(|e| allow_fully_blocked(e, &deny)) {
-            deny_after_delete = Some(deny);
+        panel_managed_allow = target_rule.panel_managed;
+    }
+
+    // 删 allow 之前先把存量模型迁到默认拒绝，并补齐面板/SSH 的要点放行；
+    // 目标端口从 sweep 中排除，否则迁移会把它重新放行，删除变成假控制。
+    if panel_managed_allow {
+        let target_ports = target.as_ref().map(|r| r.ports.clone()).into_iter().collect::<Vec<_>>();
+        if let Err(e) = ensure_essential_allows(&state, &target_ports).await {
+            let _ = state.os.firewall().restore_snapshot(&snapshot).await;
+            return Err(e);
+        }
+        if let Err(e) = state.os.firewall().migrate_to_allowlist().await {
+            let _ = state.os.firewall().restore_snapshot(&snapshot).await;
+            return Err(ApiError::from(e));
         }
     }
 
@@ -637,18 +760,12 @@ pub async fn delete_rule(
         }
         return Err(ApiError::from(e));
     }
-    if let Some(deny) = &deny_after_delete {
-        let plan = panel_os::RulePlan { rules: vec![deny.clone()] };
-        if let Err(e) = state.os.firewall().apply(plan).await {
-            rollback_firewall_change(&state, &snapshot, None).await;
-            return Err(ApiError::from(e));
-        }
-    }
     audit(&state, &s, "firewall.rule.delete",
-          if deny_after_delete.is_some() { "allow -> deny" } else { id.as_str() }, "ok").await;
+          if deleted_allow { "allow -> default-deny" } else { id.as_str() }, "ok").await;
     Ok(ok(serde_json::json!({
         "deleted": id,
-        "disabled_instead": deny_after_delete.is_some(),
+        // 兼容旧字段名：现在恒等于「删掉的是 allow」，语义是「未放行即禁用」。
+        "disabled_instead": deleted_allow,
     })))
 }
 
@@ -896,29 +1013,23 @@ mod tests {
     }
 
     #[test]
-    fn deny_covers_allow_and_delete_turns_allow_into_deny() {
+    fn disable_spec_covers_allow_and_delete_disables() {
         use panel_os::Action;
         let allow = rule("8080", Action::Allow, None);
-        let deny = rule("8080", Action::Deny, None);
-        // 封禁完全覆盖放行：apply 时应清掉这条旧 allow
-        assert!(allow_fully_blocked(&deny, &allow));
-        // 删除 allow 生成的 deny 必须沿用端口 / 协议 / 来源，不能擅自扩大范围
-        let converted = deny_from_allow(&allow);
-        assert_eq!(converted.action, Action::Deny);
-        assert_eq!(converted.ports, allow.ports);
-        assert_eq!(converted.protocol, allow.protocol);
-        assert_eq!(converted.source_cidr, allow.source_cidr);
+        let block = rule("8080", Action::Deny, None);
+        // 白名单模型下「禁用」就是摘掉被覆盖的 allow，不写新规则
+        assert!(allow_fully_blocked(&block, &allow));
 
         // 只有命中当前生效端口的 TCP/Any 入站才拒绝删除，过渡期旧端口不误拦
         let ssh_allow = rule("22", Action::Allow, None);
-        assert!(rule_locks_out_ssh(&deny_from_allow(&ssh_allow), 22));
-        assert!(!rule_locks_out_ssh(&deny_from_allow(&ssh_allow), 22222));
-        let mut udp = deny_from_allow(&ssh_allow); udp.protocol = panel_os::Protocol::Udp;
+        assert!(rule_locks_out_ssh(&ssh_allow, 22));
+        assert!(!rule_locks_out_ssh(&ssh_allow, 22222));
+        let mut udp = ssh_allow; udp.protocol = panel_os::Protocol::Udp;
         assert!(!rule_locks_out_ssh(&udp, 22), "UDP 22 封不掉 SSH，不该拦删除");
     }
 
-    /// 判据写对了却没接进 handler = 假控制。两个 handler 都必须真删/真补 deny，
-    /// 且失败走同一套回滚，不能只留一个纯函数自我证明。
+    /// 判据写对了却没接进 handler = 假控制。两个 handler 都必须真删 allow /
+    /// 只下发 allow，且失败走同一套回滚，不能只留一个纯函数自我证明。
     #[test]
     fn allow_cleanup_and_delete_disable_are_wired_in_handlers() {
         let src = panel_testutil::production_source(include_str!("firewall.rs"));
@@ -926,22 +1037,44 @@ mod tests {
         let apply_end = src.find("fn gen_rule_id").expect("gen_rule_id 锚点存在");
         let apply_body = &src[apply_start..apply_end];
         for needle in [
-            "allow_ids_to_remove", "allow_fully_blocked(wanted, e)",
+            "allow_ids_to_remove", "allow_fully_blocked(blocked, e)",
+            "allow_rules.retain(|a| !block_specs.iter().any(|b| allow_fully_blocked(b, a)))",
+            "ensure_essential_allows(&state, &blocked_specs)",
+            "allow_ids_to_remove.retain(|id| alive.contains(id.as_str()))",
+            "single_port_allow_ids(&existing_rules, old_port)",
             "delete_rule(id)", "rollback_firewall_change",
             "allow_rules_removed",
         ] {
-            assert!(apply_body.contains(needle), "apply 缺少接线：{needle}");
+            assert!(apply_body.contains(needle), "apply 缺少白名单接线：{needle}");
         }
+        assert!(apply_body.contains("rules: allow_rules"),
+            "apply 下发给 provider 的只能是 allow 规则");
 
         let del_start = src.find("pub async fn delete_rule").expect("delete_rule 必须存在");
         let del_end = src.find("pub async fn fail2ban_status").expect("结束锚点存在");
         let del_body = &src[del_start..del_end];
-        for needle in [
-            "deny_from_allow", "rule_locks_out_ssh", "firewall().apply(plan)",
-            "rollback_firewall_change", "disabled_instead",
-        ] {
+        for needle in ["rule_locks_out_ssh", "disabled_instead", "restore_snapshot",
+            "ensure_essential_allows(&state, &target_ports)", "migrate_to_allowlist()"] {
             assert!(del_body.contains(needle), "delete_rule 缺少接线：{needle}");
         }
+        assert!(!del_body.contains("firewall().apply(plan)"),
+            "删 allow 即禁用，delete_rule 不得再补写任何规则");
+    }
+
+    /// 一次性 sweep 只能在旧 nft(accept) 升级路径做，且必须排除被 deny 覆盖的端口：
+    /// 否则「启用默认拒绝」反而会把原本被挡的端口全开，和老板要的模型相反。
+    #[test]
+    fn allowlist_sweep_is_limited_to_legacy_open_backend_and_skips_denied_ports() {
+        let src = panel_testutil::production_source(include_str!("firewall.rs"));
+        let start = src.find("async fn ensure_essential_allows").expect("函数必须存在");
+        let end = src.find("pub async fn set_active").expect("结束锚点");
+        let body = &src[start..end];
+        assert!(body.contains("inbound.default_policy.as_deref() == Some(\"accept\")"),
+            "只允许旧 nft accept 模型做一次性 sweep");
+        assert!(body.contains("rule_fully_blocks(r, &allow_for(*p))"),
+            "被 deny 覆盖的端口不得借迁移重新放行");
+        assert!(body.contains("excluded.iter().any"),
+            "本次要禁用的端口不得进入 sweep，否则删除/禁用会被迁移重新放行");
     }
 
     /// 接线守卫：纯函数单测全绿也挡不住 apply 退回"带 allow_lockout_risk 就盲封"。
@@ -964,8 +1097,8 @@ mod tests {
         assert!(body.contains("new_ssh_port"), "apply 必须要求新 SSH 端口");
         assert!(body.contains("if new_port != old_port"),
             "apply 必须在目标端口已是生效端口时跳过重复迁移，否则过渡旧端口封禁会死锁");
-        assert!(body.contains("set_ssh_port(new_port, true)"),
-            "apply 必须先写新端口配置且 keep_old=true 保住过渡期旧端口");
+        assert!(body.contains("set_ssh_port(new_port, false)"),
+            "改 SSH 端口必须只留新端口，不能继续双监听旧端口");
         assert!(body.contains("services().reload"), "apply 必须 reload sshd 让新端口生效");
         assert!(body.contains("panel ssh migration"), "apply 必须在防火墙放行新端口");
         assert!(body.contains("set_ssh_port(old_port, false)"), "apply 失败必须回滚 SSH 配置");
@@ -973,7 +1106,7 @@ mod tests {
         // 它们一旦失败 SSH 已在半迁移态却无人回滚，用户只看到「操作失败」。
         let at_snapshot = body.find("firewall().snapshot()").expect("apply 必须取快照");
         let at_unit = body.find("unit_name(\"sshd\")").expect("apply 必须解析 sshd 单元名");
-        let at_write = body.find("set_ssh_port(new_port, true)").expect("apply 必须写新端口");
+        let at_write = body.find("set_ssh_port(new_port, false)").expect("apply 必须写新端口");
         assert!(at_snapshot < at_write, "快照必须在改 SSH 配置之前");
         assert!(at_unit < at_write, "sshd 单元名解析必须在改 SSH 配置之前");
         assert!(!body.contains("allow_lockout_risk != Some(true)"),
@@ -1102,7 +1235,7 @@ mod tests {
         let body = &rest[..end];
         assert!(body.contains("ssh_port_view(&state).await"),
             "apply 必须现读 SSH 端口");
-        assert!(body.contains("locks_out_ssh(&ports, &[effective_ssh_port])"),
+        assert!(body.contains("locks_out_ssh(&rule.ports, &[effective_ssh_port])"),
             "失联校验只能用当前生效端口，不能用含过渡期旧端口的保护集");
         assert!(!body.contains("locks_out_ssh(&ports, &protected)"),
             "把过渡期旧端口也当失联会让封旧 22 被误拦");

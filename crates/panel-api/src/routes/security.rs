@@ -148,20 +148,21 @@ pub const SSH_PORT_CONFIRM_WORD: &str = "确认改端口";
 pub struct SshPortReq {
     /// 新端口（1-65535）
     pub port: u16,
-    /// 过渡期是否同时保留旧端口。**默认 true**（`#[serde(default)]` 让缺省为 false
-    /// 的坑不出现——这里显式声明默认值语义由前端传），见 `keep_old_default`。
+    /// 是否同时保留旧端口。**默认 false**：白名单模型下改端口就是「删旧端口放行、
+    /// 放行新端口」，旧端口默认不再监听也不再放行。需要临时回退通道时显式传 true。
     #[serde(default)]
     pub keep_old: Option<bool>,
     /// 二次确认词，须等于 [`SSH_PORT_CONFIRM_WORD`]
     pub confirm_token: String,
 }
 
-/// `keep_old` 缺省时的取值：**保留旧端口**。
+/// `keep_old` 缺省时的取值：**不保留旧端口**。
 ///
-/// 缺省必须偏保守。若默认 false，任何前端漏传都会把用户唯一的回退通道关掉；
-/// 保留旧端口的代价只是多开一个监听，比"连不上"轻得多。
+/// 白名单模型要求端口状态唯一：改端口就是旧端口不再监听、不再放行，新端口放行。
+/// 默认保留旧端口会让「改端口」名不副实，还会在防火墙里留下旧放行。
+/// 需要回退通道的用户可显式传 `keep_old=true`（前端为 opt-in 复选框）。
 fn keep_old_default(v: Option<bool>) -> bool {
-    v.unwrap_or(true)
+    v.unwrap_or(false)
 }
 
 fn is_port_confirm(token: &str) -> bool {
@@ -198,11 +199,11 @@ pub(crate) fn auto_allow_supported(caps: &panel_core::CapabilityMap) -> bool {
 /// 安全网分两层：
 /// - provider（`linux/ssh_port.rs`）：端口占用预检 → 备份 → 写 drop-in →
 ///   `sshd -t` 校验 → 失败回滚；
-/// - 本 handler：写成功后**自动放行新端口**（老板 2026-12-08 拍板：
-///   22→22222 应自动放行 22222，而不是让用户先去防火墙手工放行）。
-///   顺序与封禁迁移同款：改前快照 → 写配置 → 放行 → reload；放行/reload
-///   失败恢复防火墙快照（此时新端口已写进配置但 sshd 未重载，旧端口仍在听，
-///   用户不会立刻失联）。能力位不足则退回 `next_steps` 手工指引，不制造假成功。
+/// - 本 handler：白名单模型下改端口 = **放行新端口 + 删除旧端口放行**。
+///   顺序：改前快照 → 写配置 → 放行新端口 → 删除旧放行（仅 keep_old=false）→ reload。
+///   放行/删除/reload 任一步失败恢复防火墙快照；SSH 配置的写失败由 provider 自身回滚。
+///   `keep_old=true` 时旧端口继续监听并保留旧放行，作为用户显式选择的临时回退通道。
+///   能力位不足则退回 `next_steps` 手工指引，不制造假成功。
 pub async fn ssh_port_set(
     State(state): State<Shared>,
     Auth(s): Auth,
@@ -219,35 +220,65 @@ pub async fn ssh_port_set(
 
     // 快照必须在**任何变更之前**取：放在 set_ssh_port 之后，一旦快照自身失败，
     // SSH 配置已改却没有回滚点（firewall.rs 迁移流程踩过同一个坑）。
-    let auto = auto_allow_supported(&state.capabilities);
+    // 防火墙未启用时不要"顺手"写 allow：nft 后端 apply 会建表，等于把防火墙
+    // 意外启用并立刻默认拒绝；这种情况下只改 SSH 配置，放行留给启用时统一补。
+    let auto = auto_allow_supported(&state.capabilities)
+        && state.os.firewall().is_active().await.unwrap_or(false);
     let snapshot = if auto {
         Some(state.os.firewall().snapshot().await.map_err(ApiError::from)?)
     } else {
         None
     };
 
-    // 自动放行前必须确认新端口没有被已有封禁挡住。老板场景：之前 deny 22222，
-    // 现在把 SSH 迁到 22222，自动加的 allow 会被链首 deny 完全挡住 → 假控制 + 失联。
-    // 这个检查必须在写 SSH 配置之前：拒绝时不留任何半应用状态。
-    // 面板自己写的旧 deny 可以清掉（纳入快照回滚）；用户手写规则不碰，明确拒绝。
-    let mut blocking_denies: Vec<String> = Vec::new();
-    let port_will_change = state.os.security().ssh_port().await
-        .map(|st| st.effective != req.port)
-        .unwrap_or(true); // 读不到端口时保守当成"会变"，宁可多查一次也别漏掉阻塞
+    // 白名单模型：改 SSH 端口 = 放行新端口 + 删除旧端口放行。
+    // 检查必须在写 SSH 配置之前：拒绝时不留任何半应用状态。
+    let mut old_allow_ids: Vec<String> = Vec::new();
+    let old_port = state.os.security().ssh_port().await
+        .map(|st| st.effective)
+        .unwrap_or(22); // 读不到时保守按默认端口，宁可多删一次旧放行也不漏
+    let port_will_change = old_port != req.port;
     if auto && port_will_change {
+        // 改端口前先补齐面板自身 / 当前 SSH 的放行；否则迁移到默认拒绝后，
+        // 面板端口不在 allow 里会当场断 Web。失败恢复快照，不留半应用状态。
+        // 不保留旧端口时把旧端口从一次性 sweep 中排除，避免迁移又把它放行。
+        let excluded = if keep_old { Vec::new() } else {
+            vec![panel_os::PortSpec::Single(old_port)]
+        };
+        if let Err(e) = crate::routes::firewall::ensure_essential_allows(&state, &excluded).await {
+            if let Some(snap) = snapshot.as_deref() {
+                if let Err(rb) = state.os.firewall().restore_snapshot(snap).await {
+                    eprintln!("[warn] 补齐要点放行失败后恢复快照也失败：{rb}");
+                }
+            }
+            return Err(e);
+        }
+        // 先读现状并校验用户手写封禁，再迁移：迁移会删面板旧 deny、把链改成默认拒绝，
+        // 若先迁移再校验，用户手写规则导致的 400 会让防火墙已经变了才报错。
         let existing = state.os.firewall().list_rules().await.map_err(ApiError::from)?;
-        blocking_denies = crate::routes::firewall::blocking_denies_for_port(
+        let blocking = crate::routes::firewall::blocking_denies_for_port(
             &existing, req.port, Some(&crate::routes::firewall::auto_allow_rule_id(req.port)));
         let user_owned: Vec<&panel_os::FirewallRule> = existing.iter()
-            .filter(|e| blocking_denies.contains(&e.id) && !e.panel_managed)
+            .filter(|e| blocking.contains(&e.id) && !e.panel_managed)
             .collect();
         if !user_owned.is_empty() {
             return Err(ApiError::bad_request("port", format!(
-                "新 SSH 端口 {} 被你手动添加的封禁规则挡住（{}），面板不会删除你手动写的规则；请先删除该封禁，或换一个未被封禁的端口",
+                "新端口 {} 被你手动添加的封禁规则挡住（{}），面板不会删除用户手写规则；请先处理，或换一个端口",
                 req.port,
                 user_owned.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(", "),
             )));
         }
+        // 只有明确不保留旧端口时才摘旧放行；保留旧端口作为回退通道时，
+        // 旧 allow 必须一起保留，否则「保留」只剩 sshd 在听、外部仍连不上。
+        if !keep_old {
+            old_allow_ids = crate::routes::firewall::single_port_allow_ids(&existing, old_port);
+            let old_id = crate::routes::firewall::auto_allow_rule_id(old_port);
+            if existing.iter().any(|r| r.id == old_id) { old_allow_ids.push(old_id); }
+            old_allow_ids.sort_unstable();
+            old_allow_ids.dedup();
+        }
+        // 面板自己写的旧 deny 由 migrate_to_allowlist 统一清理，这里不再二次 delete：
+        // 迁移后它们已不存在，再删会 NotFound 并把一次成功操作误报成失败。
+        state.os.firewall().migrate_to_allowlist().await.map_err(ApiError::from)?;
     }
 
     let mut r = state
@@ -260,18 +291,6 @@ pub async fn ssh_port_set(
     let mut allowed = false;
     let mut reloaded = false;
     if auto && r.changed {
-        // 删掉面板自己写的旧 deny（老板场景：之前封过新端口），否则新加的 allow
-        // 被链首 deny 完全挡住，等于没放行。删除纳入同一快照，失败整单回滚。
-        for id in &blocking_denies {
-            if let Err(e) = state.os.firewall().delete_rule(id).await {
-                if let Some(snap) = snapshot.as_deref() {
-                    if let Err(rb) = state.os.firewall().restore_snapshot(snap).await {
-                        eprintln!("[warn] 清除旧封禁失败后恢复快照也失败：{rb}");
-                    }
-                }
-                return Err(ApiError::from(e));
-            }
-        }
         // 放行规则与封禁迁移用同一套字段语义（panel_managed，可被用户后续删除）。
         // 所有失败路径都恢复快照，避免"SSH 改了但防火墙没放行"的半应用态。
         let rule = panel_os::FirewallRule {
@@ -294,6 +313,17 @@ pub async fn ssh_port_set(
                 }
             }
             return Err(ApiError::from(e));
+        }
+        // 新端口已放行，现在摘掉旧 SSH 端口的放行：白名单模型下这就是「禁用旧端口」。
+        for id in &old_allow_ids {
+            if let Err(e) = state.os.firewall().delete_rule(id).await {
+                if let Some(snap) = snapshot.as_deref() {
+                    if let Err(rb) = state.os.firewall().restore_snapshot(snap).await {
+                        eprintln!("[warn] 删除旧 SSH 放行失败后恢复快照也失败：{rb}");
+                    }
+                }
+                return Err(ApiError::from(e));
+            }
         }
         allowed = true;
 
@@ -447,11 +477,11 @@ mod tests {
         assert!(!is_apply_confirm(SSH_PORT_CONFIRM_WORD));
     }
 
-    /// `keep_old` 缺省必须保留旧端口。缺省偏保守——漏传时宁可多开一个监听，
-    /// 也不能把用户唯一的回退通道关掉。
+    /// `keep_old` 缺省必须不保留旧端口：白名单模型下改端口 = 只留新端口。
+    /// 需要回退通道必须由用户显式勾选，不能默认多开一个监听。
     #[test]
-    fn keep_old_defaults_to_true() {
-        assert!(keep_old_default(None), "缺省必须保留旧端口");
+    fn keep_old_defaults_to_false() {
+        assert!(!keep_old_default(None), "缺省不得保留旧端口");
         assert!(keep_old_default(Some(true)));
         assert!(!keep_old_default(Some(false)));
     }
@@ -518,9 +548,11 @@ mod tests {
         for (needle, why) in [
             ("auto_allow_supported(&state.capabilities)", "必须按能力位决定是否自动放行"),
             (".firewall().snapshot()", "任何变更之前必须取防火墙快照"),
-            ("blocking_denies_for_port(", "自动放行前必须查已有 deny 是否挡住新端口，否则是假控制（老板场景）"),
+            ("blocking_denies_for_port(", "自动放行前必须查用户手写封禁是否挡住新端口"),
             ("!e.panel_managed", "用户手写的封禁不能擅自删，必须拒绝并提示"),
-            (".firewall().delete_rule(id)", "面板自己写的旧 deny 必须清掉，否则 allow 被链首拦"),
+            ("single_port_allow_ids(&existing, old_port)",
+             "白名单模型必须摘掉旧 SSH 端口的放行，否则旧端口仍可达"),
+            (".firewall().delete_rule(id)", "旧端口放行/迁移残留 deny 必须清掉"),
             (".firewall()\n            .apply(", "必须真的下发放行规则"),
             (".services().reload(&unit)", "必须 reload 让新端口真正监听"),
             (".restore_snapshot(snap)", "放行/reload 失败必须恢复快照"),
@@ -572,23 +604,59 @@ mod tests {
         );
     }
 
-    /// 老板场景的行为测试：之前封了 22222，再把 SSH 迁到 22222。
-    /// 面板必须清掉那条旧 deny 再放行，否则 allow 被链首 deny 挡住 = 假控制 + 失联。
-    /// 这里预置真实规则走完整 handler，用 list_rules 验证结果（不是只查源码字符串）。
+    /// 白名单模型行为测试：改 SSH 端口 = 放行新端口 + 删除旧端口放行，
+    /// 不写任何新的 deny/reject 规则。
     #[tokio::test]
-    async fn ssh_switch_clears_existing_panel_deny_on_new_port() {
+    async fn ssh_switch_removes_old_allow_and_adds_new_one() {
         use panel_core::{Capability, cap_keys};
         use panel_os::{Action, FirewallRule, PortSpec, Direction};
-        let old_deny = FirewallRule {
-            id: "deny22222".into(), ports: PortSpec::Single(22222), protocol: panel_os::Protocol::Tcp,
-            action: Action::Deny, direction: Direction::Inbound, source_cidr: None,
-            comment: Some("old block".into()), panel_managed: true,
+        let old_allow = FirewallRule {
+            id: crate::routes::firewall::auto_allow_rule_id(22),
+            ports: PortSpec::Single(22), protocol: panel_os::Protocol::Tcp,
+            action: Action::Allow, direction: Direction::Inbound, source_cidr: None,
+            comment: Some("panel ssh port auto-allow 22".into()), panel_managed: true,
         };
-        let mut st = crate::test_support::mock_app_state_with_firewall_rules(vec![old_deny]);
+        let mut st = crate::test_support::mock_app_state_with_firewall_rules(vec![old_allow]);
         st.capabilities.insert(cap_keys::FIREWALL_MANAGE.into(), Capability::yes("mock"));
         st.capabilities.insert(cap_keys::SERVICE_MANAGE.into(), Capability::yes("mock"));
         let state = std::sync::Arc::new(st);
         let resp = ssh_port_set(
+            State(state.clone()),
+            Auth(sess(&[perm::SECURITY_MANAGE])),
+            PanelJson(SshPortReq {
+                port: 22222, keep_old: Some(false),
+                confirm_token: SSH_PORT_CONFIRM_WORD.into(),
+            }),
+        ).await.expect("mock 下改端口必须成功");
+
+        assert_eq!(resp.0["data"]["auto_allowed"], true, "能力齐备应自动放行");
+        let rules = state.os.firewall().list_rules().await.expect("list rules");
+        assert!(!rules.iter().any(|r| r.id == crate::routes::firewall::auto_allow_rule_id(22)),
+                "旧 SSH 端口的放行必须摘掉，白名单模型下未放行即禁用");
+        assert!(rules.iter().any(|r| r.id == crate::routes::firewall::auto_allow_rule_id(22222)
+                && r.action == Action::Allow),
+                "新端口的 allow 规则必须存在");
+        assert!(!rules.iter().any(|r| matches!(r.action, Action::Deny | Action::Reject)),
+                "白名单模型不得写任何 deny/reject 规则");
+    }
+
+    /// 显式勾选保留旧端口时，旧端口的放行必须一起保留：否则 sshd 还在听、
+    /// 防火墙却已把旧端口挡掉，「回退通道」名存实亡。
+    #[tokio::test]
+    async fn ssh_switch_keeps_old_allow_only_when_explicitly_requested() {
+        use panel_core::{Capability, cap_keys};
+        use panel_os::{Action, FirewallRule, PortSpec, Direction};
+        let old_allow = FirewallRule {
+            id: crate::routes::firewall::auto_allow_rule_id(22),
+            ports: PortSpec::Single(22), protocol: panel_os::Protocol::Tcp,
+            action: Action::Allow, direction: Direction::Inbound, source_cidr: None,
+            comment: Some("panel ssh port auto-allow 22".into()), panel_managed: true,
+        };
+        let mut st = crate::test_support::mock_app_state_with_firewall_rules(vec![old_allow]);
+        st.capabilities.insert(cap_keys::FIREWALL_MANAGE.into(), Capability::yes("mock"));
+        st.capabilities.insert(cap_keys::SERVICE_MANAGE.into(), Capability::yes("mock"));
+        let state = std::sync::Arc::new(st);
+        let _ = ssh_port_set(
             State(state.clone()),
             Auth(sess(&[perm::SECURITY_MANAGE])),
             PanelJson(SshPortReq {
@@ -597,13 +665,12 @@ mod tests {
             }),
         ).await.expect("mock 下改端口必须成功");
 
-        assert_eq!(resp.0["data"]["auto_allowed"], true, "能力齐备应自动放行");
         let rules = state.os.firewall().list_rules().await.expect("list rules");
-        assert!(!rules.iter().any(|r| r.id == "deny22222"),
-                "旧 deny 22222 必须被清除，否则新 allow 永不生效（假控制）");
-        assert!(rules.iter().any(|r| r.id == crate::routes::firewall::auto_allow_rule_id(22222)
+        assert!(rules.iter().any(|r| r.id == crate::routes::firewall::auto_allow_rule_id(22)
                 && r.action == Action::Allow),
-                "新端口的 allow 规则必须存在");
+                "显式保留旧端口时，旧端口放行不能删");
+        assert!(rules.iter().any(|r| r.id == crate::routes::firewall::auto_allow_rule_id(22222)),
+                "新端口仍必须放行");
     }
 
     /// 用户手写的封禁不能擅自删：迁到被用户规则挡住的端口必须明确拒绝。

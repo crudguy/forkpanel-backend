@@ -57,14 +57,15 @@ CRATES = ROOT / "crates"
 #   （读证书/读私钥/解析证书/空 CERTIFICATE/解析私钥/缺私钥块/证书私钥不匹配）。
 #   detail 只含文件路径与 rustls/IO 错误，**不含外部命令 stderr/stdout**，无需
 #   sanitize；且这些错误直接给部署者看（点名哪个文件不对），刻意不走脱敏。
-TOTAL_PIN = 97
+TOTAL_PIN = 98
 # 2026-12-02 校正：实测 45 处（与上面新增构造点同一批接线），此前钉在 44 会让
 # 门禁恒红。
 # 2026-12-02 连通性自检：`test_connection` 把 ping 失败原因回显给前端前过
 # `sanitize::external_output`（+1 → 46）。这条**必须**接线：psql/mysql 的 stderr
 # 原样回显会带出主机名与连接串细节。
 # 2026-12-07：公网访问自动证书新增 3 处接线（external_output 1 + stderr 2）→ 49。
-SANITIZE_PIN = 49
+# 2026-12-14：ufw 白名单迁移新增「default deny incoming」错误回显 → 50。
+SANITIZE_PIN = 50
 
 HEAD = re.compile(r"(?:PanelError::)?(Command|ConfigInvalid)\s*\{")
 FIELD = re.compile(r"\bdetail\s*:")

@@ -1448,7 +1448,7 @@ components:
         ports:   { type: string, example: "443", description: "端口规格：单端口 / 范围 a-b / 逗号分隔列表" }
         protocol: { type: string, enum: [tcp, udp, icmp, any] }
         direction: { type: string, enum: [in, out] }
-        action:  { type: string, enum: [allow, deny, reject] }
+        action:  { type: string, enum: [allow, deny, reject], description: "allow=白名单放行；deny/reject 仅为存量/手写规则展示，面板不再写入" }
         source:  { type: [string, "null"], description: "CIDR 或 null=任意" }
         comment: { type: [string, "null"], description: "用户备注（面板标记已剥离）" }
         panel_managed: { type: boolean, description: "是否由面板创建；只有这些允许删除" }
@@ -1460,7 +1460,7 @@ components:
         rules:   { type: array, items: { $ref: '#/components/schemas/FirewallRule' } }
         protected_ports: { type: array, items: { type: integer }, description: "展示用：当前生效端口 + 过渡期旧端口；不再作为必填 new_ssh_port 的判据" }
         effective_ssh_port: { type: integer, minimum: 1, maximum: 65535, description: "当前生效的 SSH 端口（服务端现读 sshd 配置）；封禁该端口必须提供 new_ssh_port 先迁移，封禁已迁移走的旧端口不需要" }
-        default_policy: { type: [string, "null"], description: "入站默认策略（只读观察值）：accept=未列端口可访问（nft 后端）；deny/reject=未列端口拒绝（ufw 后端默认 deny incoming），此时不显式放行即禁用；null=读不到，前端据此分支文案、绝不写死默认放行" }
+        default_policy: { type: [string, "null"], description: "入站默认策略（只读观察值）：drop/deny/reject=未列端口拒绝（面板白名单模型下 nft 为 drop、ufw 为 deny incoming），未显式放行即禁用；accept=旧后端未迁移，未列端口仍可访问；null=读不到" }
         listening_ports: { type: array, items: { type: integer }, description: "本机对外监听的 TCP 端口（只读观察值，非面板规则；不含仅本机可访问的 127.0.0.1/::1）；ss 不可用或读失败时为空" }
     FirewallRuleInput:
       required: [ports]
@@ -1468,7 +1468,7 @@ components:
       properties:
         ports:    { type: string, example: "8080", description: "端口规格：单端口 / 范围 a-b / 逗号分隔列表" }
         protocol: { type: string, enum: [tcp, udp, icmp, any], default: tcp }
-        action:   { type: string, enum: [allow, deny, reject], default: allow }
+        action:   { type: string, enum: [allow, deny, block, reject], default: allow, description: "allow=放行；deny/block/reject=禁用语义（删除被覆盖的 allow），不生成新封禁规则" }
         source:   { type: [string, "null"], description: "CIDR 或 null=任意" }
         comment:  { type: string, description: "用户备注（面板标记由服务端统一加）" }
     FirewallRuleApplyReq:
@@ -1477,7 +1477,7 @@ components:
       properties:
         rules: { type: array, items: { $ref: '#/components/schemas/FirewallRuleInput' } }
         allow_lockout_risk: { type: boolean, description: "兼容旧客户端的保留字段；不再作为封禁 SSH 的逃生阀，封禁 SSH 端口必须提供 new_ssh_port" }
-        new_ssh_port: { type: integer, minimum: 1, maximum: 65535, description: "新 SSH 端口：deny/reject 命中当前 SSH 端口时必填。服务端会先迁移 SSH 到该端口、reload 生效并自动放行，再应用封禁规则；任一步失败全程回滚" }
+        new_ssh_port: { type: integer, minimum: 1, maximum: 65535, description: "新 SSH 端口：禁用规则命中当前 SSH 端口时必填。服务端先迁移 SSH 到该端口并放行，再删除旧端口放行；任一步失败全程回滚" }
 
     # ───────────── 安全 ─────────────
     SecurityBaselineItem:
@@ -4447,7 +4447,7 @@ paths:
       summary: 删除规则（删放行等同禁用该端口）
       security: [cookieAuth, csrfHeader]
       parameters: [{ name: id, in: path, required: true, schema: { type: string }, description: "规则 id（GET /rules 返回的 id）；只允许删面板自己创建的规则" }]
-      responses: { '200': { description: "已删除，返回 { deleted, disabled_instead }；删 allow 时后端补同范围 deny，disabled_instead=true" }, '400': { description: "该 allow 命中当前生效 SSH 端口，删除会改为拒绝导致失联；须先用封禁表单迁移 SSH" }, '429': { description: '触发限流（写/重活 10 次/60 秒，只读重活 30 次/60 秒）；按 retry_after 秒后重试' } }
+      responses: { '200': { description: "已删除，返回 { deleted, disabled_instead }；白名单模型下删 allow 即禁用，不再补写 deny，disabled_instead=true 仅表示删的是放行规则" }, '400': { description: "该 allow 命中当前生效 SSH 端口，删除会导致失联；须先到【安全】页修改 SSH 端口（自动放行新端口并删除旧放行）" }, '429': { description: '触发限流（写/重活 10 次/60 秒，只读重活 30 次/60 秒）；按 retry_after 秒后重试' } }
 
   /api/v1/firewall/fail2ban:
     get:
@@ -4593,7 +4593,8 @@ paths:
         （主配置第 12 行就 Include 了 drop-in，往主配置写会被旧值抢先=假控制）；
         ③ `sshd -t` 校验，失败立刻回滚；校验器不可用则拒绝修改。
 
-        `keep_old` 缺省为 **true**（过渡期双端口监听，保留回退通道）。
+        `keep_old` 缺省为 **false**：白名单模型下改端口 = 放行新端口 + 删除旧端口放行，
+        旧端口默认不再监听。只有显式传 `true` 才同时保留旧端口作为临时回退通道。
       security: [cookieAuth, csrfHeader]
       requestBody:
         required: true
@@ -4604,7 +4605,7 @@ paths:
               required: [port, confirm_token]
               properties:
                 port: { type: integer, minimum: 1, maximum: 65535 }
-                keep_old: { type: boolean, default: true, description: 过渡期是否同时保留旧端口 }
+                keep_old: { type: boolean, default: false, description: 是否同时保留旧端口作为临时回退通道；默认 false（旧端口不再监听、不再放行） }
                 confirm_token: { type: string, description: "二次确认词，须等于「确认改端口」" }
       responses:
         '200':

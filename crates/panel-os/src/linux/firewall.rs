@@ -214,12 +214,43 @@ impl FirewallProvider for LinuxFirewall {
 
     async fn set_active(&self, active: bool) -> Result<()> {
         self.ensure_ufw()?;
+        if active {
+            // 白名单模型：migrate 内部先钉死默认拒绝、再删旧 deny（顺序不能反，
+            // 否则删 deny 到切默认策略之间会出现端口临时放开的窗口）。
+            self.migrate_to_allowlist().await?;
+        }
         let args: &[&str] = if active { &["--force", "enable"] } else { &["disable"] };
         let out = self.ufw(args, Duration::from_secs(20)).await?;
         if out.code != Some(0) {
             return Err(PanelError::Command { bin: "ufw".into(), detail: panel_core::sanitize::stderr(&out.stderr) });
         }
         Ok(())
+    }
+
+    async fn migrate_to_allowlist(&self) -> Result<usize> {
+        self.ensure_ufw()?;
+        // ① 先把默认入站策略钉死为拒绝，再删面板旧 deny。
+        // 反向顺序（先删 deny 再切默认策略）会在两步之间把原本被封的端口临时放开：
+        // ufw 被用户设成 default allow 时尤其危险，这段窗口足以被扫描到。
+        let out = self.ufw(&["default", "deny", "incoming"], Duration::from_secs(15)).await?;
+        if out.code != Some(0) {
+            return Err(PanelError::Command {
+                bin: "ufw".into(),
+                detail: panel_core::sanitize::stderr(&out.stderr),
+            });
+        }
+        // ② 删除面板自己写的旧 deny/reject：白名单模型下「不在 allow 列表」就是禁用，
+        // 不再需要封禁规则。用户手写规则没有 panel-managed 标记，绝不碰。
+        let out = self.ufw(&["status", "numbered"], Duration::from_secs(10)).await?;
+        if out.code != Some(0) { return Ok(0) }
+        let mut nums: Vec<u32> = parse_status(&out.stdout).into_iter()
+            .filter(|r| r.comment.as_deref().map(|c| c.contains("panel-managed")).unwrap_or(false))
+            .filter(|r| matches!(r.action.as_str(), "DENY" | "REJECT"))
+            .filter_map(|r| r.num)
+            .collect();
+        nums.sort_unstable_by(|a, b| b.cmp(a));
+        for n in &nums { delete_number(self, *n).await?; }
+        Ok(nums.len())
     }
 
     async fn list_rules(&self) -> Result<Vec<FirewallRule>> {
@@ -275,9 +306,14 @@ impl FirewallProvider for LinuxFirewall {
         let existing_rules: Vec<FirewallRule> =
             existing.iter().map(|(_, r)| r.clone()).collect();
 
+        // 白名单模型：provider 只写 allow，绝不写 deny/reject。
+        let rules: Vec<FirewallRule> = plan.rules.into_iter()
+            .filter(|r| r.action == Action::Allow)
+            .collect();
+
         // 唯一事实源：plan_additions 只回答「要加哪几条」，永不产出「要删什么」。
-        let additions = plan_additions(&existing_rules, &plan.rules);
-        let unchanged = plan.rules.len() - additions.len();
+        let additions = plan_additions(&existing_rules, &rules);
+        let unchanged = rules.len() - additions.len();
         let mut added = 0;
         // apply 不再删除任何规则：removed 恒 0（保留字段以维持 ApplyReport 结构稳定）。
         // 失败也不吞成 warning（权限不足必须让上层回滚），见下方 return Err。
@@ -285,8 +321,11 @@ impl FirewallProvider for LinuxFirewall {
         let warnings = Vec::new();
 
         for i in additions {
-            let rule = &plan.rules[i];
-            let id = gen_id();
+            let rule = &rules[i];
+            // 用路由层下发的确定性 id（auto-allow / wl-sweep 需要跨次幂等）；
+            // 只有空 id 才临时生成。此前无条件 gen_id 会让同一个逻辑规则每次换 id，
+            // 上层按 id 判「已存在」永远为假，重复启用会不断堆规则。
+            let id = if rule.id.trim().is_empty() { gen_id() } else { rule.id.clone() };
             let comment = format!("panel-managed {} {}",
                 id, rule.comment.clone().unwrap_or_default().trim());
             let mut args: Vec<String> = Vec::new();
@@ -367,12 +406,18 @@ impl FirewallProvider for LinuxFirewall {
                 panel_managed: true,
             })
         }).collect();
+        // 白名单模型：旧快照里的 deny/reject 不再重放。
+        let snap_rules: Vec<FirewallRule> = snap_rules.into_iter()
+            .filter(|r| r.action == Action::Allow)
+            .collect();
         // 清掉当前面板自有规则，再按快照重建（同样按真实编号逆序删）
         if let Ok(nums) = panel_rule_numbers(self).await {
             for n in nums { let _ = delete_number(self, n).await; }
         }
         for rule in &snap_rules {
-            let id = gen_id();
+            // 快照里的 id 必须原样还原：否则回滚后上层按旧 id 找不到规则，
+            // 后续删除/幂等判定全部失效。
+            let id = if rule.id.trim().is_empty() { gen_id() } else { rule.id.clone() };
             let comment = format!("panel-managed {} {}", id,
                 rule.comment.clone().unwrap_or_default().trim());
             let mut args: Vec<String> = vec![match rule.action { Action::Deny => "deny", Action::Reject => "reject", _ => "allow" }.into()];
@@ -452,9 +497,9 @@ fn proto_str(p: Protocol) -> &'static str {
 
 /// 从 `ufw status verbose` 解析入站默认策略。
 ///
-/// ufw 的行业默认是 `deny (incoming)`——即「不显式 allow 即禁用」，与 nft 后端的
-/// `policy accept` 恰好相反。面板此前没上报这个值，前端只能显示「读不到」，删除
-/// 放行规则时文案还写死「默认放行」，在 ufw 机器上完全说反。
+/// ufw 的行业默认是 `deny (incoming)`——即「不显式 allow 即禁用」，与面板 nft
+/// 后端的 `policy drop` 语义一致。面板此前没上报这个值，前端只能显示「读不到」，
+/// 删除放行规则时文案还写死「默认放行」，在 ufw 机器上完全说反。
 ///
 /// 真实输出（status active）：
 ///   `Default: deny (incoming), allow (outgoing), disabled (routed)`
@@ -508,6 +553,34 @@ mod tests {
         let end = src.find("async fn delete_rule").expect("apply 之后应有 delete_rule");
         let body = &src[start..end];
         assert!(body.contains("ufw_write_prefix(rule.action"), "ufw apply 必须按动作分流");
+    }
+
+    /// 幂等身份必须用路由层下发的 id：无条件 gen_id 会让 auto-allow / wl-sweep
+    /// 每次换 id，上层按 id 判「已存在」永远为假，重复启用会不断堆规则。
+    #[test]
+    fn ufw_apply_uses_the_provided_rule_id() {
+        let src = panel_testutil::production_source(include_str!("firewall.rs"));
+        let start = src.find("async fn apply").expect("apply 必须存在");
+        let end = src.find("async fn delete_rule").expect("apply 之后应有 delete_rule");
+        let body = &src[start..end];
+        assert!(body.contains("if rule.id.trim().is_empty() { gen_id() } else { rule.id.clone() }"),
+            "ufw apply 必须沿用下发 id，否则幂等判定失效");
+    }
+
+    /// 白名单迁移必须先钉默认拒绝、再删旧 deny。反序会在两步之间把原本被封的
+    /// 端口临时放开（ufw default allow 的机器尤其危险）。
+    #[test]
+    fn ufw_migration_sets_default_deny_before_deleting_deny_rules() {
+        let src = panel_testutil::production_source(include_str!("firewall.rs"));
+        let start = src.find("async fn migrate_to_allowlist").expect("migrate 必须存在");
+        let rest = &src[start..];
+        let end = rest.find("async fn list_rules").expect("migrate 之后应有 list_rules");
+        let body = &rest[..end];
+        let at_default = body.find("\"default\", \"deny\", \"incoming\"")
+            .expect("迁移必须先设置默认拒绝");
+        let at_delete = body.find("delete_number")
+            .expect("迁移必须删除面板旧 deny");
+        assert!(at_default < at_delete, "必须先默认拒绝再删旧 deny，不能留开放窗口");
     }
 
     /// `ufw status numbered` 的真实输出片段（含表头、分割线、v6 行、comment）

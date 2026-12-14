@@ -112,6 +112,9 @@ pub struct AppState {
     /// **真实生效**：`Config::addr()` 用它强制覆盖 bind（为 true 时永远只听 127.0.0.1，
     /// 哪怕 bind 写了 0.0.0.0）——直接关系到面板暴露面。
     pub localhost_only: bool,
+    /// 面板自身监听端口（来自 config.toml `[server] port`）。默认拒绝防火墙启用时，
+    /// 非回环监听必须显式放行该端口，否则一启用就把 Web 断掉。
+    pub panel_port: u16,
     /// 每日自动备份开关（来自 config.toml `[db] daily_backup`）。deployment 段展示用。
     /// **真实生效**：`cmd/serve.rs` 的 `register_internal_jobs` 据此注册每日备份任务（nano 档位除外）。
     pub daily_backup: bool,
@@ -201,7 +204,7 @@ impl AppState {
                max_login_attempts: usize,
                session_idle: std::time::Duration, session_absolute: std::time::Duration,
                audit_retention_days: u32, audit_max_rows: u64,
-               localhost_only: bool, daily_backup: bool, db_synchronous: String,
+               localhost_only: bool, panel_port: u16, daily_backup: bool, db_synchronous: String,
                backup_keep: i64, disable_web_upgrade: bool, public_ip: Option<String>,
                write_public_ip: WritePublicIpFn,
                alert: Option<Arc<crate::alert::AlertSink>>) -> Self {
@@ -216,7 +219,7 @@ impl AppState {
         Self {
             os, db, pool, tasks, metrics, tier, capabilities, cpu_cores,
             session_idle, session_absolute,
-            audit_retention_days, audit_max_rows, localhost_only, daily_backup, db_synchronous,
+            audit_retention_days, audit_max_rows, localhost_only, panel_port, daily_backup, db_synchronous,
             backup_keep, disable_web_upgrade,
             public_ip: tokio::sync::RwLock::new(public_ip), write_public_ip,
             sessions: Arc::new(crate::auth::SessionCache::new_with_db(
@@ -389,7 +392,7 @@ pub(crate) mod test_support {
         crate::AppState::new(
             os, writer, pool, tasks, metrics, tier, None, false, 5,
             std::time::Duration::from_secs(1800), std::time::Duration::from_secs(43_200),
-            90, 50_000, true, true, "NORMAL".to_string(), 7, false, None, std::sync::Arc::new(|_: &str| Ok::<(), panel_core::PanelError>(())), None)
+            90, 50_000, true, 2083, true, "NORMAL".to_string(), 7, false, None, std::sync::Arc::new(|_: &str| Ok::<(), panel_core::PanelError>(())), None)
     }
 
     /// 接线守卫：负载分母只能取宿主在线核数。`host_profile()` 尊重 CPUQuota

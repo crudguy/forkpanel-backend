@@ -731,6 +731,9 @@ pub trait FirewallProvider: Send + Sync {
     fn capability(&self) -> Capability;
     async fn is_active(&self) -> Result<bool>;
     async fn set_active(&self, active: bool) -> Result<()>;
+    /// 把存量规则迁移到「入站默认拒绝 + 只有 allow 规则」的白名单模型。
+    /// 返回清理掉的旧 deny/reject 条数。默认实现：后端自带白名单语义时无需迁移。
+    async fn migrate_to_allowlist(&self) -> Result<usize> { Ok(0) }
     async fn list_rules(&self) -> Result<Vec<FirewallRule>>;
     /// 入站默认策略 + 本机监听端口（只读观察值）。默认空实现：读不到就如实说不知道，
     /// 不猜一个「放行 / 封禁」结论误导用户。

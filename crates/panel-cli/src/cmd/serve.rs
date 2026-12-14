@@ -210,7 +210,7 @@ pub(crate) fn run(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
         let state = Arc::new(panel_api::AppState::new(
             os.clone(), writer.clone(), pool, tasks.clone(), metrics.clone(), tier,
             master_key, read_only, max_login_attempts, session_idle, session_absolute,
-            audit_retention_days, audit_max_rows, localhost_only, daily_backup,
+            audit_retention_days, audit_max_rows, localhost_only, cfg.server.port, daily_backup,
             db_synchronous, backup_keep, cfg.danger.disable_web_upgrade, initial_public_ip, write_public_ip, alert.clone())
             .with_auto_ban_jail(auto_ban_jail)
             // 手动封禁不依赖自动封禁开关：开关关着也能从日志页封 IP，

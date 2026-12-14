@@ -70,8 +70,8 @@ if 'pub fn user_comment(' not in traits_code:
 routes_code = code_lines(ROUTES.read_text())
 if 'panel_os::user_comment(' not in routes_code:
     errors.append('routes/firewall.rs 未把 comment 洗成用户备注')
-if 'RulePlan { rules }' not in routes_code:
-    errors.append('routes/firewall.rs 未构造追加语义的 RulePlan')
+if 'RulePlan { rules: allow_rules }' not in routes_code:
+    errors.append('routes/firewall.rs 必须只把 allow_rules 交给追加语义的 RulePlan')
 
 # 旧字段是「配置项假控制」（没有任何实现读它），删掉后不允许再出现在代码行里
 for label, path in [('traits.rs', TRAITS), ('routes/firewall.rs', ROUTES), *IMPLS.items()]:

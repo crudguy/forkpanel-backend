@@ -978,7 +978,7 @@ mod tests {
         let state = std::sync::Arc::new(crate::AppState::new(
             os, writer, pool, tasks, metrics, tier, None, false, 5,
             std::time::Duration::from_secs(1800), std::time::Duration::from_secs(43_200),
-            90, 50_000, true, true, "NORMAL".to_string(), 7, false, None,
+            90, 50_000, true, 2083, true, "NORMAL".to_string(), 7, false, None,
             std::sync::Arc::new(|_: &str| Ok::<(), panel_core::PanelError>(())), None));
 
         let tok = "deadbeefdeadbeefdeadbeefdeadbeef";
@@ -1042,7 +1042,7 @@ mod tests {
         let state = std::sync::Arc::new(crate::AppState::new(
             os, writer, pool, tasks, metrics, tier, None, false, 5,
             std::time::Duration::from_secs(1800), std::time::Duration::from_secs(43_200),
-            90, 50_000, true, true, "NORMAL".to_string(), 7, false, None,
+            90, 50_000, true, 2083, true, "NORMAL".to_string(), 7, false, None,
             std::sync::Arc::new(|_: &str| Ok::<(), panel_core::PanelError>(())), None));
 
         let tok = "deadbeefdeadbeefdeadbeefdeadbeef";
@@ -1217,7 +1217,7 @@ mod tests {
         let state = std::sync::Arc::new(crate::AppState::new(
             os, writer, pool, tasks, metrics, tier, None, false, 5,
             std::time::Duration::from_secs(1800), std::time::Duration::from_secs(43_200),
-            90, 50_000, true, true, "NORMAL".to_string(), 7, false, None,
+            90, 50_000, true, 2083, true, "NORMAL".to_string(), 7, false, None,
             std::sync::Arc::new(|_: &str| Ok::<(), panel_core::PanelError>(())), None)
             .with_auto_ban_jail(auto_ban_jail));
         (state, base)

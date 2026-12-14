@@ -7,8 +7,9 @@
 //! 3. SSH(22) 端口保护在路由层（`locks_out_ssh` + `allow_lockout_risk`）拦截。
 //!
 //! 设计要点：
-//! - 专用表 `table inet panelfw` + 链 `chain input`（`policy accept`，**不改默认策略**，
-//!   避免误锁 SSH）。面板规则只做 `accept`/`drop`/`reject`，不碰链策略。
+//! - 专用表 `table inet panelfw` + 链 `chain input`（`policy drop`）：入站默认拒绝，
+//!   端口只有「显式 allow」与「未放行即禁用」两种状态。链里预置回环与已建立连接
+//!   两条基础放行，防止默认拒绝把自己锁在外面；面板不再写任何 deny/reject 规则。
 //! - 命令全部经 `cmd::run`（argv 直传，不经 shell），杜绝注入；需判成败的用 `run_checked`。
 //! - 能力位诚实：`nft` 二进制缺失时 `capability()` 报不支持，前端据此置灰，绝不伪造成功。
 //!
@@ -72,10 +73,30 @@ impl NftFirewall {
         let _ = self.nft(
             &[
                 "add", "chain", "inet", TABLE, CHAIN,
-                "{", "type", "filter", "hook", "input", "priority", "0", ";", "policy", "accept", ";", "}",
+                "{", "type", "filter", "hook", "input", "priority", "0", ";", "policy", "drop", ";", "}",
             ],
             Duration::from_secs(10),
         ).await;
+        self.ensure_baseline_rules().await
+    }
+
+    /// 默认拒绝下的两条基础放行：本机回环 + 已建立/相关连接。
+    /// 幂等：按 comment 标记检查，已存在则不重复写；标记不带 `panel-managed`，
+    /// 因此不会被 `parse_panel_rules` 当成面板规则展示或删除。
+    async fn ensure_baseline_rules(&self) -> Result<()> {
+        let out = self.nft(&["-a", "list", "table", "inet", TABLE], Duration::from_secs(10)).await?;
+        let text = if out.code == Some(0) { out.stdout.as_str() } else { "" };
+        for (marker, expr) in [
+            ("panel-baseline lo", "iifname \"lo\" accept"),
+            ("panel-baseline est", "ct state established,related accept"),
+        ] {
+            if text.contains(marker) { continue }
+            let rule = format!("{expr} comment \"{marker}\"");
+            self.nft_checked(
+                &["add", "rule", "inet", TABLE, CHAIN, rule.as_str()],
+                Duration::from_secs(15),
+            ).await?;
+        }
         Ok(())
     }
 
@@ -126,77 +147,61 @@ impl NftFirewall {
         }
     }
 
-    /// 方案 C 存量自愈：把旧版不带 `iifname != "lo"` 的面板封禁规则**原地替换**掉。
+    /// 存量规则迁移到白名单模型：删表重建为 `policy drop`，只重放 panel-managed 的
+    /// allow 规则。旧 deny/reject 直接丢弃；被它们完全覆盖的 allow 也不再重放
+    /// （那些端口本来就是禁用状态）。
     ///
-    /// 只动面板自己写的规则（`parse_panel_rules` 已按 panel-managed 过滤），不碰用户规则。
-    /// 用 nft 的 `replace rule ... handle N` 而不是 delete+add：原子、保留原链内位置
-    /// （否则旧 deny 从链首掉到链尾，方案①「封禁优先」会被破坏），也没有
-    /// 「旧规则已删、新规则还没写进内核」的半迁移窗口。
-    /// 幂等：没有旧规则时零写入，返回 0。
-    async fn upgrade_legacy_deny(&self) -> Result<usize> {
+    /// 安全边界：如果 `panelfw/input` 链里出现既非 panel-managed、也非基础放行标记
+    /// 的规则，说明有用户手写规则，拒绝迁移并明确报错——绝不借"重建链"删用户规则。
+    /// 幂等：策略已是 drop 且没有面板 deny/reject 时零写入。
+    async fn migrate_to_allowlist(&self) -> Result<usize> {
         let out = self.nft(&["-a", "list", "table", "inet", TABLE], Duration::from_secs(10)).await?;
-        if out.code != Some(0) {
-            return Ok(0); // 表不存在 → 没有存量规则
-        }
-        let mut upgraded = 0;
-        for (handle, comment, expr) in parse_panel_rules(&out.stdout) {
-            let Some(rule) = to_rule((handle, comment.clone(), expr.clone())) else { continue };
-            if !matches!(rule.action, Action::Deny | Action::Reject) { continue }
-            // 只认精确串：手写变体（如 iifname "eth0"）不算已升级，避免误跳过。
-            if expr.contains("iifname != \"lo\"") { continue }
-            let id = panel_id(&comment).unwrap_or_else(|| format!("rule-{handle}"));
-            let new_expr = render_rule(&rule, &id);
-            let h = handle.to_string();
-            self.nft_checked(
-                &["replace", "rule", "inet", TABLE, CHAIN, "handle", &h, new_expr.as_str()],
-                Duration::from_secs(20),
-            ).await?;
-            upgraded += 1;
-        }
-        if upgraded > 0 {
-            self.persist_warn("upgrade_legacy_deny").await;
-        }
-        Ok(upgraded)
-    }
-
-    /// 存量自愈：删掉被**面板自己的**封禁规则完全覆盖的面板放行规则。
-    ///
-    /// 现场实证：`tcp dport 8080 drop`（链首）与 `tcp dport 8080 accept`（链尾）并存，
-    /// 后者永远不匹配（nft 首个 verdict 终止），列表却仍显示「已放行 8080」=假控制。
-    /// 根因是旧版本写入时没有「封禁清 allow」逻辑，历史数据遗留。
-    ///
-    /// 判据与 routes 层共用 `rule_fully_blocks`：方向/协议/端口/来源全覆盖才算，
-    /// 部分重叠保留（其余端口仍有效）。**只删 panel-managed allow**，用户手动规则不碰。
-    /// 必须在读 existing 做幂等判定之前执行（apply 已保证顺序），否则残留 allow 会被
-    /// 当成现状保留。删除失败必须冒泡，不能吞成自愈跳过（否则假控制继续存在）。
-    async fn self_heal_shadowed_allow(&self) -> Result<usize> {
-        let out = self.nft(&["-a", "list", "table", "inet", TABLE], Duration::from_secs(10)).await?;
-        if out.code != Some(0) {
-            return Ok(0); // 表不存在 → 没有存量规则
-        }
-        let entries: Vec<(u32, FirewallRule)> = parse_panel_rules(&out.stdout)
+        if out.code != Some(0) { return Ok(0) }
+        let text = out.stdout.as_str();
+        let policy = parse_chain_policy(text).unwrap_or_default();
+        let panel: Vec<(u32, String, FirewallRule)> = parse_panel_rules(text)
             .into_iter()
-            .filter_map(|(h, comment, expr)| to_rule((h, comment, expr)).map(|r| (h, r)))
+            .filter_map(|(h, c, e)| to_rule((h, c.clone(), e)).map(|r| (h, c, r)))
             .collect();
-        let blockers: Vec<&FirewallRule> = entries.iter()
-            .map(|(_, r)| r)
+        let legacy = panel.iter().filter(|(_, _, r)| matches!(r.action, Action::Deny | Action::Reject)).count();
+        if policy == "drop" && legacy == 0 { return Ok(0) }
+
+        // 检查链内是否有不属于面板的基础/托管规则；有则拒绝迁移。
+        for line in text.lines() {
+            let t = line.trim();
+            if !t.contains("# handle ") { continue }
+            let is_panel = t.contains("panel-managed");
+            let is_baseline = t.contains("panel-baseline");
+            if !is_panel && !is_baseline {
+                return Err(PanelError::Validation {
+                    field: "firewall",
+                    reason: "面板链内有手写规则，无法安全迁移到白名单模型；请先手动删除这些规则".into(),
+                });
+            }
+        }
+
+        let blockers: Vec<&FirewallRule> = panel.iter()
+            .map(|(_, _, r)| r)
             .filter(|r| matches!(r.action, Action::Deny | Action::Reject))
             .collect();
-        let mut removed = 0;
-        for (handle, rule) in &entries {
-            if rule.action != Action::Allow || !rule.panel_managed { continue }
-            if !blockers.iter().any(|b| rule_fully_blocks(b, rule)) { continue }
-            let h = handle.to_string();
+        let keep: Vec<&FirewallRule> = panel.iter()
+            .map(|(_, _, r)| r)
+            .filter(|r| r.action == Action::Allow)
+            .filter(|r| !blockers.iter().any(|b| rule_fully_blocks(b, r)))
+            .collect();
+
+        let _ = self.nft(&["delete", "table", "inet", TABLE], Duration::from_secs(10)).await;
+        self.ensure_table().await?;
+        for rule in keep {
+            let id = rule.id.clone();
+            let expr = render_rule(rule, &id);
             self.nft_checked(
-                &["delete", "rule", "inet", TABLE, CHAIN, "handle", &h],
-                Duration::from_secs(15),
+                &["add", "rule", "inet", TABLE, CHAIN, expr.as_str()],
+                Duration::from_secs(20),
             ).await?;
-            removed += 1;
         }
-        if removed > 0 {
-            self.persist_warn("self_heal_shadowed_allow").await;
-        }
-        Ok(removed)
+        self.persist_warn("migrate_to_allowlist").await;
+        Ok(legacy)
     }
 }
 
@@ -220,9 +225,14 @@ impl FirewallProvider for NftFirewall {
         Ok(out.code == Some(0))
     }
 
+    async fn migrate_to_allowlist(&self) -> Result<usize> {
+        NftFirewall::migrate_to_allowlist(self).await
+    }
+
     async fn set_active(&self, active: bool) -> Result<()> {
         self.ensure_nft()?;
         if active {
+            self.migrate_to_allowlist().await?;
             self.ensure_table().await?;
         } else {
             // 停用 = 删掉整张面板表（只含面板规则，不碰用户其它规则）
@@ -266,31 +276,36 @@ impl FirewallProvider for NftFirewall {
         self.ensure_nft()?;
         self.ensure_table().await?;
 
-        // 方案 C 存量自愈：旧版封禁规则没有 lo 排除，会把本机回环也封掉。
-        // 必须在读 existing 之前替换，否则幂等判定会把旧规则当成"已存在"而跳过升级。
-        self.upgrade_legacy_deny().await?;
-        // 存量自愈：删掉被面板封禁完全覆盖的面板 allow（历史数据里的假控制）。
-        // 同样必须在读 existing 之前，否则残留 allow 会被幂等判定当成有效现状。
-        self.self_heal_shadowed_allow().await?;
+        // 白名单模型迁移必须在读 existing 之前：旧 deny 会被丢弃，链策略改为 drop。
+        self.migrate_to_allowlist().await?;
+
+        // 只允许写 allow 规则。即使上层误传 deny/reject，也在 provider 这一层挡住，
+        // 绝不把「默认拒绝 + 白名单」模型重新污染回双规则模型。
+        let rules: Vec<FirewallRule> = plan.rules.into_iter()
+            .filter(|r| r.action == Action::Allow)
+            .collect();
 
         // 现状：只取面板自有规则，**仅用于幂等判定**。
-        // ⚠ F-20：apply 是追加语义，绝不删既有规则；删除只走 delete_rule(id)。
+        // ⚠ apply 只追加 allow；删除旧放行只走 delete_rule(id)。
         let existing: Vec<FirewallRule> = self.list_panel_handles().await?
             .into_iter().filter_map(to_rule).collect();
 
         // 与 ufw 后端共用同一份判据：只回答「要加哪几条」，不产出「要删什么」。
-        let additions = plan_additions(&existing, &plan.rules);
-        let unchanged = plan.rules.len() - additions.len();
+        let additions = plan_additions(&existing, &rules);
+        let unchanged = rules.len() - additions.len();
         let mut added = 0;
         // apply 不再删除任何规则：removed 恒 0；失败也不吞成 warning（假成功）。
         let removed = 0;
         let mut warnings = Vec::new();
 
         for i in additions {
-            let rule = &plan.rules[i];
-            let id = gen_id();
+            let rule = &rules[i];
+            // 用路由层下发的确定性 id（auto-allow / wl-sweep 需要跨次幂等）；
+            // 只有空 id 才临时生成。此前无条件 gen_id 会让同一个逻辑规则每次换 id，
+            // 上层按 id 判「已存在」永远为假，重复启用会不断堆规则。
+            let id = if rule.id.trim().is_empty() { gen_id() } else { rule.id.clone() };
             let expr = render_rule(rule, &id);
-            let argv = rule_write_argv(rule.action, &expr);
+            let argv = ["add", "rule", "inet", TABLE, CHAIN, expr.as_str()];
             if let Err(err) = self.nft_checked(&argv, Duration::from_secs(20)).await {
                 return Err(PanelError::Command {
                     bin: "nft".into(),
@@ -350,17 +365,16 @@ impl FirewallProvider for NftFirewall {
             // 先取 id（借用 r.1），再整体把 r 交给 to_rule（按值消费），否则 move 后无法再用
             let id = panel_id(&r.1).unwrap_or_else(|| "restored".into());
             if let Some(rule) = to_rule(r) {
+                // 白名单模型：旧快照里的 deny/reject 不再重放，只还原 allow。
+                if rule.action != Action::Allow { continue }
                 let expr = render_rule(&rule, &id);
-                // 方案①：回滚重放也必须让 deny 插链首，否则回滚后"封禁优先"丢失。
-                // 方案 C：render_rule 已带 lo 排除，旧快照在这里自动升级。
-                // 回滚失败必须冒泡：以前这里用 `let _ =` 吞掉错误，回滚"假成功"会让上层
-                // 以为规则已复原，实际停在半应用状态，连日志都没有一行。
-                let argv = rule_write_argv(rule.action, &expr);
-                self.nft_checked(&argv, Duration::from_secs(20)).await.map_err(|e| {
-                    PanelError::Command {
-                        bin: "nft".into(),
-                        detail: format!("回滚重放 {} 失败: {}", rule.id, e),
-                    }
+                // 回滚失败必须冒泡：吞掉会把停在半应用状态误报成回滚成功。
+                self.nft_checked(
+                    &["add", "rule", "inet", TABLE, CHAIN, expr.as_str()],
+                    Duration::from_secs(20),
+                ).await.map_err(|e| PanelError::Command {
+                    bin: "nft".into(),
+                    detail: format!("回滚重放 {} 失败: {}", rule.id, e),
                 })?;
             }
         }
@@ -376,11 +390,11 @@ impl FirewallProvider for NftFirewall {
         // 此时用文件覆盖会抹掉现行状态，必须跳过。
         let out = self.nft(&["list", "table", "inet", TABLE], Duration::from_secs(10)).await?;
         if out.code == Some(0) {
-            // 表已在内核中（进程重启但机器没重启）：仍要自愈方案 C 的旧规则，
-            // 否则用户升级面板后只重启服务，旧封禁规则会一直连本机回环一起封。
-            self.upgrade_legacy_deny().await?;
-            // 存量 deny/allow 同端口冲突也在此自愈：只重启服务的升级路径同样会带历史数据。
-            self.self_heal_shadowed_allow().await?;
+            // 表已在内核中（进程重启但机器没重启）。
+            //
+            // ⚠ 这里**不能**自动迁移到 policy drop：旧 accept 模型下所有监听端口
+            // 本来就通，启动时直接切 drop 会切断未显式放行的站点/面板端口。
+            // 迁移必须由路由层先 ensure_essential_allows() 补齐放行后再做。
             return Ok(());
         }
 
@@ -410,10 +424,8 @@ impl FirewallProvider for NftFirewall {
                 detail: format!("从 {} 恢复规则失败: {e}", path.display()),
             }
         })?;
-        // 持久化文件是旧版本写的（无 lo 排除），加载后立刻自愈并回写新格式。
-        self.upgrade_legacy_deny().await?;
-        // 同上：从文件恢复的历史规则里若有被封禁完全覆盖的 allow，一并清掉。
-        self.self_heal_shadowed_allow().await?;
+        // 从文件恢复的历史规则可能仍是旧双规则模型；同样不在启动路径迁移——
+        // 先让路由层补齐面板/SSH/监听端口放行，再切默认拒绝，避免升级后断网。
         Ok(())
     }
 
@@ -449,19 +461,6 @@ impl FirewallProvider for NftFirewall {
 }
 
 // ═══════════════════════════ 纯函数：解析 / 渲染 ═══════════════════════════
-
-/// 决定规则的写入命令：封禁插链首，放行追加链尾。
-///
-/// nft 首个 verdict 命中即终止；把 deny 追加到链尾会被前面既有的 allow
-/// 截胡，UI 却按 apply 成功报「已封禁」——典型的假成功。allow 保持追加
-/// 语义（F-20：apply 不删既有规则），两条策略各司其职。
-fn rule_write_argv(action: Action, expr: &str) -> Vec<&str> {
-    if matches!(action, Action::Deny | Action::Reject) {
-        vec!["insert", "rule", "inet", TABLE, CHAIN, "position", "0", expr]
-    } else {
-        vec!["add", "rule", "inet", TABLE, CHAIN, expr]
-    }
-}
 
 /// 方案 C：封禁只作用于**外部入站**，不封服务器本机回环。
 ///
@@ -731,18 +730,6 @@ fn gen_id() -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn deny_rules_are_inserted_at_chain_head() {
-        let deny = rule_write_argv(Action::Deny, "tcp dport 80 drop");
-        assert_eq!(deny[0], "insert", "封禁必须插链首，不能被旧 allow 截胡");
-        assert_eq!(deny[5], "position");
-        assert_eq!(deny[6], "0");
-        assert_eq!(rule_write_argv(Action::Reject, "tcp dport 80 reject")[0], "insert");
-        let allow = rule_write_argv(Action::Allow, "tcp dport 80 accept");
-        assert_eq!(allow[0], "add", "放行保持追加语义");
-        assert!(!allow.contains(&"position"));
-    }
-
-    #[test]
     fn deny_rules_exclude_loopback() {
         // 方案 C：封禁只封外部入站，本机 127.0.0.1/::1 访问不受影响。
         // 前缀必须在渲染层落实，不能只靠 UI 文案承诺。
@@ -787,38 +774,42 @@ mod tests {
     }
 
     #[test]
-    fn apply_self_heals_legacy_deny_before_idempotency_check() {
-        // 接线守卫：自愈必须在幂等判定之前，否则旧规则被当成"已存在"永远不升级。
+    fn apply_migrates_to_allowlist_before_idempotency_check() {
+        // 接线守卫：迁移必须在幂等判定之前，否则旧 deny 被当成"已存在"继续污染。
         let src = panel_testutil::production_source(include_str!("firewall_nft.rs"));
         let start = src.find("async fn apply").expect("apply 必须存在");
         let end = src.find("async fn delete_rule").expect("apply 之后应有 delete_rule");
         let body = &src[start..end];
-        let at_upgrade = body.find("upgrade_legacy_deny()").expect("apply 必须自愈旧规则");
+        let at_migrate = body.find("migrate_to_allowlist()").expect("apply 必须迁移存量");
         let at_existing = body.find("list_panel_handles()").expect("apply 必须读现状做幂等判定");
-        assert!(at_upgrade < at_existing, "自愈必须在幂等判定之前");
+        assert!(at_migrate < at_existing, "白名单迁移必须在幂等判定之前");
+        assert!(body.contains("r.action == Action::Allow"),
+            "apply 必须过滤掉 deny/reject，只下发 allow");
     }
 
     #[test]
-    fn snapshot_replay_preserves_deny_priority() {
-        // 方案①的回滚缺口：旧代码回滚重放硬编码 add rule，deny 掉到链尾被 allow 遮蔽。
+    fn snapshot_replay_restores_allow_only() {
+        // 白名单模型：旧快照里的 deny/reject 不再重放，只还原 allow。
         let src = panel_testutil::production_source(include_str!("firewall_nft.rs"));
         let start = src.find("async fn restore_snapshot").expect("restore_snapshot 必须存在");
         let end = src.find("async fn restore_persisted").expect("restore_snapshot 之后应有 restore_persisted");
         let body = &src[start..end];
-        assert!(body.contains("rule_write_argv(rule.action"),
-                "回滚重放必须按动作分流，否则 deny 追加链尾被 allow 遮蔽");
-        assert!(!body.contains("\"add\", \"rule\""), "回滚重放不得硬编码 add rule");
+        assert!(body.contains("if rule.action != Action::Allow { continue }"),
+                "回滚重放必须丢弃旧 deny/reject");
+        assert!(body.contains("\"add\", \"rule\""), "allow 重放应追加");
     }
 
+    /// 启动恢复**不能**自动迁移到 drop：旧 accept 模型下所有监听端口本来就通，
+    /// 启动时直接切换会切断未显式放行的站点/面板端口。迁移必须由路由层先补齐
+    /// 放行（ensure_essential_allows）后再做。
     #[test]
-    fn persisted_restore_self_heals_legacy_deny() {
-        // 两条恢复路径都要自愈：表已在内核（进程重启）与从文件恢复（机器重启）。
+    fn persisted_restore_does_not_switch_to_drop_without_essentials() {
         let src = panel_testutil::production_source(include_str!("firewall_nft.rs"));
         let start = src.find("async fn restore_persisted").expect("restore_persisted 必须存在");
         let end = src.find("fn fail2ban_capability").expect("restore_persisted 之后应有 fail2ban_capability");
         let body = &src[start..end];
-        assert_eq!(body.matches("upgrade_legacy_deny()").count(), 2,
-                   "进程重启与机器重启两条恢复路径都必须自愈旧规则");
+        assert_eq!(body.matches("migrate_to_allowlist()").count(), 0,
+                   "启动恢复不得自动迁移：先由路由层补齐要点放行");
     }
 
     /// 自愈判据必须与 routes 层同源：被封禁完全覆盖的 allow 才算假控制。
@@ -846,42 +837,70 @@ mod tests {
             &allow(PortSpec::Single(8080), None)));
     }
 
-    /// 接线守卫：自愈函数写了却没在三条加载路径调用就是假绿。
-    /// 判据剔注释后逐段指向 apply 与 restore_persisted 的两条分支，
-    /// 且 apply 里必须在读 existing（幂等判定）之前完成，否则残留 allow 被当现状。
+    /// 接线守卫：迁移函数写了却没在 apply 调用就是假绿；启动恢复则必须不迁移。
     #[test]
-    fn shadowed_allow_self_heal_is_wired_into_all_load_paths() {
+    fn whitelist_migration_is_wired_into_apply_not_startup() {
         let src = panel_testutil::production_source(include_str!("firewall_nft.rs"));
         let apply = src.split("async fn apply").nth(1).expect("apply 存在")
             .split("async fn delete_rule").next().expect("结束锚点");
-        assert!(apply.contains("self_heal_shadowed_allow()"), "apply 必须自愈存量冲突");
-        let at_heal = apply.find("self_heal_shadowed_allow()").expect("自愈调用存在");
+        assert_eq!(apply.matches("migrate_to_allowlist()").count(), 1,
+                   "apply 必须且只迁移一次存量");
+        let at_migrate = apply.find("migrate_to_allowlist()").expect("迁移调用存在");
         let at_existing = apply.find("list_panel_handles()").expect("幂等判定存在");
-        assert!(at_heal < at_existing, "自愈必须在幂等判定前，否则残留 allow 被当有效现状");
+        assert!(at_migrate < at_existing, "迁移必须在幂等判定前");
 
         let persisted = src.split("async fn restore_persisted").nth(1).expect("restore_persisted 存在")
             .split("fn fail2ban_capability").next().expect("结束锚点");
-        assert_eq!(persisted.matches("self_heal_shadowed_allow()").count(), 2,
-                   "进程重启与机器重启两条恢复路径都必须自愈存量冲突");
+        assert_eq!(persisted.matches("migrate_to_allowlist()").count(), 0,
+                   "启动恢复不得自行迁移（会切断未放行的站点/面板端口）");
 
-        // 自愈本体必须只删面板自己的 allow，且用共享判据、失败冒泡。
-        let heal = src.split("async fn self_heal_shadowed_allow").nth(1).expect("自愈函数存在")
-            .split("fn fail2ban_capability").next().expect("结束锚点");
-        assert!(heal.contains("rule_fully_blocks("), "必须用共享判据，不能自写一份");
-        assert!(heal.contains("rule.action != Action::Allow"), "只处理 allow");
-        assert!(heal.contains("!rule.panel_managed"), "用户手动规则不碰");
-        assert!(heal.contains("nft_checked("), "删除失败必须冒泡，不能吞成跳过");
+        // 迁移本体必须只重放 allow、拒绝非托管规则、失败冒泡。
+        let migration = src.split("async fn migrate_to_allowlist").nth(1).expect("迁移函数存在")
+            .split("// ═══════════════════════════ 纯函数").next().expect("结束锚点");
+        assert!(migration.contains("rule_fully_blocks("), "被旧 deny 覆盖的 allow 不该重放");
+        assert!(migration.contains("!is_panel && !is_baseline"),
+            "链内用户手写规则必须拒绝迁移，不能借重建链删掉");
+        assert!(migration.contains("nft_checked("), "重放失败必须冒泡");
     }
 
     #[test]
-    fn apply_routes_deny_to_insert_not_add() {
-        // 接线守卫：纯函数全绿也挡不住 apply 退回「所有规则都 add」。
+    fn apply_routes_allow_to_add_only() {
+        // 接线守卫：apply 只允许下发 allow，且必须以 append 语义写链。
         let src = panel_testutil::production_source(include_str!("firewall_nft.rs"));
         let start = src.find("async fn apply").expect("apply 必须存在");
         let end = src.find("async fn delete_rule").expect("apply 之后应有 delete_rule");
         let body = &src[start..end];
-        assert!(body.contains("rule_write_argv(rule.action"), "apply 必须按动作分流写入");
-        assert!(!body.contains("\"add\", \"rule\""), "apply 不得把所有规则都追加链尾");
+        assert!(body.contains("r.action == Action::Allow"),
+            "apply 必须过滤 deny/reject，只下发 allow");
+        assert!(!body.contains("rule_write_argv(rule.action"),
+            "apply 不应再按动作分流写 deny");
+    }
+
+    /// 幂等身份必须用路由层下发的 id：无条件 gen_id 会让 auto-allow / wl-sweep
+    /// 每次换 id，上层按 id 判「已存在」永远为假，重复启用会不断堆规则。
+    #[test]
+    fn nft_apply_uses_the_provided_rule_id() {
+        let src = panel_testutil::production_source(include_str!("firewall_nft.rs"));
+        let start = src.find("async fn apply").expect("apply 必须存在");
+        let end = src.find("async fn delete_rule").expect("apply 之后应有 delete_rule");
+        let body = &src[start..end];
+        assert!(body.contains("if rule.id.trim().is_empty() { gen_id() } else { rule.id.clone() }"),
+            "nft apply 必须沿用下发 id，否则幂等判定失效");
+    }
+
+    #[test]
+    fn chain_is_created_with_default_drop_and_baseline_allows() {
+        let src = panel_testutil::production_source(include_str!("firewall_nft.rs"));
+        let start = src.find("async fn ensure_table").expect("ensure_table 必须存在");
+        let end = src.find("async fn list_panel_handles").expect("结束锚点");
+        let body = &src[start..end];
+        assert!(body.contains("\"policy\", \"drop\""), "面板链必须默认拒绝");
+        assert!(body.contains("ensure_baseline_rules()"), "必须补基础放行");
+
+        let base = src.split("async fn ensure_baseline_rules").nth(1).expect("基础放行存在")
+            .split("async fn list_panel_handles").next().expect("结束锚点");
+        assert!(base.contains("panel-baseline lo"), "必须放行本机回环");
+        assert!(base.contains("panel-baseline est"), "必须放行已建立连接");
     }
 
     #[test]
