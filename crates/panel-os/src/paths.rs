@@ -322,9 +322,10 @@ pub fn resolve_within(root: &Path, input: &str) -> Result<SafePath> {
 /// 与 `resolve_within` 同款沙箱约束，但**允许目标路径尚不存在**。
 ///
 /// 适用场景：创建站点 / 数据库等「先登记、目录随后落地」的动作。
-/// `resolve_within` 会 canonicalize 目标本身，要求它已存在；本函数只
-/// canonicalize「允许根」`root`，再把它与 `input` 做组件级拼接并断言前缀，
-/// 因此对尚未创建的子目录同样安全，且仍拦截绝对路径与 `..` 逃逸。
+/// `resolve_within` 会 canonicalize 目标本身，要求它已存在；本函数**逐段**
+/// canonicalize 每一级**已存在**的组件并断言其真实落点仍在 root 内——这挡住了
+/// 「允许根内存在指向外部的符号链接时，写入跟随链接逃出沙箱」（复盘 P2-1）。
+/// 尚不存在的组件不 canonicalize（创建场景本就没有），但仍保留绝对路径与 `..` 拦截。
 pub fn resolve_within_for_create(root: &Path, input: &str) -> Result<SafePath> {
     if input.is_empty() {
         return Err(PanelError::Validation { field: "path", reason: "empty path".into() });
@@ -344,13 +345,27 @@ pub fn resolve_within_for_create(root: &Path, input: &str) -> Result<SafePath> {
     let root_canon = root
         .canonicalize()
         .map_err(|_| PanelError::Internal(format!("allowed root missing: {}", root.display())))?;
-    let joined = root_canon.join(input);
-    // 组件级前缀断言（input 已无 ".."/绝对路径，拼接不会逃逸，此为纵深防御）
-    if !joined.starts_with(&root_canon) {
-        return Err(PanelError::PathEscape(input.into()));
+
+    // 逐段解析：每一级**已存在**的组件都 canonicalize 并断言真实落点在 root 内。
+    // 符号链接会在此暴露——`/var/www/link -> /etc` 时 link 段落到 /etc，前缀断言失败。
+    // 不存在的段落（创建场景的常态）原样累进；其后续级不可能存在（父不存在），
+    // 故不会有漏检的符号链接。用真实落点继续拼接，保证返回路径与实际写入目标一致。
+    let mut cur = root_canon.clone();
+    for comp in Path::new(input).components() {
+        let std::path::Component::Normal(seg) = comp else { continue };
+        cur.push(seg);
+        if cur.symlink_metadata().is_ok() {
+            // 该段已存在（普通目录或符号链接）→ 解析真实落点并校验沙箱边界
+            let real = cur.canonicalize()
+                .map_err(|_| PanelError::PathEscape(input.into()))?;
+            if !real.starts_with(&root_canon) {
+                return Err(PanelError::PathEscape(input.into()));
+            }
+            cur = real;
+        }
     }
-    // SAFETY: 已 canonicalize root + 拒绝 ".." + 组件级前缀断言
-    Ok(unsafe { SafePath::from_raw(joined) })
+    // SAFETY: 每一段已存在组件都 canonicalize + 前缀断言；不存在段无链接可逃
+    Ok(unsafe { SafePath::from_raw(cur) })
 }
 
 /// `path` 所在文件系统的**可用**字节数（`f_bavail`：非 root 用户真正能用的那部分，
@@ -433,5 +448,46 @@ mod tests {
         let _ = fs::remove_dir_all(&missing);
         // 允许根缺失 → Internal，而非静默越界
         assert!(resolve_within_for_create(&missing, "x").is_err());
+    }
+
+    /// 复盘 P2-1：允许根内若有指向外部的符号链接，旧实现只做字符串前缀断言，
+    /// 写入会跟随链接落到 root 外，而敏感文件黑名单只看未解析的路径字符串。
+    #[test]
+    fn for_create_rejects_symlink_escape_in_existing_component() {
+        use std::os::unix::fs::symlink;
+        let root = tmp_root();
+        let outside = std::env::temp_dir().join(format!("panel-paths-outside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&outside).unwrap();
+        // root/link -> 根外目录
+        let link = root.join("link");
+        let _ = fs::remove_file(&link);
+        symlink(&outside, &link).unwrap();
+
+        // 中间符号链接逃逸必须拒绝（旧实现这里会返回 Ok —— 恒绿陷阱的判据点）
+        assert!(resolve_within_for_create(&root, "link/escape.txt").is_err(),
+            "符号链接指向根外时写入会逃逸，必须拒绝");
+        // 干净的子路径仍可用（证明不是把整个创建功能一刀切禁掉）
+        assert!(resolve_within_for_create(&root, "brand/new-site").is_ok());
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    /// 符号链接指向 root **内部**时应放行，且返回真实落点（与 OS 写入语义一致）。
+    #[test]
+    fn for_create_allows_symlink_pointing_inside_root() {
+        use std::os::unix::fs::symlink;
+        let root = tmp_root();
+        let inner = root.join("real-dir");
+        fs::create_dir_all(&inner).unwrap();
+        let link = root.join("inner-link");
+        let _ = fs::remove_file(&link);
+        symlink(&inner, &link).unwrap();
+
+        let safe = resolve_within_for_create(&root, "inner-link/new.txt").unwrap();
+        let p: &Path = safe.as_ref();
+        assert!(p.starts_with(root.canonicalize().unwrap()),
+            "root 内符号链接应放行且真实落点仍在 root 内");
+        let _ = fs::remove_file(&link);
     }
 }
