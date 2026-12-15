@@ -216,6 +216,20 @@ if [ "$BE_TLS" -gt 0 ]; then
   fi
 else
   pass "契约未声明 tls_mode（后端暂无 TLS 实现，不伪装成已支持）"
+  # [G2] 复盘 P1③：契约/crates 都移除后，DB 里也不许留死列——否则日后有人
+  #      照列名把字段加回 DTO，就会重演「require 被静默丢弃」旧事故。
+  #      判据：001 建列仍在（历史迁移不可改），则必须有一个 DROP COLUMN 迁移收尾。
+  INIT_HAS=$(grep -cE 'tls_mode[[:space:]]+TEXT' migrations/001_init.sql 2>/dev/null || true)
+  DROP_HAS=$(grep -rlE 'ALTER TABLE db_connections DROP COLUMN tls_mode' migrations/*.sql 2>/dev/null | grep -c . || true)
+  case "$INIT_HAS" in
+    0) fail "[G2] 001_init.sql 找不到 tls_mode 建列——前提不成立，检查是否改坏了历史迁移" ;;
+    *)
+      case "$DROP_HAS" in
+        0) fail "[G2] 契约/crates 已移除 tls_mode，但 migrations 无 DROP COLUMN——死列仍在，须加前向迁移删除" ;;
+        *) pass "[G2] tls_mode 死列已由 ${DROP_HAS} 个前向迁移删除，无残留" ;;
+      esac
+      ;;
+  esac
 fi
 
 # ── [H] 契约不得把「实现没有成功路径」的 method 列为合法值（F-11）──

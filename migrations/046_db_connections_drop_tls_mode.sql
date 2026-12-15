@@ -1,0 +1,15 @@
+-- 删除 db_connections.tls_mode 残留列（复盘 P1③）。
+--
+-- 背景：该列是历史 TLS 强制开关（disable|prefer|require）的载体。能力下线后，
+-- 契约文档(openapi.yaml)与 crates/ 代码都已移除 tls_mode——全仓 grep 仅剩本列 DDL
+-- 与一条守卫注释，零读写消费者。但列本身一直在 001_init.sql 里随新库创建，
+-- 是个"登记了没人读"的死字段：日后若有人照列名把字段加回 DTO，就会重演
+-- 旧事故——用户传 tls_mode=require 被静默丢弃、还返回成功，实际明文传数据库口令。
+--
+-- 为什么不改 001_init.sql：历史迁移有校验和核对（warn_on_checksum_drift），改动已
+-- 应用过的迁移会触发漂移告警且对存量库不生效。新增前向迁移是唯一正确路径。
+--
+-- SQLite 3.35+ 支持 DROP COLUMN（rusqlite bundled / Debian 13 自带均满足）；
+-- 低版本会在迁移时明确报错而不是静默留下死列。存量库执行后列被移除，
+-- 全新库经历 001 建列 → 046 删列，最终 schema 一致。
+ALTER TABLE db_connections DROP COLUMN tls_mode;

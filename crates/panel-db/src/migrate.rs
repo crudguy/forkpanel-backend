@@ -83,10 +83,13 @@ const MIGRATIONS: &[(u32, &str)] = &[
     // hidden_cols/page_sizes/nav_collapsed。NULL = 该用户从未表态，前端据此回填
     // 本机一次；非 NULL 服务端优先。map 型字段存 JSON，后端白名单校验。
     (45, include_str!("../../../migrations/045_display_preferences.sql")),
+    // 046：删除 db_connections.tls_mode 残留列——契约与 crates 早已零消费，
+    // 留着死列会诱使后人照列名把字段加回 DTO、重演「require 被静默丢弃」旧事故。
+    (46, include_str!("../../../migrations/046_db_connections_drop_tls_mode.sql")),
 ];
 
 /// 当前 schema 版本
-pub const LATEST: u32 = 45;
+pub const LATEST: u32 = 46;
 
 pub fn apply(conn: &mut Connection) -> Result<u32> {
     conn.execute_batch(
@@ -504,6 +507,30 @@ mod tests {
         apply(&mut c).unwrap();
         assert!(!has_table(&c, "api_tokens"), "029 必须删掉 api_tokens");
         assert!(has_table(&c, "sessions"), "别的表不受影响（顺带证明上面不是空判据）");
+    }
+
+    /// 复盘 P1③：tls_mode 曾"schema 里有、代码里没人读"（假控制残留列）。
+    /// 与 api_tokens 同款双向判据：先确认 001 确实建出了该列（否则"不存在"是空判据），
+    /// 再确认完整迁移后列被删掉，并顺带确认引擎列还在（没删错表）。
+    #[test]
+    fn tls_mode_is_created_by_001_and_dropped_by_latest() {
+        fn has_column(c: &Connection, table: &str, col: &str) -> bool {
+            let mut stmt = c.prepare(&format!("PRAGMA table_info({table})")).unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1)).unwrap();
+            let found = rows.flatten().any(|name| name == col);
+            found
+        }
+
+        let before = Connection::open_in_memory().unwrap();
+        let v1 = MIGRATIONS.iter().find(|(v, _)| *v == 1).unwrap().1;
+        before.execute_batch(v1).unwrap();
+        assert!(has_column(&before, "db_connections", "tls_mode"),
+            "001 必须仍建出 tls_mode（历史迁移不得改写）");
+
+        let mut c = Connection::open_in_memory().unwrap();
+        apply(&mut c).unwrap();
+        assert!(!has_column(&c, "db_connections", "tls_mode"), "046 必须删掉 tls_mode 死列");
+        assert!(has_column(&c, "db_connections", "engine"), "别的列不受影响（证明不是空判据）");
     }
 
     #[test]
