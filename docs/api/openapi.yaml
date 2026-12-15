@@ -890,8 +890,8 @@ components:
         profile:      { type: string, enum: [basic, strict], default: basic, description: "basic = SQLi / XSS / 路径穿越 / 敏感文件探测 / 恶意 UA；strict 在其之上增加空 UA、非白名单方法（405）与更宽的注入 / 扫描器关键词。**严格档误杀概率更高**，故不设为默认" }
         rate_per_sec: { type: integer, minimum: 0, maximum: 1000, description: "CC 限速（每 IP 每秒请求数）；0 / 缺省 = 不限速。超限返回 429（而非 503——503 会让监控误判成服务挂了，实际只是这个客户端被限流）" }
         burst:        { type: integer, minimum: 0, maximum: 10000, description: "突发桶容量；缺省 = rate * 2" }
-        conn_max:     { type: integer, minimum: 0, maximum: 10000, description: "每 IP 并发连接数上限；0 / 缺省 = 不限。与 rate_per_sec 正交：不限速也可限制连接数（渲染 nginx limit_conn，超限 429）。防慢连接 / 长轮询挤占" }
-        observe:      { type: boolean, description: "观察模式（P1-6a）：规则命中**只写日志、不返回 403**，用于上线前先看误杀情况再决定是否开启拦截。**省略 = 保留库中现值**（与 rate/burst/conn_max 同语义），只在 waf_enabled 为真时有意义。⚠ 作用范围仅限 WAF 关键词/UA/方法类规则：敏感文件与备份/版本库路径拦截、IP 白名单、限速与并发限制**不受影响**——它们要么是硬性硬化底线，要么与 WAF 规则无关" }
+        conn_max:     { type: integer, minimum: 0, maximum: 10000, description: "每 IP 并发连接数上限；0 / 缺省 = 不限。与 rate_per_sec 正交：不限速也可限制连接数（渲染 nginx limit_conn，超限 429）。防慢连接 / 长轮询挤占。⚠ 仅 nginx 支持：当前 Web 服务器为 Caddy 时传入非 0 会被拒绝（10001），因标准 Caddy 无并发连接限制指令" }
+        observe:      { type: boolean, description: "观察模式（P1-6a）：规则命中**只写日志、不返回 403**，用于上线前先看误杀情况再决定是否开启拦截。**省略 = 保留库中现值**（与 rate/burst/conn_max 同语义），只在 waf_enabled 为真时有意义。⚠ 作用范围仅限 WAF 关键词/UA/方法类规则：敏感文件与备份/版本库路径拦截、IP 白名单、限速与并发限制**不受影响**——它们要么是硬性硬化底线，要么与 WAF 规则无关。⚠ 仅 nginx 支持：Caddy 下观察语义不成立（会变成直接 403），传入 true 会被拒绝（10001）" }
     SiteCreate:
       type: object
       required: [name, domains]

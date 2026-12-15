@@ -84,3 +84,31 @@
         assert_eq!(ok.rate_per_sec, Some(WAF_RATE_MAX));
         assert_eq!(ok.burst, WAF_RATE_MAX * 2);
     }
+
+    /// Caddy 下 conn_max/observe 零消费者（observe 甚至语义反转），入口必须硬拒绝，
+    /// 不能靠前端置灰——API 直调与「nginx 配过后切 caddy」的存量数据都会绕过。
+    #[test]
+    fn caddy_rejects_conn_max_and_observe_but_nginx_allows_them() {
+        let base = || panel_os::WafSpec {
+            profile: panel_os::WafProfile::Basic,
+            rate_per_sec: None, burst: 0, conn_max: None, observe: false,
+        };
+        // nginx 下两项都合法
+        let mut both = base();
+        both.conn_max = Some(20);
+        both.observe = true;
+        assert!(check_caddy_waf_compat("nginx", Some(&both)).is_ok());
+        // 无 waf / caddy 下两项缺省都放过
+        assert!(check_caddy_waf_compat("caddy", None).is_ok());
+        assert!(check_caddy_waf_compat("caddy", Some(&base())).is_ok());
+        // caddy 下 conn_max 必须拒绝
+        let mut with_conn = base();
+        with_conn.conn_max = Some(20);
+        let e = check_caddy_waf_compat("caddy", Some(&with_conn)).unwrap_err();
+        assert!(format!("{e:?}").contains("conn_max"), "拒绝原因须点名字段");
+        // caddy 下 observe 必须拒绝（语义反转）
+        let mut with_observe = base();
+        with_observe.observe = true;
+        let e = check_caddy_waf_compat("caddy", Some(&with_observe)).unwrap_err();
+        assert!(format!("{e:?}").contains("observe"), "拒绝原因须点名字段");
+    }

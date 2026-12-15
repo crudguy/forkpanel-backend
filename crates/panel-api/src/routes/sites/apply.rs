@@ -201,6 +201,40 @@ pub(crate) fn build_waf(
     Ok(Some(panel_os::WafSpec { profile, rate_per_sec: rate, burst, conn_max, observe }))
 }
 
+/// Caddy 兼容性硬校验：这两项在 caddy 渲染器里**零消费者**，配了就是静默失败。
+///
+/// - `conn_max`：caddy 标准版无 `limit_conn` 等价指令，`render_caddy_waf` 不输出任何
+///   连接数限制——用户填了数字以为生效，实际完全没用。
+/// - `observe`：nginx 版 `observe=true` 时一条 `return 403` 都不生成（只记日志），
+///   而 caddy 版无条件 `respond 403`，语义**反转**——本想"先观察不拦"，却在 caddy 上
+///   直接拦，属于最坏的意外副作用。
+///
+/// 前端在 caddy 下已把这两项置灰，但置灰只是前端单方面的承诺：API 直调、存量数据
+/// （nginx 时期配了 observe、后来切到 caddy）都会绕过。故在入口按同一口径硬拒绝，
+/// 与 `useSiteCaps.ts` 的 `caddyNoop` 提示保持同义。
+pub(crate) fn check_caddy_waf_compat(
+    webserver_name: &str,
+    waf: Option<&panel_os::WafSpec>,
+) -> ApiResult<()> {
+    if webserver_name != "caddy" {
+        return Ok(());
+    }
+    let Some(w) = waf else { return Ok(()) };
+    if w.conn_max.is_some() {
+        return Err(ApiError::bad_request(
+            "waf.conn_max",
+            "当前 Web 服务器为 Caddy：标准版不支持并发连接数限制，此项不可用",
+        ));
+    }
+    if w.observe {
+        return Err(ApiError::bad_request(
+            "waf.observe",
+            "当前 Web 服务器为 Caddy：观察模式不受支持（会变成直接拦截），请先关闭观察模式",
+        ));
+    }
+    Ok(())
+}
+
 /// 校验反代后端。
 ///
 /// **这是注入防护，不是语法校验**：该值会被直接拼进 nginx 配置文本，所以必须
@@ -345,6 +379,9 @@ pub async fn apply(
     // 取一次现运行配置：TLS 与 WAF 都要基于"当前状态"做缺省合并
     let cur_row = fetch_one_by_name(&state, &req.name).await?;
     let waf = build_waf(req.waf.as_ref(), cur_row.as_ref().and_then(|r| r.waf()).as_ref())?;
+    // Caddy 下 conn_max/observe 零消费者（observe 甚至语义反转），入口硬拒绝——
+    // 前端置灰挡不住 API 直调与「nginx 配过 observe 后切 caddy」的存量数据。
+    check_caddy_waf_compat(state.os.webserver().name(), waf.as_ref())?;
     // 自定义配置片段（019）：原始 nginx 文本（写坏≈root 级事故）→ **仅 owner 可改**，
     // 64 KiB 上限。缺省 = 保留库中现值（与 waf 同语义：不传 ≠ 清空）；
     // 显式空串/全空白 = 清空。语法由下方渲染后的 `nginx -t` 兜底，写坏不会上线。

@@ -1708,6 +1708,9 @@ pub(super) fn caddy_cel_regex(pat: &str) -> String {
 /// ⚠ **限速对 caddy 不实装**：标准 caddy 无 `rate_limit` 指令（属第三方
 /// caddy-ratelimit 模块），故 `WafSpec.rate_per_sec/burst` 在 caddy 上**有意忽略**，
 /// 输出里留一行注释明说——绝不做成"配了却不生效"的静默丢弃。
+/// 另两项 `conn_max` / `observe` 无 caddy 等价语义（observe 还会让"只记不拦"反转成
+/// 直接 403），由 API 入口 `check_caddy_waf_compat` 硬拒绝，不进到本渲染器——
+/// 这里见到它们时只能是取值无效的存量数据，输出注释同样点明。
 ///
 /// `respond` 站点级、先于 handle 求值，故对多路由站点同样全程生效（同 IP 名单）。
 /// matcher 名取 `upstream_name` 净化名（caddy matcher 名不含点）。
@@ -1742,6 +1745,11 @@ pub(super) fn render_caddy_waf(server_names: &[String], w: &WafSpec) -> String {
     }
     if w.rate_per_sec.is_some() {
         o.push_str("\t# ⚠ 限速未实装：caddy 标准版无 rate_limit 指令（需第三方 caddy-ratelimit 模块），rate_per_sec/burst 已忽略\n");
+    }
+    // conn_max/observe 应在 API 入口就被拒；若存量数据漏进来，输出注释如实点明，
+    // 绝不让人误以为这两项在 caddy 上生效（observe 尤其会反向拦截）。
+    if w.conn_max.is_some() || w.observe {
+        o.push_str("\t# ⚠ conn_max/observe 在 caddy 不受支持（入口应已拒绝）；此处仍按拦截输出，观察模式语义不成立\n");
     }
     o
 }

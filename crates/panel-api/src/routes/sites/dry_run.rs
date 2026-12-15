@@ -107,9 +107,16 @@ pub async fn dry_run(
     if req.hsts_preload.unwrap_or(false) {
         warnings.push("HSTS preload 几乎不可逆：提交后浏览器会长期强制 HTTPS".into());
     }
-    if state.os.webserver().name() == "caddy"
-        && (waf_after.as_ref().map(|w| w.rate_per_sec.is_some()).unwrap_or(false)) {
-        warnings.push("标准 Caddy 无 rate_limit 模块：限速在真实下发时同样被忽略".into());
+    if state.os.webserver().name() == "caddy" {
+        if waf_after.as_ref().map(|w| w.rate_per_sec.is_some()).unwrap_or(false) {
+            warnings.push("标准 Caddy 无 rate_limit 模块：限速在真实下发时同样被忽略".into());
+        }
+        if waf_after.as_ref().map(|w| w.conn_max.is_some()).unwrap_or(false) {
+            warnings.push("Caddy 不支持并发连接数限制：真实下发时该项会被拒绝（请去掉 conn_max）".into());
+        }
+        if waf_after.as_ref().map(|w| w.observe).unwrap_or(false) {
+            warnings.push("Caddy 不支持观察模式（会变成直接拦截）：真实下发时该项会被拒绝（请关闭 observe）".into());
+        }
     }
     if cur.is_none() {
         warnings.push("新建站点：真实下发后才会生成 id / 版本号，预演不预测".into());
