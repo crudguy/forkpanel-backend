@@ -113,6 +113,29 @@ if checked:
 else:
     bad("没有提取到任何整域 [skip] 判据（扫描塌成空）")
 
+print("== [5] 三类真机验收脚本确实被 runner 调用（剔注释） ==")
+# 这三个脚本各自拉独立实例验安全头/探活/优雅关闭。此前只存在于仓库、
+# 无入口调用 ⇒ 回归不被 CI 发现。这里钉住接线，防止「写了但没跑」退化。
+# verify-instance-lock.sh 的升级快照子测试仍待修（硬编码 v28→v29），暂不纳入默认门禁。
+VERIFY = ["verify-security-headers.sh", "verify-healthz.sh", "verify-graceful-shutdown.sh"]
+runner_code = strip_comments(runner)
+# runner 用循环 `for v in $VERIFY_LIST; do bash "ci/$v"` 调用，故判据须分两层：
+# ① VERIFY_LIST 字面量含该脚本名（剔注释后）；② 循环体确有 `bash "ci/$v"` 调用。
+# 只查其中一层都可能假绿：名单在但没循环调用 = 没在跑；循环在但名单删了 = 也是没在跑。
+m = re.search(r'VERIFY_LIST="([^"]*)"', runner_code)
+listed = m.group(1) if m else ""
+if not re.search(r'bash\s+"ci/\$v"', runner_code):
+    bad("run-e2e-ci.sh 没有 `bash \"ci/$v\"` 循环调用——真机验收脚本不会被运行")
+else:
+    ok("runner 有 `bash \"ci/$v\"` 循环调用")
+for name in VERIFY:
+    if not (ROOT / "ci" / name).is_file():
+        bad(f"ci/{name} 不存在——runner 名单里列了不存在的脚本")
+    elif name not in listed:
+        bad(f"VERIFY_LIST 未列出 ci/{name}（剔注释后），真机验收会失去覆盖")
+    else:
+        ok(f"VERIFY_LIST 含 ci/{name} 且脚本存在")
+
 if fail:
     print("✗ check_e2e_wired：E2E 接线或 skip 语义未通过")
     sys.exit(1)
