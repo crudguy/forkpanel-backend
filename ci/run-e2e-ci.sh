@@ -141,17 +141,9 @@ fi
 # 与上面 20840 的 E2E 实例互不干扰。此前它们只存在于仓库、没有任何入口调用，
 # 实际响应头与启动行为只能靠人工跑——回归不被 CI 发现。这里并入 runner，
 # 让「静态守卫钉挂点 + 真机脚本验行为」两道防线都在 CI 上生效。
-# PANEL_E2E_VERIFY=0 可跳过（单独调 E2E 时用），默认执行。
+# PANEL_E2E_VERIFY=0 可跳过（单独调 E2E 时用），默认四个脚本都执行。
 if [ "${PANEL_E2E_VERIFY:-1}" != "0" ]; then
-  # verify-instance-lock.sh 的「升级前快照」子测试仍硬编码 v28→v29，且用
-  # 「删高版本记录但表结构留在最新」构造旧库——LATEST 演进到 47 后该构造法
-  # 会重放 030 的 CREATE TABLE 撞已存在的对象而恒红（是脚本测试方法缺陷，
-  # 非产品 bug；正常全新安装 migrate 到 v47 已验证正常）。修好前不纳入默认
-  # 门禁，避免恒红淹没真信号；单独跑用 PANEL_E2E_VERIFY_LOCK=1 显式开启。
-  VERIFY_LIST="verify-security-headers.sh verify-healthz.sh verify-graceful-shutdown.sh"
-  if [ "${PANEL_E2E_VERIFY_LOCK:-0}" = "1" ]; then
-    VERIFY_LIST="$VERIFY_LIST verify-instance-lock.sh"
-  fi
+  VERIFY_LIST="verify-security-headers.sh verify-healthz.sh verify-graceful-shutdown.sh verify-instance-lock.sh"
   for v in $VERIFY_LIST; do
     say "  · 真机验收 $v …"
     if ! ( cd "$ROOT" && bash "ci/$v" "$BIN" ); then

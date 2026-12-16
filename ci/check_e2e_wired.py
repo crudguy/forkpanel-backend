@@ -113,11 +113,16 @@ if checked:
 else:
     bad("没有提取到任何整域 [skip] 判据（扫描塌成空）")
 
-print("== [5] 三类真机验收脚本确实被 runner 调用（剔注释） ==")
-# 这三个脚本各自拉独立实例验安全头/探活/优雅关闭。此前只存在于仓库、
-# 无入口调用 ⇒ 回归不被 CI 发现。这里钉住接线，防止「写了但没跑」退化。
-# verify-instance-lock.sh 的升级快照子测试仍待修（硬编码 v28→v29），暂不纳入默认门禁。
-VERIFY = ["verify-security-headers.sh", "verify-healthz.sh", "verify-graceful-shutdown.sh"]
+print("== [5] 四类真机验收脚本确实被 runner 默认调用（剔注释） ==")
+# 这四个脚本各自拉独立实例验安全头/探活/优雅关闭/单实例锁与升级快照。
+# 此前只存在于仓库、无入口调用 ⇒ 回归不被 CI 发现。这里钉住接线，防止
+# 「写了但没跑」退化；单实例锁曾被可选开关挂起，故额外禁止该开关回归。
+VERIFY = [
+    "verify-security-headers.sh",
+    "verify-healthz.sh",
+    "verify-graceful-shutdown.sh",
+    "verify-instance-lock.sh",
+]
 runner_code = strip_comments(runner)
 # runner 用循环 `for v in $VERIFY_LIST; do bash "ci/$v"` 调用，故判据须分两层：
 # ① VERIFY_LIST 字面量含该脚本名（剔注释后）；② 循环体确有 `bash "ci/$v"` 调用。
@@ -128,6 +133,10 @@ if not re.search(r'bash\s+"ci/\$v"', runner_code):
     bad("run-e2e-ci.sh 没有 `bash \"ci/$v\"` 循环调用——真机验收脚本不会被运行")
 else:
     ok("runner 有 `bash \"ci/$v\"` 循环调用")
+if "PANEL_E2E_VERIFY_LOCK" in runner_code:
+    bad("run-e2e-ci.sh 又出现 PANEL_E2E_VERIFY_LOCK 开关——单实例锁验收不能退回可选")
+else:
+    ok("单实例锁验收没有可选开关，始终在默认 verify 清单里")
 for name in VERIFY:
     if not (ROOT / "ci" / name).is_file():
         bad(f"ci/{name} 不存在——runner 名单里列了不存在的脚本")
