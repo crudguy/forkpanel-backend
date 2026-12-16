@@ -86,10 +86,14 @@ const MIGRATIONS: &[(u32, &str)] = &[
     // 046：删除 db_connections.tls_mode 残留列——契约与 crates 早已零消费，
     // 留着死列会诱使后人照列名把字段加回 DTO、重演「require 被静默丢弃」旧事故。
     (46, include_str!("../../../migrations/046_db_connections_drop_tls_mode.sql")),
+    // 047：审计列表组合过滤补 (action, ts)/(actor, ts) 复合索引——实测消除
+    // actor+action+ts 与 actor+ts 查询的临时 B-TREE 排序。LIKE '%kw%' 前置通配
+    // 无法用 B-TREE 索引，仍需全索引扫描，另案 FTS5 处理。
+    (47, include_str!("../../../migrations/047_audit_composite_index.sql")),
 ];
 
 /// 当前 schema 版本
-pub const LATEST: u32 = 46;
+pub const LATEST: u32 = 47;
 
 pub fn apply(conn: &mut Connection) -> Result<u32> {
     conn.execute_batch(
@@ -531,6 +535,21 @@ mod tests {
         apply(&mut c).unwrap();
         assert!(!has_column(&c, "db_connections", "tls_mode"), "046 必须删掉 tls_mode 死列");
         assert!(has_column(&c, "db_connections", "engine"), "别的列不受影响（证明不是空判据）");
+    }
+
+    #[test]
+    fn audit_composite_indexes_exist_after_latest() {
+        fn has_index(c: &Connection, name: &str) -> bool {
+            let n: i64 = c.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                [name], |r| r.get(0)).unwrap();
+            n > 0
+        }
+        let mut c = Connection::open_in_memory().unwrap();
+        apply(&mut c).unwrap();
+        assert!(has_index(&c, "idx_audit_action_ts"), "047 必须建 (action, ts) 复合索引");
+        assert!(has_index(&c, "idx_audit_actor_ts"), "047 必须建 (actor, ts) 复合索引");
+        assert!(has_index(&c, "idx_audit_ts"), "旧的单列索引不受影响（证明不是空判据）");
     }
 
     #[test]

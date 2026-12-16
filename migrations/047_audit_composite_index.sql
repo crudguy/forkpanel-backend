@@ -1,0 +1,21 @@
+-- 审计列表组合过滤补复合索引（复盘 P2-6）。
+--
+-- 背景：audit 列表支持 actor/action/result 精确过滤 + 时间范围 + target/detail
+-- 关键词 LIKE。旧 schema 只有 actor/action/ts 三个单列索引。EXPLAIN QUERY PLAN
+-- 实盘（3043 行库）：actor+action+ts 组合查询命中单个 idx_audit_action 后仍需
+-- 临时 B-TREE 排序；actor+ts 同样带排序。数据量大后排序成本随行数增长。
+--
+-- 改法：加 (action, ts) 与 (actor, ts) 两个复合索引，让等值过滤 + 时间排序
+-- 一次命中索引、消除临时排序。实测加索引后：
+--   actor+action+ts → SEARCH USING INDEX idx_audit_action_ts (action=? AND ts>?)
+--   actor+ts        → SEARCH USING INDEX idx_audit_actor_ts (actor=?)
+-- 均不再出现 USE TEMP B-TREE。
+--
+-- 边界：target/detail_json LIKE '%kw%' 前置通配无法命中任何 B-TREE 索引，
+-- 只能走 idx_audit_ts 全索引扫描——这是 LIKE 语义固有约束，复合索引救不了，
+-- 需要全文检索（FTS5）另案处理，不在本迁移范围。
+--
+-- 新增前向迁移而非改 001_init.sql：历史迁移有校验和核对，改动已应用迁移会
+-- 触发漂移告警且对存量库不生效。存量/全新库执行 047 后 schema 一致。
+CREATE INDEX IF NOT EXISTS idx_audit_action_ts ON audit_log(action, ts);
+CREATE INDEX IF NOT EXISTS idx_audit_actor_ts  ON audit_log(actor, ts);
