@@ -126,10 +126,10 @@ if "bash ci/check-audit.sh" in be_target:
     ok("后端 make audit → ci/check-audit.sh")
 else:
     bad(f"后端 audit 目标没调 ci/check-audit.sh：{be_target!r}")
-if "pnpm audit" in fe_target and "corepack pnpm@10 audit" in fe_target:
-    ok("前端 make audit 双路径齐全（CI 用 pnpm / 本机用 corepack）")
+if "pnpm audit" in fe_target and "npx --yes pnpm@12.29.0 audit" in fe_target:
+    ok("前端 make audit 双路径齐全（CI 用 pnpm / 本机用 npx 固定版本）")
 else:
-    bad(f"前端 audit 目标缺 pnpm audit 或 corepack 兜底：{fe_target!r}")
+    bad(f"前端 audit 目标缺 pnpm audit 或 npx 固定版本兜底：{fe_target!r}")
 # if/else 必须把失败码透传：不能出现 || true / exit 0 之类的兜底
 if "|| true" in fe_target or "exit 0" in fe_target:
     bad("前端 audit 目标存在吞失败的兜底写法")

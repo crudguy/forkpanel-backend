@@ -75,7 +75,7 @@ fi
 if ! curl -s -m 3 "$FE/" > /dev/null; then
   say "  · 前端 dev 未在 $FE，尝试启动…"
   if [ -d "$FE_DIR" ]; then
-    ( cd "$FE_DIR" && setsid nohup corepack pnpm exec vite --host 127.0.0.1 --port 5173 \
+    ( cd "$FE_DIR" && setsid nohup pnpm exec vite --host 127.0.0.1 --port 5173 \
         > /tmp/forkpanel-e2e-ui-vite.log 2>&1 < /dev/null & echo $! > /tmp/forkpanel-e2e-ui-vite.pid )
     FE_PID="$(cat /tmp/forkpanel-e2e-ui-vite.pid 2>/dev/null || true)"
     STARTED_FE=1

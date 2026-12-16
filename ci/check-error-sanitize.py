@@ -57,7 +57,12 @@ CRATES = ROOT / "crates"
 #   （读证书/读私钥/解析证书/空 CERTIFICATE/解析私钥/缺私钥块/证书私钥不匹配）。
 #   detail 只含文件路径与 rustls/IO 错误，**不含外部命令 stderr/stdout**，无需
 #   sanitize；且这些错误直接给部署者看（点名哪个文件不对），刻意不走脱敏。
-TOTAL_PIN = 98
+# 2026-12-16 依赖升级（rustls provider 显式选择）：tls_serve.rs 的
+#   builder_with_provider().with_safe_default_protocol_versions() 失败新增 1 个
+#   ConfigInvalid 构造点，detail 只含 rustls 内部错误（协议版本初始化），
+#   **不含外部命令 stderr/stdout**，无需接线 sanitize。扫描实得 99、sanitize
+#   调用仍 50、0 违例；只更新账本，不放宽违例检查。
+TOTAL_PIN = 99
 # 2026-12-02 校正：实测 45 处（与上面新增构造点同一批接线），此前钉在 44 会让
 # 门禁恒红。
 # 2026-12-02 连通性自检：`test_connection` 把 ping 失败原因回显给前端前过

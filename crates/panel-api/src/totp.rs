@@ -7,7 +7,6 @@
 //! 新增依赖：`sha1`（`hmac` 与 `sha2` 本就已有）。依赖预算 36 → 37（上限 38）。
 
 use hmac::{Hmac, Mac};
-use rand::RngCore;
 use sha1::Sha1;
 
 type HmacSha1 = Hmac<Sha1>;
@@ -50,7 +49,7 @@ pub fn verify(secret: &[u8], code: &str, at_unix: i64) -> bool {
 /// 生成 TOTP 共享密钥（20 字节，RFC 4226 建议 ≥16）。
 pub fn gen_secret() -> [u8; 20] {
     let mut b = [0u8; 20];
-    rand::thread_rng().fill_bytes(&mut b);
+    panel_core::crypto::fill_os_random(&mut b);
     b
 }
 
@@ -128,10 +127,11 @@ pub fn base32_decode(s: &str) -> Option<Vec<u8>> {
 
 /// 生成恢复码（明文，**只在 enroll 时返回一次**）。格式 `XXXX-XXXX`。
 pub fn gen_recovery_codes(n: usize) -> Vec<String> {
-    let mut rng = rand::thread_rng();
     let mut out = Vec::with_capacity(n);
     while out.len() < n {
-        let v = rng.next_u32();
+        let mut bytes = [0u8; 4];
+        panel_core::crypto::fill_os_random(&mut bytes);
+        let v = u32::from_be_bytes(bytes);
         let s = format!("{:08X}", v);
         let code = format!("{}-{}", &s[0..4], &s[4..8]);
         if !out.contains(&code) {

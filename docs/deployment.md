@@ -871,7 +871,7 @@ scrape_configs:
 | 端 | 本地命令 | CI | 数据源 |
 |---|---|---|---|
 | 后端 | `make audit`（需 `cargo install cargo-audit`） | `ci.yml` 独立 `audit` job → `make audit` | RustSec advisory-db（扫 `Cargo.lock`） |
-| 前端 | `make audit`（corepack 提供 pnpm 10，本机 pnpm 不在 PATH 也能跑） | `ci.yml` 独立 `audit` job → `make audit` | npm registry audit 端点（扫 `pnpm-lock.yaml`） |
+| 前端 | `make audit`（本机无 pnpm 时用 npx 临时调用 pnpm 12.29.0） | `ci.yml` 独立 `audit` job → `make audit` | npm registry audit 端点（扫 `pnpm-lock.yaml`） |
 
 两条纪律：
 

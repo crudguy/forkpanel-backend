@@ -22,7 +22,7 @@ pub fn ensure_master_key(data_dir: &Path) -> Result<Vec<u8>> {
         return std::fs::read(&p).map_err(|e| PanelError::Internal(format!("read master key: {e}")));
     }
     let mut k = vec![0u8; MASTER_KEY_LEN];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut k);
+    panel_core::crypto::fill_os_random(&mut k);
     fs::write_private(&p, &k, 0o600)?;
     Ok(k)
 }

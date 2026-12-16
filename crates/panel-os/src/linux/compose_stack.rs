@@ -22,8 +22,8 @@
 //! ## 「安全导入助手」：解析外部 YAML，但只抽取白名单子集
 //!
 //! 为了让用户能从别的来源粘贴 `docker-compose.yml` + `.env` 一键部署，我们**破例**
-//! 引入 `serde_yaml` 解析器（仅此一处）。但这是"导入"而非"放开原始 YAML"：
-//! 解析出的 `serde_yaml::Value` 树只被用来**读取白名单键**构造 `ComposeStackSpec`，
+//! 引入 `serde-saphyr` 解析器（仅此一处）。但这是"导入"而非"放开原始 YAML"：
+//! 解析出的 `serde_json::Value` 树只被用来**读取白名单键**构造 `ComposeStackSpec`，
 //! 未知字段一律落入 `dropped` 列表（只报告、绝不写回）。因此危险字段
 //! （`privileged` / 挂 `/` / 挂 `docker.sock` / `network_mode`）在"抽取"这一步就
 //! 已被类型白名单挡掉——这与"生成阶段不可能出现特权字段"的安全模型完全兼容，
@@ -38,7 +38,7 @@ use crate::traits::{
 };
 use panel_core::{PanelError, Result};
 use serde::{Deserialize, Serialize};
-use serde_yaml::Value;
+use serde_json::{Map as YamlMapping, Value};
 use std::path::{Path, PathBuf};
 
 /// 元数据文件名（单一事实源）。点开头避免与用户的 compose 文件混淆。
@@ -450,7 +450,7 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
 
 // ─────────────── 安全导入助手（解析外部 compose YAML） ───────────────
 
-/// 导入时允许的最大 YAML 体积，防 DoS（`serde_yaml` 解析大文档有成本）。
+/// 导入时允许的最大 YAML 体积，防止解析大文档消耗过多资源。
 const IMPORT_MAX_BYTES: usize = 256 * 1024;
 
 /// 服务级白名单键：只有这些会被抽取进 `ComposeStackSpec`。
@@ -504,7 +504,7 @@ pub fn parse_compose_import(yaml: &str, env_text: Option<&str>) -> Result<Compos
 
     let services_val = val_at(&root_map, "services").or_else(|| val_at(&root_map, "service"));
     let Some(services_map) = services_val.and_then(|v| match v {
-        Value::Mapping(m) => Some(m),
+        Value::Object(m) => Some(m),
         _ => None,
     }) else {
         return Err(PanelError::Validation {
@@ -520,10 +520,9 @@ pub fn parse_compose_import(yaml: &str, env_text: Option<&str>) -> Result<Compos
     // 抽取阶段就能判定"导不进来"的硬错误（如只有 build: 没有 image）。
     let mut hard_errors: Vec<String> = Vec::new();
 
-    for (name_val, svc_val) in services_map.iter() {
-        let Value::String(name) = name_val else { continue };
+    for (name, svc_val) in services_map.iter() {
         let svc_map = match svc_val {
-            Value::Mapping(m) => m,
+            Value::Object(m) => m,
             _ => {
                 dropped.push(ComposeImportDropped {
                     service: name.clone(),
@@ -581,9 +580,9 @@ pub fn parse_compose_import(yaml: &str, env_text: Option<&str>) -> Result<Compos
         // 内存上限：顶层 `mem_limit` 优先；否则 `deploy.resources.limits.memory`。
         let mut mem = val_at(svc_map, "mem_limit").and_then(yaml_scalar);
         if mem.is_none() {
-            if let Some(Value::Mapping(deploy)) = val_at(svc_map, "deploy") {
-                if let Some(Value::Mapping(res)) = val_at(deploy, "resources") {
-                    if let Some(Value::Mapping(lim)) = val_at(res, "limits") {
+            if let Some(Value::Object(deploy)) = val_at(svc_map, "deploy") {
+                if let Some(Value::Object(res)) = val_at(deploy, "resources") {
+                    if let Some(Value::Object(lim)) = val_at(res, "limits") {
                         mem = val_at(lim, "memory").and_then(yaml_scalar);
                     }
                 }
@@ -699,33 +698,38 @@ const MERGE_KEY: &str = "<<";
 ///
 /// 这里踩过两个真机坑，都是"外部 compose 明明合法却导不进来"：
 ///
-/// 1. **多文档**：`serde_yaml::from_str` 只吃单文档，碰到第二个 `---` 就报
-///    “deserializing from YAML containing more than one document is not supported”。
-///    而 docker compose 自己是**支持**的——实测 Compose v5.7.0 会把同一文件里的
-///    多个文档深合并（映射按键递归合并、序列拼接、标量后者覆盖，见 [`merge_yaml`]）。
+/// 1. **多文档**：docker compose 支持同一文件里的多个文档——实测 Compose v5.7.0 会
+///    深合并（映射按键递归合并、序列拼接、标量后者覆盖，见 [`merge_yaml`]）。
 ///    所以这里照 compose 的语义合并，**不能只取第一个文档**：那会静默丢掉后续文档
 ///    里的服务，用户看到"导入成功但少了一半服务"。空文档（多余的 `---`，从文档里
-///    复制粘贴时极常见）docker 会直接报错，这里跳过并提示，不阻断导入。
-/// 2. **合并键 `<<`**：`x-common: &common` + `<<: *common` 是 compose 最常用的复用写法，
-///    但 `serde_yaml` 0.9 未实现 YAML 1.1 的合并键语义——`<<` 会原样留成一个键，值就是
-///    锚点内容。不展开的话继承来的 `image` / `ports` 会**静默丢失**（服务只剩自己显式
-///    写的那几个字段），所以解析后必须走一遍 [`expand_merge_keys`]。
-fn parse_yaml_root(yaml: &str) -> Result<(serde_yaml::Mapping, Vec<String>)> {
+///    复制粘贴时极常见）由解析器跳过，不阻断导入。
+/// 2. **合并键 `<<`**：使用 `AsOrdinary` 保留别名展开后的 `<<` 键，再由
+///    [`expand_merge_keys`] 按 Compose 导入器已验证的优先级展开。这样不会与解析器
+///    的自动合并重复执行。
+fn parse_yaml_root(yaml: &str) -> Result<(YamlMapping<String, Value>, Vec<String>)> {
     let mut warnings: Vec<String> = Vec::new();
     let mut docs = 0usize;
-    let mut blanks = 0usize;
     let mut merged: Option<Value> = None;
+    let options = serde_saphyr::options! {
+        // 本模块负责应用 Compose 导入器的合并顺序和优先级。
+        merge_keys: serde_saphyr::MergeKeyPolicy::AsOrdinary,
+        // 重复键会造成字段覆盖歧义，导入时明确拒绝。
+        duplicate_keys: serde_saphyr::DuplicateKeyPolicy::Error,
+        // Compose 按 YAML 1.2 解释布尔值；yes/no/on/off 不应变成布尔值。
+        strict_booleans: true,
+        // 与旧动态 YAML 值的行为兼容：带前导零的标识符保留为文本。
+        leading_zero_numbers_as_strings: true,
+        // Compose 导入只保存文本，不在 !!binary 上做 Base64 解码。
+        ignore_binary_tag_for_string: true,
+    };
+    let mut reader = std::io::Cursor::new(yaml.as_bytes());
 
-    for doc in serde_yaml::Deserializer::from_str(yaml) {
-        let v = Value::deserialize(doc).map_err(|e| PanelError::Validation {
+    for doc in serde_saphyr::read_with_options::<_, Value>(&mut reader, options) {
+        let v = doc.map_err(|e| PanelError::Validation {
             field: "yaml",
             reason: format!("YAML 解析失败：{e}"),
         })?;
-        if v.is_null() {
-            blanks += 1;
-            continue;
-        }
-        if !v.is_mapping() {
+        if !v.is_object() {
             return Err(PanelError::Validation {
                 field: "yaml",
                 reason: "compose 顶层必须是映射（services: ...）".into(),
@@ -743,12 +747,6 @@ fn parse_yaml_root(yaml: &str) -> Result<(serde_yaml::Mapping, Vec<String>)> {
             "文件含 {docs} 个 YAML 文档，已按 docker compose 的规则合并为一份（映射深合并、列表拼接）"
         ));
     }
-    if blanks > 0 && docs > 0 {
-        warnings.push(format!(
-            "已忽略 {blanks} 个空的 YAML 文档（多余的 `---` 分隔符）"
-        ));
-    }
-
     let Some(mut root) = merged else {
         return Err(PanelError::Validation {
             field: "yaml",
@@ -757,7 +755,7 @@ fn parse_yaml_root(yaml: &str) -> Result<(serde_yaml::Mapping, Vec<String>)> {
     };
     expand_merge_keys(&mut root);
 
-    let Value::Mapping(m) = root else {
+    let Value::Object(m) = root else {
         // 顶层类型在上面已逐个文档校验过，这里只是把类型收窄。
         return Err(PanelError::Validation {
             field: "yaml",
@@ -772,16 +770,16 @@ fn parse_yaml_root(yaml: &str) -> Result<(serde_yaml::Mapping, Vec<String>)> {
 /// 其余标量后者覆盖前者。
 fn merge_yaml(base: &mut Value, over: Value) {
     match (base, over) {
-        (Value::Mapping(b), Value::Mapping(o)) => {
+        (Value::Object(b), Value::Object(o)) => {
             for (k, v) in o {
-                if let Some(slot) = b.get_mut(k.clone()) {
+                if let Some(slot) = b.get_mut(k.as_str()) {
                     merge_yaml(slot, v);
                 } else {
                     b.insert(k, v);
                 }
             }
         }
-        (Value::Sequence(b), Value::Sequence(mut o)) => b.append(&mut o),
+        (Value::Array(b), Value::Array(mut o)) => b.append(&mut o),
         (slot, v) => *slot = v,
     }
 }
@@ -790,26 +788,26 @@ fn merge_yaml(base: &mut Value, over: Value) {
 /// 映射里显式写出的键优先；多个来源之间**靠前的优先**（YAML 1.1 规定）。
 fn expand_merge_keys(v: &mut Value) {
     match v {
-        Value::Mapping(m) => {
+        Value::Object(m) => {
             for (_, val) in m.iter_mut() {
                 expand_merge_keys(val);
             }
-            let Some(src) = m.remove(Value::String(MERGE_KEY.to_string())) else {
+            let Some(src) = m.remove(MERGE_KEY) else {
                 return;
             };
             let mut sources = match src {
-                Value::Sequence(seq) => seq,
+                Value::Array(seq) => seq,
                 other => vec![other],
             };
             // 先把要补的键全部算出来再插入：中途插入会让后来来源的同名键被
             // `contains_key` 挡掉，语义就反转成"后者覆盖"了。
-            let mut inherited: Vec<(Value, Value)> = Vec::new();
+            let mut inherited: Vec<(String, Value)> = Vec::new();
             for s in sources.iter_mut() {
                 expand_merge_keys(s);
-                let Value::Mapping(sm) = s else { continue };
+                let Value::Object(sm) = s else { continue };
                 for (k, val) in sm.iter() {
-                    let already = m.contains_key(k.clone())
-                        || inherited.iter().any(|(ik, _)| ik == k);
+                    let already =
+                        m.contains_key(k.as_str()) || inherited.iter().any(|(ik, _)| ik == k);
                     if !already {
                         inherited.push((k.clone(), val.clone()));
                     }
@@ -819,7 +817,7 @@ fn expand_merge_keys(v: &mut Value) {
                 m.insert(k, val);
             }
         }
-        Value::Sequence(seq) => {
+        Value::Array(seq) => {
             for e in seq.iter_mut() {
                 expand_merge_keys(e);
             }
@@ -829,23 +827,18 @@ fn expand_merge_keys(v: &mut Value) {
 }
 
 /// 取映射里的字符串值（`name` / `restart` 这类）。
-fn val_str(m: &serde_yaml::Mapping, key: &str) -> Option<String> {
+fn val_str(m: &YamlMapping<String, Value>, key: &str) -> Option<String> {
     val_at(m, key).and_then(yaml_scalar)
 }
 
 /// 取映射里的值（按字符串键）。
-fn val_at<'a>(m: &'a serde_yaml::Mapping, key: &str) -> Option<&'a Value> {
-    m.get(Value::String(key.to_string()))
+fn val_at<'a>(m: &'a YamlMapping<String, Value>, key: &str) -> Option<&'a Value> {
+    m.get(key)
 }
 
 /// 映射的所有字符串键。
-fn root_keys(m: &serde_yaml::Mapping) -> Vec<String> {
-    m.keys()
-        .filter_map(|k| match k {
-            Value::String(s) => Some(s.clone()),
-            _ => None,
-        })
-        .collect()
+fn root_keys(m: &YamlMapping<String, Value>) -> Vec<String> {
+    m.keys().cloned().collect()
 }
 
 /// 标量转字符串（字符串/布尔/数字；Null 返回 None）。
@@ -866,7 +859,7 @@ fn yaml_scalar(v: &Value) -> Option<String> {
 /// 列表类字段：序列逐元素转字符串；单个字符串按空白切分（compose 的 command 常见写法）。
 fn yaml_string_list_loose(v: &Value) -> Vec<String> {
     match v {
-        Value::Sequence(seq) => seq.iter().filter_map(yaml_scalar).collect(),
+        Value::Array(seq) => seq.iter().filter_map(yaml_scalar).collect(),
         Value::String(s) => s.split_whitespace().map(str::to_string).collect(),
         _ => Vec::new(),
     }
@@ -876,11 +869,11 @@ fn yaml_string_list_loose(v: &Value) -> Vec<String> {
 /// 统一成面板用的 `host:container[/proto]`。
 fn yaml_ports(v: &Value) -> Vec<String> {
     match v {
-        Value::Sequence(seq) => seq
+        Value::Array(seq) => seq
             .iter()
             .filter_map(|e| match e {
                 Value::String(s) => Some(s.clone()),
-                Value::Mapping(m) => {
+                Value::Object(m) => {
                     let target = val_str(m, "target").unwrap_or_default();
                     let published = val_str(m, "published");
                     if target.is_empty() {
@@ -914,28 +907,21 @@ fn yaml_ports(v: &Value) -> Vec<String> {
 /// 环境变量：兼容映射 `{KEY: value}` 与序列 `['KEY=value']`（序列里也允许 `{KEY: value}`）。
 fn yaml_environment(v: &Value) -> Vec<String> {
     match v {
-        Value::Mapping(m) => m
+        Value::Object(m) => m
             .iter()
-            .filter_map(|(k, val)| match k {
-                Value::String(key) => {
-                    let vstr = yaml_scalar(val).unwrap_or_default();
-                    Some(format!("{key}={vstr}"))
-                }
-                _ => None,
+            .map(|(key, val)| {
+                let vstr = yaml_scalar(val).unwrap_or_default();
+                format!("{key}={vstr}")
             })
             .collect(),
-        Value::Sequence(seq) => seq
+        Value::Array(seq) => seq
             .iter()
             .filter_map(|e| match e {
                 Value::String(s) => Some(s.clone()),
-                Value::Mapping(m) => {
+                Value::Object(m) => {
                     let (k, v) = m.iter().next()?;
-                    if let Value::String(key) = k {
-                        let vstr = yaml_scalar(v).unwrap_or_default();
-                        Some(format!("{key}={vstr}"))
-                    } else {
-                        None
-                    }
+                    let vstr = yaml_scalar(v).unwrap_or_default();
+                    Some(format!("{k}={vstr}"))
                 }
                 _ => None,
             })
@@ -947,11 +933,11 @@ fn yaml_environment(v: &Value) -> Vec<String> {
 /// 卷：兼容字符串 `data:/data` 与映射 `{source, target, ...}`。
 fn yaml_volumes(v: &Value) -> Vec<String> {
     match v {
-        Value::Sequence(seq) => seq
+        Value::Array(seq) => seq
             .iter()
             .filter_map(|e| match e {
                 Value::String(s) => Some(s.clone()),
-                Value::Mapping(m) => {
+                Value::Object(m) => {
                     let source = val_str(m, "source").unwrap_or_default();
                     let target = val_str(m, "target").unwrap_or_default();
                     if source.is_empty() || target.is_empty() {
@@ -1582,9 +1568,8 @@ services:
     }
 
     /// ⭐⭐ 回归（真机报错原文）：从文档/聊天里复制来的 compose 常带多个 `---` 文档，
-    /// `serde_yaml::from_str` 只吃单文档，直接报
-    /// “deserializing from YAML containing more than one document is not supported”。
-    /// docker compose 自己是支持的：多文档深合并、列表拼接、标量后者覆盖（Compose v5.7.0 实测）。
+    /// 导入器须保留 Compose 多文档深合并、列表拼接、标量后者覆盖的行为
+    /// （Compose v5.7.0 实测）。
     #[test]
     fn import_merges_multiple_documents() {
         let yaml = r#"
@@ -1630,24 +1615,18 @@ services:
         );
     }
 
-    /// 尾部多余的 `---`（粘贴时最常见）会产出一个空文档。docker compose 直接报
-    /// “top-level object must be a mapping”，这里跳过并提示——否则用户得手工删掉一个
-    /// 看不见的分隔符才能导入。
+    /// 尾部多余的 `---`（粘贴时最常见）会产出一个空文档。解析库会跳过空文档，
+    /// 导入器仍应保留有效服务。
     #[test]
     fn import_skips_empty_trailing_document() {
         let yaml = "services:\n  web:\n    image: nginx\n---\n";
         let p = parse_compose_import(yaml, None).expect("尾部 --- 不应导致失败");
         assert!(p.errors.is_empty(), "{:?}", p.errors);
         assert_eq!(p.spec.services.len(), 1);
-        assert!(
-            p.warnings.iter().any(|w| w.contains("空的 YAML 文档")),
-            "应提示跳过了空文档：{:?}",
-            p.warnings
-        );
     }
 
-    /// ⭐⭐ 回归：`x-common: &common` + `<<: *common` 是 compose 最常见的复用写法，但
-    /// `serde_yaml` 0.9 不实现 YAML 1.1 合并键语义——`<<` 会原样留成一个键。不展开就会
+    /// ⭐⭐ 回归：`x-common: &common` + `<<: *common` 是 compose 最常见的复用写法。
+    /// 导入器配置解析库保留 `<<`，然后按显式键优先的约定手动展开。不展开就会
     /// **静默丢掉**继承来的 image/restart，服务镜像为空，最后报一个看不懂的"镜像不能为空"。
     #[test]
     fn import_expands_merge_key_anchor() {

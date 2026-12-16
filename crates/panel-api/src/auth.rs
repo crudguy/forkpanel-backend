@@ -2,10 +2,9 @@
 
 use crate::error::{ApiError, ApiResult};
 use panel_core::{PanelError, Result, Tier};
-use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -35,7 +34,12 @@ impl HashParams {
 
 pub fn hash_password(pwd: &str, p: &HashParams) -> Result<String> {
     use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
-    let salt = SaltString::generate(&mut rand::rngs::OsRng);
+    // rand 0.10 的 SysRng 使用 rand_core 0.10，与 password-hash 0.5 的
+    // rand_core 0.6 trait 不兼容；直接取 16 字节 CSPRNG 盐并按 PHC 编码。
+    let mut salt_bytes = [0u8; 16];
+    panel_core::crypto::fill_os_random(&mut salt_bytes);
+    let salt = SaltString::encode_b64(&salt_bytes)
+        .map_err(|e| PanelError::Internal(format!("password salt: {e}")))?;
     let argon2 = Argon2::new(
         argon2::Algorithm::Argon2id,
         argon2::Version::V0x13,
@@ -99,7 +103,7 @@ pub const BOOTSTRAP_TTL: Duration = Duration::from_secs(30 * 60);
 /// serve 首启发现数据库无 owner 时生成并打印到终端，用户在 Web 首启向导提交。
 pub fn generate_bootstrap_token() -> String {
     let mut b = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut b);
+    panel_core::crypto::fill_os_random(&mut b);
     hex(&b)
 }
 
@@ -209,7 +213,7 @@ pub struct Session {
 
 pub fn generate_sid() -> String {
     let mut b = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut b);
+    panel_core::crypto::fill_os_random(&mut b);
     hex(&b)
 }
 
@@ -225,6 +229,10 @@ fn hex(b: &[u8]) -> String {
 /// 内存会话缓存（避免每请求查库）。DB 是持久化真相，重启后可从库恢复。
 pub struct SessionCache {
     inner: Mutex<HashMap<String, Session>>,
+    /// 已吊销但删库尚未落盘的 sid_hash 墓碑（P2-3）。remove 同步登记，
+    /// get_or_restore 查库前先看它——堵住「注销返回后、异步 DELETE 完成前」
+    /// 同一 sid 并发请求从库复活会话的竞态窗口。删库完成后即清除墓碑。
+    revoked: std::sync::Arc<Mutex<HashSet<String>>>,
     idle_timeout: Duration,
     absolute_timeout: Duration,
     /// 会话状态落库的节流间隔（秒），由 `idle_timeout` 推导（见 [`persist_secs`]）。
@@ -258,6 +266,7 @@ impl SessionCache {
     pub fn new(idle: Duration, absolute: Duration) -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            revoked: std::sync::Arc::new(Mutex::new(HashSet::new())),
             idle_timeout: idle,
             absolute_timeout: absolute,
             persist_secs: persist_secs(idle),
@@ -273,6 +282,7 @@ impl SessionCache {
     ) -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            revoked: std::sync::Arc::new(Mutex::new(HashSet::new())),
             idle_timeout: idle,
             absolute_timeout: absolute,
             persist_secs: persist_secs(idle),
@@ -392,14 +402,21 @@ impl SessionCache {
         if existed {
             if let Some(db) = self.db.clone() {
                 let h = sid_hash(sid);
+                // 同步登记墓碑：注销返回后、异步 DELETE 落库前，恢复路径必须拒绝该 sid。
+                self.revoked.lock().unwrap_or_else(|e| e.into_inner()).insert(h.clone());
+                let revoked = self.revoked.clone();
+                let h_del = h.clone();
                 self.sync_db(async move {
                     let _ = db
                         .exec(move |conn| {
-                            conn.execute("DELETE FROM sessions WHERE sid_hash = ?1", [h])
+                            conn.execute("DELETE FROM sessions WHERE sid_hash = ?1", [h_del])
                                 .map(|_| panel_db::WriteAck { rows_changed: 1 })
                                 .map_err(|e| PanelError::Database(e.to_string()))
                         })
                         .await;
+                    // 删库已尝试（成功或失败都不再阻塞恢复：失败是另一类告警问题）。
+                    // 清除墓碑，避免其无界增长。
+                    revoked.lock().unwrap_or_else(|e| e.into_inner()).remove(&h);
                 });
             }
         }
@@ -501,6 +518,10 @@ impl SessionCache {
         }
         self.db.as_ref()?;
         let h = sid_hash(sid);
+        // P2-3：注销已登记墓碑但删库可能尚未落盘——此时绝不能从库复活该 sid。
+        if self.revoked.lock().unwrap_or_else(|e| e.into_inner()).contains(&h) {
+            return None;
+        }
         let now = now_unix();
         // ⚠ 绝对超时必须在**恢复路径**也复核：`expires_at` 会被 persist_activity
         // 持续滑动续期，单看它就会把一个已超过 absolute 的"长期活跃"会话在重启后
@@ -868,7 +889,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 pub fn generate_csrf_token() -> String {
     let mut b = [0u8; 24];
-    rand::rngs::OsRng.fill_bytes(&mut b);
+    panel_core::crypto::fill_os_random(&mut b);
     hex(&b)
 }
 
@@ -1450,6 +1471,35 @@ mod tests {
             Duration::from_secs(1800), Duration::from_secs(absolute as u64), w.clone());
         assert!(c2.get_or_restore(&sid, &pool).await.is_none(),
             "超过绝对超时的会话不得在重启后被恢复");
+    }
+
+    /// 复盘 P2-3：注销走 fire-and-forget 删库，窗口内同一 sid 的并发请求可能
+    /// 从库里复活已注销会话。墓碑必须在删库落盘前挡住恢复。前置证明库里确实
+    /// 有一行可恢复的会话（否则「拒绝恢复」可能是「库里本来就没有」的假绿）。
+    #[tokio::test]
+    async fn revoked_tombstone_blocks_restore_while_db_row_still_exists() {
+        let (w, pool) = temp_db();
+        insert_tester(&w).await;
+        let c1 = SessionCache::new_with_db(
+            Duration::from_secs(1800), Duration::from_secs(86_400), w.clone());
+        let sid = generate_sid();
+        c1.insert(sid.clone(), db_sess());
+        wait_row(&pool, &sid).await;
+
+        // 前置：库里有这行 ⇒ 空缓存本应能恢复（下面才不是恒绿）
+        let c_fresh = SessionCache::new_with_db(
+            Duration::from_secs(1800), Duration::from_secs(86_400), w.clone());
+        assert!(c_fresh.get_or_restore(&sid, &pool).await.is_some(),
+            "前置条件：无墓碑时必须能从库恢复，否则下面的拒绝是空判据");
+
+        // 模拟 remove() 的同步动作：删内存 + 登记墓碑（删库尚未落盘的窗口）。
+        // 必须先删内存——否则上面的 get_or_restore 已把会话回填进 inner，
+        // 第二次调用会走 self.get() 快路径直接返回，根本到不了墓碑检查（假红）。
+        let h = sid_hash(&sid);
+        c_fresh.inner.lock().unwrap_or_else(|e| e.into_inner()).remove(&sid);
+        c_fresh.revoked.lock().unwrap_or_else(|e| e.into_inner()).insert(h);
+        assert!(c_fresh.get_or_restore(&sid, &pool).await.is_none(),
+            "墓碑存在时即使库里有会话行，也不得复活已注销的 sid");
     }
 
     /// 用例里会话的 idle_timeout：取 4s ⇒ 节流间隔 = 4/4 = 1s。

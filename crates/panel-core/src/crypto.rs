@@ -15,7 +15,16 @@ use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Key, Nonce,
 };
-use rand::RngCore;
+/// Fill a buffer directly from the operating-system CSPRNG.
+///
+/// `SysRng` is fallible in rand 0.10; like the previous `OsRng::fill_bytes`
+/// call, failure is fatal because these bytes protect keys, nonces and tokens.
+pub fn fill_os_random(buf: &mut [u8]) {
+    use rand::TryRng;
+    rand::rngs::SysRng
+        .try_fill_bytes(buf)
+        .expect("operating-system CSPRNG unavailable");
+}
 
 /// AES-256-GCM 要求的密钥长度。
 pub const KEY_LEN: usize = 32;
@@ -46,7 +55,7 @@ impl MasterKey {
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.0));
         let mut nonce = [0u8; NONCE_LEN];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        fill_os_random(&mut nonce);
         let ct = cipher
             // aead::Payload.aad 固定为 `&[u8]`（非 Option）；不使用关联数据时传空切片。
             .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: b"" })

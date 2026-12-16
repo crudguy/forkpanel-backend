@@ -11,7 +11,7 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 # 应用层加密：SSL 私钥 / 数据库口令入库前用主密钥加密（关闭 M0 阻塞项）
 aes-gcm = "0.10"
-rand = "0.8"
+rand = "0.10"
 
 [dev-dependencies]
 # 校验规则判据文件（tests-fixtures/validation_cases.json）的解析——仅测试期使用，

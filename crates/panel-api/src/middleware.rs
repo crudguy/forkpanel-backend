@@ -79,9 +79,8 @@ pub async fn guard_write(req: Request, next: Next) -> Response {
 ///
 /// nonce 逐响应随机：重放旧 nonce 无效；且只出现在本次 HTML + 本次 CSP 头中。
 pub(crate) fn new_style_nonce() -> String {
-    use rand::RngCore;
     let mut b = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut b);
+    panel_core::crypto::fill_os_random(&mut b);
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 

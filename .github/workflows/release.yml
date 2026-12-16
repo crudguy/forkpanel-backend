@@ -92,19 +92,19 @@ jobs:
           # 0.16.0 = cargo-zigbuild 维护者 Dockerfile 实际验证过的版本。
           version: "0.16.0"
 
-      - name: Node + pnpm
+      - name: Node.js 26.15.0 LTS
         uses: actions/setup-node@v5
         with:
-          # 26 = 当前 Active LTS；与前端仓 CI、后端仓 ci.yml 三处同口径。
-          node-version: 26
+          node-version: 26.15.0
+      - name: pnpm 12.29.0
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12.29.0
       - name: 构建前端
         working-directory: forkpanel-frontend
         run: |
-          corepack enable
-          # 与前端仓 .github/workflows/ci.yml 及 pnpm-workspace.yaml 的 overrides 口径一致；
-          # pnpm 9 不认 workspace 里的 overrides，会让 frozen-lockfile 永远不匹配。
-          corepack pnpm@10 install --frozen-lockfile
-          corepack pnpm@10 build
+          pnpm install --frozen-lockfile
+          pnpm build
 
       # ⚠ 必须先 mkdir -p web/dist：干净 checkout 时后端仓**没有 web/ 目录**
       #   （web/dist 被 .gitignore，空目录不入库），直接 cp 会报

@@ -36,10 +36,11 @@ forkpanel/
 git clone https://github.com/crudguy/forkpanel-backend.git
 git clone https://github.com/crudguy/forkpanel-frontend.git forkpanel-frontend   # 位置随意
 
-# 2. 构建前端
+# 2. 构建前端（Node.js 26.15.0 LTS + pnpm 12.29.0）
 cd forkpanel-frontend
-corepack enable && corepack pnpm@10 install --frozen-lockfile
-corepack pnpm@10 build                         # 产出 forkpanel-frontend/dist/
+npm install --global pnpm@12.29.0
+pnpm install --frozen-lockfile
+pnpm build                                      # 产出 forkpanel-frontend/dist/
 
 # 3. 同步进后端（这一步不可省；前端仓放在哪都行，下面路径换成你实际的）
 cd ../forkpanel-backend

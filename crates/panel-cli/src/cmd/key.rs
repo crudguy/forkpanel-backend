@@ -295,7 +295,7 @@ pub(crate) fn rotate(
     // ③ 新密钥**先落盘**再改库：反过来的话，一旦写新密钥失败，库里已是新密文而
     //    磁盘上没有对应钥匙 = 数据当场全废。先落盘最多留一个「多余的新钥匙」。
     let mut bytes = vec![0u8; crate::bootstrap::MASTER_KEY_LEN];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+    panel_core::crypto::fill_os_random(&mut bytes);
     let new = MasterKey::from_bytes(&bytes)?;
     let new_path = PathBuf::from(format!("{}.new", old_path.display()));
     panel_os::fs::write_private(&new_path, new.as_bytes(), 0o600)?;

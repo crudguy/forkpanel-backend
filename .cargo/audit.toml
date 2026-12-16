@@ -54,6 +54,7 @@ ignore = [
 #     CVE-2026-119375）。**没有加进 ignore**：升级 rusqlite 0.41.1 +
 #     libsqlite3-sys 0.39.1（内嵌 SQLite 3.54.1）从根上消除，见
 #     docs/deployment.md §5.2.5。豁免清单只收「无法从本仓库单方面消除」的项。
-#   · 当前 `make audit` = 0 漏洞；仅余 unsafe-libyaml 0.2.11 的 unmaintained
-#     警告（serde_yaml 传递依赖，报告 §3.8 P2 已登记，不改变退出码）。
+#   · 该次审计曾仅余 unsafe-libyaml 0.2.11 的 unmaintained 警告（当时由 serde_yaml
+#     引入）。YAML 导入器现已迁移到 serde-saphyr；本次未重跑 cargo audit，后续审计
+#     应确认旧警告已消失，并检查 granit-parser 新依赖链。
 # ─────────────────────────────────────────────────────────────────────────────

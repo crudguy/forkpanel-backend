@@ -20,10 +20,9 @@ async-trait = { workspace = true }
 clap       = { version = "4", features = ["derive"] }
 serde      = { workspace = true }
 serde_json = { workspace = true }
-toml       = "0.8"
+toml       = "1.2"
 tracing    = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-rand       = "0.8"
 rusqlite   = { workspace = true }
 # 主密钥指纹（`panel key show/export/check`）：只导出 SHA-256 的前 8 字节，
 # 让人能比对「是不是同一把」而无需看到密钥本身。

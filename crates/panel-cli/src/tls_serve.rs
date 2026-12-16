@@ -35,9 +35,8 @@ use tokio_rustls::TlsAcceptor;
 /// 失败一律 `ConfigInvalid`（配置层错误，不是 internal）——部署者看到的是
 /// 「哪个文件不对」，而不是一句无法行动的 internal。
 pub(crate) fn load_server_config(cert: &Path, key: &Path) -> Result<Arc<ServerConfig>> {
-    // 显式安装 aws-lc provider：rustls 0.23 的 `ServerConfig::builder()` 在没有任何
-    // 默认 provider 时会 panic。reqwest 通常已装过，重复安装只是返回 Err（忽略）。
-    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // 显式选择 aws-lc provider，避免依赖进程里其他库是否安装了默认 provider。
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
 
     let cert_pem = std::fs::read(cert).map_err(|e| PanelError::ConfigInvalid {
         detail: format!("读取 TLS 证书 {} 失败：{e}", cert.display()),
@@ -64,7 +63,11 @@ pub(crate) fn load_server_config(cert: &Path, key: &Path) -> Result<Arc<ServerCo
             detail: format!("TLS 私钥 {} 里没有 PKCS#8 / RSA / EC 私钥块", key.display()),
         })?;
 
-    let cfg = ServerConfig::builder()
+    let cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| PanelError::ConfigInvalid {
+            detail: format!("初始化 TLS 协议版本失败：{e}"),
+        })?
         .with_no_client_auth()
         .with_single_cert(certs, private_key)
         .map_err(|e| PanelError::ConfigInvalid {
