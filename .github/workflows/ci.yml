@@ -119,9 +119,17 @@ jobs:
       # CI 只需让二进制能编译，不需要真实前端（SPA 由 release.yml 单独打包）。
       - name: 生成占位 web/dist（供 RustEmbed 编译）
         run: |
-          mkdir -p web/dist
+          mkdir -p web/dist/assets
           if [ ! -f web/dist/index.html ]; then
-            printf '<!doctype html><meta charset="utf-8"><title>ForkPanel CI placeholder</title>\n' > web/dist/index.html
+            cat > web/dist/index.html <<'EOF'
+          <!doctype html>
+          <meta charset="utf-8">
+          <title>ForkPanel CI placeholder</title>
+          <script type="module" src="/assets/index.ci-placeholder.js"></script>
+          EOF
+          fi
+          if [ ! -f web/dist/assets/index.ci-placeholder.js ]; then
+            printf '/* CI placeholder asset for embedded static-header checks. */\n' > web/dist/assets/index.ci-placeholder.js
           fi
 
       # ⚠ 退出码是权威信号：e2e-all.sh 在任一域 [skip] 时非零退出，
