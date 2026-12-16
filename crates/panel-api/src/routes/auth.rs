@@ -349,11 +349,12 @@ pub async fn login(
 
     let csrf = auth::generate_csrf_token();
     let mut h = HeaderMap::new();
-    // Secure 仅在 TLS 下下发：本地 http 开发时浏览器会丢弃 Secure Cookie，导致会话无法持久。
-    // 两个来源取 OR：面板自身 TLS（state.set_tls，"[server].tls"）或 nginx 反代的
-    // PANEL_TLS=1 drop-in。任一路径都要带上 Secure，否则「HTTPS 装了也白装」。
-    let secure = state.tls_active()
-        || std::env::var("PANEL_TLS").map(|v| v == "1").unwrap_or(false);
+    // Secure 仅在**本次请求确实走 HTTPS** 时下发：本地 http 开发时浏览器会丢弃
+    // Secure Cookie，导致会话无法持久。三个来源取 OR：面板自身 TLS（state.set_tls）、
+    // 反代 drop-in 的 PANEL_TLS=1、以及回环 peer 转发的 X-Forwarded-Proto: https。
+    // 公网直连时转发头由客户端自填，effective_https 会拒绝采信——否则一行 header
+    // 就能把明文部署的会话 Cookie 套成 Secure，用户全站登不进去。
+    let secure = crate::middleware::effective_https(&headers, Some(peer), state.tls_active());
     let sf = if secure { "; Secure" } else { "" };
     h.append(header::SET_COOKIE,
              format!("panel_sid={sid}; HttpOnly{sf}; SameSite=Strict; Path=/").parse().unwrap());
@@ -363,7 +364,12 @@ pub async fn login(
     Ok((h, StatusCode::NO_CONTENT))
 }
 
-pub async fn logout(State(state): State<Shared>, headers: HeaderMap, Auth(s): Auth) -> (HeaderMap, StatusCode) {
+pub async fn logout(
+    State(state): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Auth(s): Auth,
+) -> (HeaderMap, StatusCode) {
     if let Some(sid) = crate::middleware::extract_cookie(&headers, "panel_sid") {
         state.sessions.remove(&sid);
     }
@@ -372,9 +378,8 @@ pub async fn logout(State(state): State<Shared>, headers: HeaderMap, Auth(s): Au
     // 服务端已删会话，但浏览器里的 cookie 还在：共用终端上会让人误以为
     // 「已登出」而 cookie 仍可被后续同源请求携带（虽然服务端会 401）。
     // 显式下发 Max-Age=0，属性与登录时保持一致，避免出现「同名但不同属性」
-    // 的残留 cookie。
-    let secure = state.tls_active()
-        || std::env::var("PANEL_TLS").map(|v| v == "1").unwrap_or(false);
+    // 的残留 cookie；安全判定与登录共用同一个函数，不能两处各写一份。
+    let secure = crate::middleware::effective_https(&headers, Some(peer), state.tls_active());
     let sf = if secure { "; Secure" } else { "" };
     let mut h = HeaderMap::new();
     h.append(
@@ -1408,6 +1413,22 @@ mod tests {
         assert!(
             body.matches("header::SET_COOKIE").count() == 2,
             "logout 必须恰好下发两条过期 Set-Cookie（sid + csrf）"
+        );
+    }
+
+    /// Secure 判定必须收敛到 effective_https 一处：login 与 logout 两处各写一份
+    /// OR 表达式时，漏改一处会出现「登录带 Secure、登出不带」的同名不同属性残留。
+    #[test]
+    fn cookie_secure_decision_is_shared_between_login_and_logout() {
+        let prod = panel_testutil::production_source(include_str!("auth.rs"));
+        let call = "crate::middleware::effective_https(&headers, Some(peer), state.tls_active())";
+        assert_eq!(
+            prod.matches(call).count(), 2,
+            "login / logout 必须都走同一个 HTTPS 判定（含回环转发头），否则 cookie 属性会分家"
+        );
+        assert!(
+            !prod.contains("PANEL_TLS"),
+            "auth.rs 不得再直接读 PANEL_TLS：安全判定已收敛到 middleware::effective_https"
         );
     }
 

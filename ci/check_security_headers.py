@@ -46,6 +46,8 @@ def strip_comments(text):
 serve = read("crates/panel-cli/src/cmd/serve.rs")
 routes = read("crates/panel-api/src/routes.rs")
 mid = read("crates/panel-api/src/middleware.rs")
+auth = read("crates/panel-api/src/routes/auth.rs")
+hdr_e2e = read("ci/verify-security-headers.sh")
 if fail:
     print("✗ check_security_headers：前提不成立")
     sys.exit(1)
@@ -114,6 +116,40 @@ if "CSP 使用 nonce" in mid or "nonce 在渲染" in mid:
     bad("middleware.rs 仍有「nonce」不实注释（实现是静态 script-src 'self' + style-src nonce/unsafe-inline）")
 else:
     ok("CSP 注释与实现一致（script-src 严格 'self'；style-src 带 nonce + unsafe-inline 供属性式内联样式）")
+
+print("== [4] Secure/HSTS 共用 HTTPS 判定，转发头只信回环 peer ==")
+for needle, desc in [
+    ("pub fn effective_https(", "共享 HTTPS 判定函数"),
+    ("p.ip().is_loopback()", "转发头仅限回环 peer"),
+    ('"x-forwarded-proto"', "识别 X-Forwarded-Proto"),
+    ('env_flag("PANEL_HSTS") && https', "HSTS 以真实 HTTPS 为前提"),
+]:
+    if needle in mid_code:
+        ok(f"middleware.rs 含 {desc}")
+    else:
+        bad(f"middleware.rs 缺 {desc}（{needle}）")
+auth_code = strip_comments(auth)
+auth_prod = auth_code.split("#[cfg(test)]", 1)[0]
+call = "crate::middleware::effective_https(&headers, Some(peer), state.tls_active())"
+n = auth_prod.count(call)
+if n == 2:
+    ok("login / logout 两处都调用共享 HTTPS 判定（恰好 2 次）")
+else:
+    bad(f"login / logout 必须共用 HTTPS 判定，实得 {n} 处调用")
+if "PANEL_TLS" in auth_prod:
+    bad("auth.rs 仍直接读 PANEL_TLS——安全判定没有收敛，两处表达式迟早分家")
+else:
+    ok("auth.rs 不再直接读 PANEL_TLS（判定收敛到 middleware）")
+for needle, desc in [
+    ("PANEL_HSTS=1 BIN=", "真机实例打开 HSTS 显式开关"),
+    ("X-Forwarded-Proto: https", "真机验证回环转发头"),
+    ("strict-transport-security:", "真机断言 HSTS 两态"),
+    ("Secure[;,]", "真机断言 Secure Cookie 两态"),
+]:
+    if needle in hdr_e2e:
+        ok(f"verify-security-headers.sh 含 {desc}")
+    else:
+        bad(f"verify-security-headers.sh 缺 {desc}（{needle}）")
 
 if fail:
     print("✗ check_security_headers：安全响应头接线未通过")

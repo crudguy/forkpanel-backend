@@ -12,8 +12,8 @@
 | 变量 | 取值 | 默认 | 影响面 |
 |---|---|---|---|
 | `PANEL_READ_ONLY` | `1` = 开，其它值 = 关 | 关 | 开启后所有写请求（POST/PUT/PATCH/DELETE）返回 `403`（`code 10007`），Web 终端入口同样拒绝。与 `config.toml` 的 `[security] read_only` 是**或**的关系——任一为真即开（`panel_api::read_only_from`） |
-| `PANEL_HSTS` | `1` = 开 | 关 | 响应下发 `Strict-Transport-Security` 头。仅公网 / TLS 部署才开：本地 http 监听时开，会让浏览器缓存后无法访问 |
-| `PANEL_TLS` | `1` = 开 | 关 | 会话 cookie 加 `Secure` 属性。面板经**前置反代**终结 TLS 对外服务时才开（面板本体只提供 http，不终结 TLS——`[server].tls` 配了会被拒绝启动） |
+| `PANEL_HSTS` | `1` = 开 | 关 | 显式打开 `Strict-Transport-Security`，但**只在请求确实走 HTTPS 时**才下发（自身 TLS / `PANEL_TLS=1` / 回环 peer 转发 `X-Forwarded-Proto: https`）。明文 http 即使误设也不会让浏览器缓存强制跳转 |
+| `PANEL_TLS` | `1` = 开 | 关 | 会话 cookie 加 `Secure` 属性，兼容不转发协议头的前置反代。回环 peer 的 `X-Forwarded-Proto: https` 或面板自身 `[server].tls` 也能触发 `Secure`，不再依赖这个变量；公网直连时自填转发头一律不采信 |
 | `PANEL_SSHD_CONFIG` | 文件绝对路径 | `/etc/ssh/sshd_config` | 安全基线页读取并解析的 sshd 主配置路径；测试与非标准部署可用它指向别处 |
 | `PANEL_METRICS_TOKEN` | Bearer token 字符串 | 关 | `/metrics` 抓取鉴权 token 的**优先来源**（高于 `<data_dir>/metrics.token` 与 config.toml 旧值）。推荐用 systemd drop-in 设置，避免把凭据写进被 git 跟踪的 config.toml；留白时该来源不生效 |
 | `RUST_LOG` | `tracing` 过滤器语法 | `info` | 日志级别与按模块过滤，如 `debug`、`panel_api=debug,info` |

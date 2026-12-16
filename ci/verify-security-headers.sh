@@ -59,7 +59,9 @@ EOF
 "$BIN" init --config "$CFG" --owner hdrcheck --owner-pass 'HdrAccept2026x' >/dev/null 2>&1 \
   || die "init 失败（配置见 $CFG）"
 
-BIN="$BIN" CFG="$CFG" TMP="$TMP" setsid bash -c '"$BIN" serve --config "$CFG" > "$TMP/panel.log" 2>&1' \
+# PANEL_HSTS=1 只打开显式开关；HSTS 是否真下发仍由 effective_https 决定，
+# 下面的明文 / 回环转发头两态对照就是判据。
+PANEL_HSTS=1 BIN="$BIN" CFG="$CFG" TMP="$TMP" setsid bash -c '"$BIN" serve --config "$CFG" > "$TMP/panel.log" 2>&1' \
   < /dev/null > /dev/null 2>&1 &
 disown 2>/dev/null || true
 for _ in $(seq 1 25); do
@@ -95,6 +97,43 @@ for p in "${PATHS[@]}"; do
   esac
   [ "$missing" -eq 0 ] && ok "$p 五类安全头齐全且各一次"
 done
+
+# HSTS / Secure Cookie 必须感知真实连接：PANEL_HSTS=1 已打开显式开关，
+# 但明文回环请求不能下发 HSTS；只有回环 peer 转发 X-Forwarded-Proto: https
+# 才算是 HTTPS。公网 peer 自填该头由单测守住（本机无法从公网 peer 打回环监听）。
+plain="$(curl -sS -D - -o /dev/null "$BASE/api/v1/version" 2>/dev/null)"
+n="$(printf '%s\n' "$plain" | grep -ci '^strict-transport-security:' || true)"
+if [ "$n" -eq 0 ]; then
+  ok "PANEL_HSTS=1 但明文回环请求不下发 HSTS（不会被缓存成强制 HTTPS）"
+else
+  bad "明文请求也下发了 HSTS（$n 次），回环自测会被浏览器永久缓存"
+fi
+fwd="$(curl -sS -D - -o /dev/null -H 'X-Forwarded-Proto: https' "$BASE/api/v1/version" 2>/dev/null)"
+n="$(printf '%s\n' "$fwd" | grep -ci '^strict-transport-security:' || true)"
+if [ "$n" -eq 1 ]; then
+  ok "回环转发 https 时下发且仅下发一次 HSTS"
+else
+  bad "回环转发 https 未正确下发 HSTS（$n 次）"
+fi
+
+login_body='{"username":"hdrcheck","password":"HdrAccept2026x"}'
+plain_login="$(curl -sS -D - -o /dev/null -X POST "$BASE/api/v1/auth/login" \
+  -H 'Content-Type: application/json' -d "$login_body" 2>/dev/null)"
+n="$(printf '%s\n' "$plain_login" | grep -ic '^set-cookie:.*;[[:space:]]*Secure[;,]' || true)"
+if [ "$n" -eq 0 ]; then
+  ok "明文登录的两条 Cookie 都不带 Secure（http 部署不会登不进去）"
+else
+  bad "明文登录却下发了 $n 条 Secure Cookie"
+fi
+fwd_login="$(curl -sS -D - -o /dev/null -X POST "$BASE/api/v1/auth/login" \
+  -H 'Content-Type: application/json' -H 'X-Forwarded-Proto: https' \
+  -d "$login_body" 2>/dev/null)"
+n="$(printf '%s\n' "$fwd_login" | grep -ic '^set-cookie:.*;[[:space:]]*Secure[;,]' || true)"
+if [ "$n" -eq 2 ]; then
+  ok "回环转发 https 时 panel_sid / panel_csrf 均带 Secure"
+else
+  bad "回环转发 https 只给 $n/2 条 Cookie 加了 Secure"
+fi
 
 say ""
 say "──────── 结果：PASS=$PASS FAIL=$FAIL ────────"

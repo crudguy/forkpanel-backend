@@ -321,7 +321,7 @@ sudo ./deploy/expose-public.sh --uninstall          # 撤下反代，面板仍�
 | 配置 | 80 跳 HTTPS + ACME 挑战路径放行、443 终结 TLS、IP 白名单 `deny all`、WebSocket/SSE 转发、放开上传体积 | 少 SSE 那条会表现为"日志流看着卡住" |
 | 生效 | 先 `nginx -t`，**不通过就回滚上一份可用配置**（首次失败则删除）；重载失败会明说 | `conf.d` 一个语法错误会让整台 nginx 起不来，本机其它站点陪葬 |
 | 防火墙 | ufw / firewalld 放行 **80 与 443**（80 是续期挑战要走的） | 只开 443：跳转正常，三个月后证书续不上才炸 |
-| 收尾 | 写 systemd drop-in `PANEL_TLS=1` 并重启面板（当前会话会断开，重登即可） | cookie 不带 `Secure`：HTTPS 装了也白装 |
+| 收尾 | 写 systemd drop-in `PANEL_TLS=1` 并重启面板（当前会话会断开，重登即可） | 反代未转发协议头时 cookie 不带 `Secure`：HTTPS 装了也白装 |
 
 脚本本身有 E2E（`make e2e-expose`）：在 user namespace 里用 tmpfs + systemctl/nginx/ss/ufw 的 shim 真跑一遍，把上面的拒绝与配置逐条钉住（含「未初始化也放行」「取码端点块内必须 deny」「注册端点不得被封」的负向场景）；不具备 `unshare` 时 `[skip]` 退出 2，不冒充通过。
 
@@ -423,8 +423,9 @@ ufw allow 80/tcp && ufw allow 443/tcp     # 80 也要开：ACME 续期挑战走 
 
 #### 别漏这一步：告诉 panel 它现在跑在 HTTPS 后面
 
-反代终结 TLS 后必须设 `PANEL_TLS=1`，会话 cookie 才会带 `Secure`
-（`panel-api/src/routes/auth.rs` 读这个环境变量，默认关闭）：
+反代终结 TLS 后，常规部署写 `PANEL_TLS=1` 让会话 cookie 带 `Secure`
+（默认关闭）。面板也会识别**回环 peer** 转发的 `X-Forwarded-Proto: https`；
+公网直连时自填该头一律不采信，所以脚本仍保留 drop-in 作为与协议头无关的兜底：
 
 ```bash
 systemctl edit panel        # 写入下面三行后保存

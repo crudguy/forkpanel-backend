@@ -160,9 +160,18 @@ async fn inject_html_nonce(res: Response) -> (Response, Option<String>) {
     (out, Some(nonce))
 }
 
+/// 面板自身是否以 TLS 监听（由 serve 链注入，避免中间件再读 config / 改环境变量）。
+/// 反代终结 TLS 的另一条路径由 `effective_https` 通过 `PANEL_TLS` / 转发头判断。
+#[derive(Clone, Copy)]
+pub struct SelfTls(pub bool);
+
 /// 安全响应头（设计方案 §1.3）。script-src 静态 `self`（不使用 nonce，不给内联脚本开口子）；
 /// style-src 逐响应下发一次性 nonce，仅供 xterm 动态样式使用。
 pub async fn security_headers(req: Request, next: Next) -> Response {
+    // req 马上 move 给 next.run，所有判据必须**先**从它身上取完。
+    let peer = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|p| p.0);
+    let self_tls = req.extensions().get::<SelfTls>().map(|v| v.0).unwrap_or(false);
+    let https = effective_https(req.headers(), peer, self_tls);
     let res = next.run(req).await;
     // nonce_applied 只在「HTML 响应 + 成功把 nonce 写进 <html>」时为 Some。
     // CSP 头必须与之一致：绝不下发一个页面里不存在的 nonce（那样 xterm 挂了也对不上）。
@@ -181,15 +190,43 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
                  connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".to_string(),
     };
     h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&csp).unwrap());
-    if req_uses_https() {
+    // PANEL_HSTS 是用户显式开关（HSTS 在 max-age 内无法撤回），https 是**生效前提**：
+    // 只在开关打开且本请求确实走 HTTPS 时才下发。明文 http 即使误设开关也不能缓存强制跳转。
+    if env_flag("PANEL_HSTS") && https {
         h.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000; includeSubDomains"));
     }
     res
 }
 
-fn req_uses_https() -> bool {
-    // 由部署决定：仅公网/启用 TLS 时下发 HSTS（本地 http 监听不下发，避免浏览器缓存后无法访问）
-    std::env::var("PANEL_HSTS").map(|v| v == "1").unwrap_or(false)
+/// 本次请求是否真的跑在 HTTPS 上：面板自身 TLS、反代 drop-in、或**回环 peer** 转发的
+/// `X-Forwarded-Proto: https`，三者取 OR。
+///
+/// ⚠ 只有 TCP peer 是回环才信转发头：官方反代与 `ssh -L` 都从回环连入，而公网直连时
+/// 该头完全由客户端自填——采信它等于让任何人用一行 header 伪造 HTTPS，给自己套上
+/// Secure Cookie / 缓存 HSTS，造成「HTTP 部署整站打不开」。与 `client_ip` 同一纪律。
+/// peer 缺失（库用法 / oneshot 直调）一律不采信转发头，fail closed。
+pub fn effective_https(
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+    self_tls: bool,
+) -> bool {
+    if self_tls || env_flag("PANEL_TLS") {
+        return true;
+    }
+    let from_loopback = peer.map(|p| p.ip().is_loopback()).unwrap_or(false);
+    if !from_loopback {
+        return false;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).map(|v| v == "1").unwrap_or(false)
 }
 
 /// 从扩展中取出会话，缺失即 401（供需要登录但不需特定权限的读接口使用）
@@ -679,5 +716,37 @@ mod tests {
         assert_eq!(res.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
         let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
         assert_eq!(&body[..], b"{\"data\":1}", "JSON body 不能被改写");
+    }
+
+    #[test]
+    fn forwarded_proto_is_trusted_only_from_loopback_peer() {
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
+        let loopback: std::net::SocketAddr = "127.0.0.1:4321".parse().unwrap();
+        let public: std::net::SocketAddr = "203.0.113.7:4321".parse().unwrap();
+        assert!(effective_https(&h, Some(loopback), false),
+            "本机反代显式转发 https 必须被识别为安全连接");
+        assert!(!effective_https(&h, Some(public), false),
+            "公网 peer 自填转发头不能伪造 HTTPS（会给自己套 Secure Cookie / HSTS）");
+        assert!(!effective_https(&h, None, false),
+            "peer 缺失时不能拿可伪造的头补位");
+    }
+
+    #[test]
+    fn forwarded_proto_requires_https_value() {
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-proto", "http".parse().unwrap());
+        let peer: std::net::SocketAddr = "[::1]:4321".parse().unwrap();
+        assert!(!effective_https(&h, Some(peer), false), "http 不能被当成 HTTPS");
+
+        h.insert("x-forwarded-proto", "HTTPS, http".parse().unwrap());
+        assert!(effective_https(&h, Some(peer), false), "首值与大小写都要正确解析");
+    }
+
+    #[test]
+    fn self_tls_is_https_without_any_forwarded_header() {
+        let h = HeaderMap::new();
+        let peer: std::net::SocketAddr = "127.0.0.1:4321".parse().unwrap();
+        assert!(effective_https(&h, Some(peer), true), "面板自身 TLS 必须直接算 HTTPS");
     }
 }

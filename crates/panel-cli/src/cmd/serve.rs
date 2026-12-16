@@ -257,6 +257,9 @@ pub(crate) fn run(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
         // scrape_token 只作老部署只读回退——被 git 跟踪的配置绝不回写密钥。
         let scrape_token = crate::metrics_token_state::effective(
             &layout.data_dir(), cfg.metrics.scrape_token.as_deref());
+        // 安全头中间件拿不到 AppState，但 HSTS 必须区分「面板自身 TLS」与「明文 http」：
+        // 这里把结论作为请求扩展注入，避免 runtime set_var（多线程数据竞争）。
+        let self_tls = cfg.server.tls.is_some();
         let app = match scrape_token.as_deref().map(str::trim) {
             Some(t) if !t.is_empty() => app.route(
                 "/metrics",
@@ -285,6 +288,10 @@ pub(crate) fn run(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
             .layer(axum::middleware::from_fn(
                 panel_api::middleware::security_headers,
             ))
+            // 注入面板自身 TLS 结论：**后加 = request 阶段更外层**，必须包在
+            // security_headers 之外，否则中间件读不到 SelfTls，自身 TLS 部署会被当成明文，
+            // HSTS 永远不下发。反代场景仍由 PANEL_TLS / X-Forwarded-Proto 判定。
+            .layer(axum::Extension(panel_api::middleware::SelfTls(self_tls)))
             // 响应压缩：内嵌前端产物约 1.7MB 且此前完全未压缩，远程首屏要原样传完。
             // 必须挂在 `.fallback()` 之后（否则 SPA 入口 / 静态资源绕过它），
             // 且排除 SSE（长连接事件流压缩会缓冲推送），判据见 panel_api::compress。
