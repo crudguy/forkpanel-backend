@@ -158,6 +158,7 @@ pub async fn list(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<Json<
 /// 镜像列表（等价 `docker images`，含悬空镜像）。
 pub async fn images(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::CONTAINER_VIEW)?;
+    crate::ratelimit::check_read(&state, &s.username, "container.images")?;
     ensure_supported(&state)?;
     let items = state.os.containers().images().await?;
     Ok(ok(items))
@@ -611,6 +612,7 @@ pub async fn logs(
     Query(q): Query<LogsQ>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::CONTAINER_VIEW)?;
+    crate::ratelimit::check_read(&state, &s.username, "container.logs")?;
     ensure_supported(&state)?;
     // 业务层先拦一次非法输入，避免把明显非法的值送进 provider（与 run_action 同源）
     if !panel_core::rules::is_valid_container_ref(&id) {
@@ -638,6 +640,7 @@ pub async fn logs(
 /// 一次性快照，非流式；前端用轮询近似实时。
 pub async fn stats(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::CONTAINER_VIEW)?;
+    crate::ratelimit::check_read(&state, &s.username, "container.stats")?;
     ensure_supported(&state)?;
     let lines = state.os.containers().stats_all().await?;
     Ok(ok(lines))
@@ -652,6 +655,7 @@ pub async fn stats(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<Json
 /// 列举 Docker 网络（等价 `docker network ls --no-trunc`）。
 pub async fn networks(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::CONTAINER_VIEW)?;
+    crate::ratelimit::check_read(&state, &s.username, "container.networks")?;
     ensure_supported(&state)?;
     let lines = state.os.containers().networks_all().await?;
     Ok(ok(lines))
@@ -666,6 +670,7 @@ pub async fn networks(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<J
 /// 列举 Docker 卷（等价 `docker volume ls`）。
 pub async fn volumes(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::CONTAINER_VIEW)?;
+    crate::ratelimit::check_read(&state, &s.username, "container.volumes")?;
     ensure_supported(&state)?;
     let lines = state.os.containers().volumes_all().await?;
     Ok(ok(lines))
@@ -684,6 +689,7 @@ pub async fn compose_projects(
     Auth(s): Auth,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::CONTAINER_VIEW)?;
+    crate::ratelimit::check_read(&state, &s.username, "container.compose_projects")?;
     ensure_supported(&state)?;
     let lines = state.os.containers().compose_projects_all().await?;
     Ok(ok(lines))

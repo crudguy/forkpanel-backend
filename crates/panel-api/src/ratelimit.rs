@@ -338,7 +338,7 @@ mod tests {
     /// **没有任何行为测试会变红**（少一层保护，功能照常），只能源码级断言。
     #[test]
     fn read_handlers_are_actually_wired() {
-        let cases: [(&str, &str, &str); 7] = [
+        let cases: [(&str, &str, &str); 13] = [
             (include_str!("routes/databases.rs"), "db.rows", "databases::rows"),
             (include_str!("routes/databases.rs"), "db.export", "databases::export_csv"),
             (include_str!("routes/services/mod.rs"), "service.journal", "services::journal"),
@@ -346,6 +346,12 @@ mod tests {
             (include_str!("routes/containers.rs"), "container.list", "containers::list"),
             (include_str!("routes/sites/conf.rs"), "site.logs", "sites::logs"),
             (include_str!("routes/databases.rs"), "db.query", "databases::query"),
+            (include_str!("routes/containers.rs"), "container.images", "containers::images"),
+            (include_str!("routes/containers.rs"), "container.logs", "containers::logs"),
+            (include_str!("routes/containers.rs"), "container.stats", "containers::stats"),
+            (include_str!("routes/containers.rs"), "container.networks", "containers::networks"),
+            (include_str!("routes/containers.rs"), "container.volumes", "containers::volumes"),
+            (include_str!("routes/containers.rs"), "container.compose_projects", "containers::compose_projects"),
         ];
         for (src, action, who) in cases {
             // 生产段：剔注释行 + 剥离测试块（测试里出现同形 needle 会假绿，
