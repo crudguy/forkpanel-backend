@@ -41,7 +41,7 @@ pub async fn require_auth(
     }
 }
 
-/// 写操作守卫：CSRF + Origin 校验。**必须在 require_auth 之后。**
+/// 写操作守卫：CSRF + Origin/浏览器 Fetch 元数据校验。**必须在 require_auth 之后。**
 pub async fn guard_write(req: Request, next: Next) -> Response {
     if !matches!(*req.method(), Method::POST | Method::PUT | Method::PATCH | Method::DELETE) {
         return next.run(req).await;
@@ -56,6 +56,10 @@ pub async fn guard_write(req: Request, next: Next) -> Response {
     } else if req.headers().get(header::REFERER).is_some() {
         // 有 Referer 但无 Origin（老式表单）→ 拒绝
         return ApiError::csrf().into_response();
+    } else if cross_site_fetch(req.headers()) {
+        // Origin / Referer 都被隐私策略或代理剥掉时，浏览器仍会带 Sec-Fetch-Site。
+        // 它不能由页面 JS 伪造；非 same-origin / none 一律拒绝，不能只靠 token 放行。
+        return ApiError::csrf().into_response();
     }
 
     // 2) 双提交 token
@@ -66,6 +70,19 @@ pub async fn guard_write(req: Request, next: Next) -> Response {
     }
 
     next.run(req).await
+}
+
+/// 浏览器请求是否来自跨站 / 同站异源。三者都缺（curl / 脚本客户端）时返回 false：
+/// 这类客户端走双提交 token，强制 Origin 会打断所有自动化；只有**明确带浏览器
+/// Fetch 元数据**的请求才用 Sec-Fetch-Site 补上被剥掉的 Origin/Referer 信号。
+fn cross_site_fetch(h: &HeaderMap) -> bool {
+    h.get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            let s = s.trim();
+            s != "same-origin" && s != "none"
+        })
+        .unwrap_or(false)
 }
 
 /// 每个 HTML 响应生成的一次性 style nonce（hex，128 bit，取自 CSPRNG）。
@@ -432,6 +449,43 @@ mod tests {
         assert!(auth::csrf_ok(Some("abc"), Some("abc")));
         assert!(!auth::csrf_ok(Some("abc"), Some("abd")));
         assert!(!auth::csrf_ok(Some("abc"), None));
+    }
+
+    /// 行为级：双缺失不能一刀切。curl / 脚本客户端靠双提交 token 通行；
+    /// 但浏览器在 Origin/Referer 被剥掉后仍带 Sec-Fetch-Site，跨站必须拒绝。
+    #[tokio::test]
+    async fn guard_write_tightens_browsers_without_breaking_token_clients() {
+        use axum::{body::Body, routing::post, Router};
+        use tower::ServiceExt;
+
+        async fn probe(fetch_site: Option<&str>, origin: Option<&str>) -> axum::http::StatusCode {
+            let app = Router::new()
+                .route("/__write_probe__", post(|| async { "ok" }))
+                .layer(axum::middleware::from_fn(guard_write));
+            let mut b = Request::builder()
+                .method("POST")
+                .uri("/__write_probe__")
+                .header(header::HOST, "panel.test")
+                .header(header::COOKIE, "panel_csrf=tok")
+                .header("x-csrf-token", "tok");
+            if let Some(v) = fetch_site {
+                b = b.header("sec-fetch-site", v);
+            }
+            if let Some(v) = origin {
+                b = b.header(header::ORIGIN, v);
+            }
+            app.oneshot(b.body(Body::empty()).unwrap()).await.unwrap().status()
+        }
+
+        let ok = axum::http::StatusCode::OK;
+        let deny = axum::http::StatusCode::FORBIDDEN;
+        assert_eq!(probe(None, None).await, ok, "三者全缺的脚本客户端仍靠 token 通行");
+        assert_eq!(probe(Some("same-origin"), None).await, ok, "浏览器同源写请求必须放行");
+        assert_eq!(probe(Some("none"), None).await, ok, "无发起站点的浏览器请求不算跨站");
+        assert_eq!(probe(Some("cross-site"), None).await, deny, "Origin/Referer 被剥掉后跨站依赖 Sec-Fetch-Site 兜底");
+        assert_eq!(probe(Some("same-site"), None).await, deny, "同站异源子域也不算严格同源");
+        assert_eq!(probe(None, Some("https://evil.test")).await, deny, "原有 Origin 校验不能被放宽");
+        assert_eq!(probe(None, Some("https://panel.test")).await, ok, "合法 Origin 仍走原路径");
     }
 
     // ═══════════════ style nonce（终端 CSP） ═══════════════

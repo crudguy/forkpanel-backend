@@ -151,6 +151,23 @@ for needle, desc in [
     else:
         bad(f"verify-security-headers.sh 缺 {desc}（{needle}）")
 
+print("== [5] CSRF 双缺失由 Sec-Fetch-Site 兜底，脚本 token 客户端不被打断 ==")
+mid_prod = mid_code.split("#[cfg(test)]", 1)[0]
+for needle, desc in [
+    ("pub async fn guard_write(", "写守卫存在"),
+    ('} else if cross_site_fetch(req.headers()) {', "Origin/Referer 双缺失时接上 Fetch 元数据判定"),
+    ('"sec-fetch-site"', "读取浏览器 Sec-Fetch-Site"),
+    ('s != "same-origin" && s != "none"', "仅放行 same-origin / none"),
+]:
+    if needle in mid_prod:
+        ok(f"middleware.rs 含 {desc}")
+    else:
+        bad(f"middleware.rs 缺 {desc}（{needle}）")
+if "guard_write_tightens_browsers_without_breaking_token_clients" in mid:
+    ok("有行为测试覆盖 token-only 放行与 cross-site 拒绝两态")
+else:
+    bad("缺少 guard_write 双缺失行为测试——静态接线绿也挡不住实现被掏空")
+
 if fail:
     print("✗ check_security_headers：安全响应头接线未通过")
     sys.exit(1)
