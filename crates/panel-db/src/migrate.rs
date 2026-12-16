@@ -519,10 +519,14 @@ mod tests {
     #[test]
     fn tls_mode_is_created_by_001_and_dropped_by_latest() {
         fn has_column(c: &Connection, table: &str, col: &str) -> bool {
-            let mut stmt = c.prepare(&format!("PRAGMA table_info({table})")).unwrap();
-            let rows = stmt.query_map([], |r| r.get::<_, String>(1)).unwrap();
-            let found = rows.flatten().any(|name| name == col);
-            found
+            // 用 pragma_table_info 表值函数 + 绑定参数：不拼 SQL 字符串（架构门禁
+            // 禁止 format! 拼 prepare），同时表名仍可参数化。
+            let names: Vec<String> = {
+                let mut stmt = c.prepare("SELECT name FROM pragma_table_info(?1)").unwrap();
+                let rows = stmt.query_map([table], |r| r.get::<_, String>(0)).unwrap();
+                rows.flatten().collect()
+            };
+            names.iter().any(|name| name == col)
         }
 
         let before = Connection::open_in_memory().unwrap();
