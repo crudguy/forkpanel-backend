@@ -117,15 +117,20 @@ jobs:
 
       # RustEmbed 的 #[folder="../../web/dist"] 在编译期要求目录存在；
       # CI 只需让二进制能编译，不需要真实前端（SPA 由 release.yml 单独打包）。
+      # ⚠ 占位 HTML 必须带 <html> 开标签（与真实 Vite 产物同形）：security_headers
+      #   逐响应把 nonce 注入 <html data-csp-nonce>，没有它 verify-security-headers.sh
+      #   会拿到无 nonce 的 style-src-elem 'self' 而失败（夹具不真实）。
       - name: 生成占位 web/dist（供 RustEmbed 编译）
         run: |
           mkdir -p web/dist/assets
           if [ ! -f web/dist/index.html ]; then
             cat > web/dist/index.html <<'EOF'
           <!doctype html>
+          <html lang="zh-CN">
           <meta charset="utf-8">
           <title>ForkPanel CI placeholder</title>
           <script type="module" src="/assets/index.ci-placeholder.js"></script>
+          </html>
           EOF
           fi
           if [ ! -f web/dist/assets/index.ci-placeholder.js ]; then
