@@ -88,11 +88,10 @@ fn cross_site_fetch(h: &HeaderMap) -> bool {
 /// 每个 HTML 响应生成的一次性 style nonce（hex，128 bit，取自 CSPRNG）。
 ///
 /// 为什么需要：xterm 5.x 的 DOM renderer 靠 `document.createElement('style')` 动态注入
-/// 光标 / ANSI 颜色 / 字体样式。CSP `style-src 'self'`（无 unsafe-inline）会拒绝这类
-/// 内联样式（实测 style 元素 `sheet === null`），表现为终端「没光标、没颜色」。
-/// 给 style-src 下发一次性 nonce，并把同一个 nonce 注入到 HTML 的 `<html>` 属性上，
-/// 前端读它挂到 xterm 创建的 style 元素，即可在不放宽 `script-src`、不开
-/// `unsafe-inline` 的前提下让终端正常渲染。
+/// 光标 / ANSI 颜色 / 字体样式。`style-src-elem 'self'`（无 nonce、无 unsafe-inline）
+/// 会拒绝这类动态样式（实测 style 元素 `sheet === null`），表现为终端「没光标、没颜色」。
+/// 给 `style-src-elem` 下发一次性 nonce，并把同一个 nonce 注入到 HTML 的 `<html>` 属性上，
+/// 前端读它挂到 xterm 创建的 style 元素，即可让终端正常渲染。
 ///
 /// nonce 逐响应随机：重放旧 nonce 无效；且只出现在本次 HTML + 本次 CSP 头中。
 pub(crate) fn new_style_nonce() -> String {
@@ -104,23 +103,41 @@ pub(crate) fn new_style_nonce() -> String {
 /// 构造带一次性 style nonce 的 CSP 头值。抽成纯函数供守卫直接断言，
 /// 避免「常量写了没人用」的假绿。
 ///
-/// 口径：`script-src 'self'`（**严格**，无 nonce、无 unsafe-inline——不给内联脚本开
-/// 口子，是 CSP 真正的防线）；`style-src 'self' 'unsafe-inline' 'nonce-...'`
-/// 加 `'unsafe-inline'` 是为模板里 17 处 `style="width: 130px"` 这类属性式内联
-/// 样式（CSP 默认拒，`'self'` 只放行外部文件、`nonce` 只对 `<style>` /
-/// `<link rel=style>` 有效，属性 style 两者都管不到）。CSS 注入面远小于
-/// 脚本注入（攻击者只能改外观、改不了行为），用 `unsafe-inline` 把风格
-/// 灵活度放回去，与「script 100% 干净」严格隔离。
-/// `nonce-{nonce}` 保留：xterm 等动态 `<style>` 元素仍走 nonce 通道（
-/// `terminalTheme.xtermDocument` 拦截 createElement('style') 挂 nonce），
-/// 双重覆盖：静态属性走 `unsafe-inline`，动态 `<style>` 走 nonce。
+/// 口径（按浏览器真实语义拆分，互不打架）：
+/// - `script-src 'self'`：**严格**，无 nonce、无 unsafe-inline——不给内联脚本开口子，
+///   是 CSP 真正的 XSS 防线；
+/// - `style-src-elem 'self' 'nonce-{nonce}'`：管 `<style>` / `<link rel=stylesheet>`，
+///   只放行带本次 nonce 的动态 `<style>`（xterm 经 `terminalTheme.xtermDocument` 挂 nonce）；
+/// - `style-src-attr 'unsafe-inline'`：管属性式内联样式（Vue 模板 `style="..."`、
+///   `setAttribute('style', ...)`）。nonce 对 style 属性无效，属性通道只能由单独的
+///   attr 指令放行；CSS 注入面远小于脚本注入（只能改外观、改不了行为）；
+/// - `style-src 'self' 'unsafe-inline'`：给不认 `style-src-elem/attr` 的老浏览器兜底
+///   （这里没有 nonce，所以 `unsafe-inline` 不会被忽略）。
+///
+/// ⚠ 绝不能把 nonce 与 `'unsafe-inline'` 写进**同一条** style-src 指令：按 CSP 规范，
+/// 同一指令内只要出现 nonce/hash，浏览器就忽略 `'unsafe-inline'`——旧版
+/// `style-src 'self' 'unsafe-inline' 'nonce-...'` 正是因此在发行版里把属性样式全拦掉。
 pub(crate) fn csp_header_value(nonce: &str) -> String {
     format!(
         "default-src 'self'; script-src 'self'; \
-         style-src 'self' 'unsafe-inline' 'nonce-{nonce}'; \
+         style-src 'self' 'unsafe-inline'; \
+         style-src-elem 'self' 'nonce-{nonce}'; \
+         style-src-attr 'unsafe-inline'; \
          img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; \
          base-uri 'none'; form-action 'self'",
     )
+}
+
+/// 无 nonce 版本（非 HTML 响应 / 未能注入 nonce 的 HTML）：`style-src-elem` 退回 `'self'`，
+/// 属性样式仍由 `style-src-attr` 放行；绝不下发一个页面里不存在的 nonce。
+pub(crate) fn csp_header_value_without_nonce() -> String {
+    "default-src 'self'; script-src 'self'; \
+     style-src 'self' 'unsafe-inline'; \
+     style-src-elem 'self'; \
+     style-src-attr 'unsafe-inline'; \
+     img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; \
+     base-uri 'none'; form-action 'self'"
+        .to_string()
 }
 
 /// 把 nonce 注入 HTML 的 `<html>` 开标签：`<html` → `<html data-csp-nonce="...">`。
@@ -183,7 +200,8 @@ async fn inject_html_nonce(res: Response) -> (Response, Option<String>) {
 pub struct SelfTls(pub bool);
 
 /// 安全响应头（设计方案 §1.3）。script-src 静态 `self`（不使用 nonce，不给内联脚本开口子）；
-/// style-src 逐响应下发一次性 nonce，仅供 xterm 动态样式使用。
+/// style-src-elem 逐响应下发一次性 nonce（仅供 xterm 动态 `<style>`），
+/// style-src-attr 放行属性式内联样式（模板 `style="..."` / `setAttribute('style')`）。
 pub async fn security_headers(req: Request, next: Next) -> Response {
     // req 马上 move 给 next.run，所有判据必须**先**从它身上取完。
     let peer = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|p| p.0);
@@ -203,8 +221,7 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
     // 用不含 nonce 的同款策略，绝不下发一个页面里不存在的 nonce。
     let csp = match nonce_applied.as_deref() {
         Some(n) => csp_header_value(n),
-        None => "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
-                 connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".to_string(),
+        None => csp_header_value_without_nonce(),
     };
     h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&csp).unwrap());
     // PANEL_HSTS 是用户显式开关（HSTS 在 max-age 内无法撤回），https 是**生效前提**：
@@ -502,25 +519,52 @@ mod tests {
         assert_ne!(a, b, "两次 nonce 必须不同（逐响应随机）");
     }
 
-    /// CSP 头规格锁：style-src 带 nonce + unsafe-inline，script-src 仍静态 self（绝不给内联脚本开口子）。
-    ///
-    /// `unsafe-inline` 只在 style-src 出现——模板里 17 处属性式 `style="..."`
-    /// 与 JS `el.style.X = Y` 走 `unsafe-inline`，与 xterm 动态 `<style>` 的
-    /// nonce 通道叠加；`script-src` 保持最严的 `'self'`（无 nonce、无 unsafe-inline），
-    /// 是 CSP 真正的 XSS 防线。CSS 注入面远小于脚本注入（只能改外观、改不了
-    /// 行为），放宽风格灵活度是合理取舍。
+    /// CSP 头规格锁（浏览器语义版）：`style-src-elem` 只认 nonce（xterm 动态 `<style>`），
+    /// `style-src-attr` 放行属性式内联样式；二者必须拆开——同一条指令里 nonce 与
+    /// `'unsafe-inline'` 并存时浏览器会忽略后者（旧版正是这样把属性样式全拦掉的）。
+    /// `script-src` 保持最严的 `'self'`（无 nonce、无 unsafe-inline）。
     #[test]
-    fn csp_header_carries_nonce_and_unsafe_inline_only_on_style() {
+    fn csp_splits_style_elem_nonce_and_style_attr_unsafe_inline() {
         let csp = csp_header_value("aabbcc");
-        assert!(csp.contains("style-src 'self' 'unsafe-inline' 'nonce-aabbcc'"),
-            "style-src 必须含 'self' + 'unsafe-inline' + nonce");
-        assert!(csp.contains("script-src 'self'"), "script-src 必须保持静态 self");
-        assert!(!csp.contains("script-src 'self' 'nonce-"), "nonce 绝不能进 script-src");
-        // 允许 style-src 出现 unsafe-inline（属性式内联样式通道）；绝不允许进 script-src
-        assert!(!csp.contains("script-src 'self' 'unsafe-inline'"), "script-src 绝不允许 unsafe-inline");
-        // style-src 里的 unsafe-inline 位置：紧跟 'self' 之前或之后
-        assert!(csp.contains("'unsafe-inline'"), "style-src 必须保留 unsafe-inline 通道");
+        assert_eq!(
+            csp,
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+             style-src-elem 'self' 'nonce-aabbcc'; style-src-attr 'unsafe-inline'; \
+             img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; \
+             base-uri 'none'; form-action 'self'"
+        );
+        let directives: Vec<&str> = csp.split(';').map(str::trim).collect();
+        let dir = |name: &str| -> &str {
+            directives
+                .iter()
+                .copied()
+                .find(|d| d.split_whitespace().next() == Some(name))
+                .unwrap_or_else(|| panic!("CSP 缺 {name} 指令: {csp}"))
+        };
+        // nonce 与 unsafe-inline 绝不能同处一条 style 指令（浏览器会忽略 unsafe-inline）
+        let legacy = dir("style-src");
+        assert!(
+            legacy.contains("'self'") && legacy.contains("'unsafe-inline'"),
+            "老浏览器回退的 style-src 必须放行属性样式：{legacy}"
+        );
+        assert!(!legacy.contains("nonce-"), "回退 style-src 不得带 nonce，否则 unsafe-inline 失效：{legacy}");
+        let elem = dir("style-src-elem");
+        assert!(elem.contains("'nonce-aabbcc'"), "style-src-elem 必须携带本次 nonce：{elem}");
+        assert!(!elem.contains("'unsafe-inline'"), "style-src-elem 绝不能同时写 unsafe-inline：{elem}");
+        let attr = dir("style-src-attr");
+        assert!(attr.contains("'unsafe-inline'"), "style-src-attr 必须放行属性式内联样式：{attr}");
+        // script-src 严格：无 nonce、无 unsafe-inline
+        let script = dir("script-src");
+        assert_eq!(script, "script-src 'self'", "script-src 必须保持静态 self");
         assert!(csp.contains("default-src 'self'"), "默认策略不能被放宽");
+
+        // 无 nonce 版本：不得出现 nonce-，其余 shape 一致（非 HTML / 注入失败的 HTML 用）
+        let plain = csp_header_value_without_nonce();
+        assert!(!plain.contains("nonce-"), "无 nonce 响应绝不能带 nonce-：{plain}");
+        assert!(plain.contains("style-src 'self' 'unsafe-inline';"));
+        assert!(plain.contains("style-src-elem 'self';"));
+        assert!(plain.contains("style-src-attr 'unsafe-inline'"));
+        assert!(plain.contains("script-src 'self'"));
     }
 
     /// HTML 注入规格锁：只改第一个 <html>，属性格式精确，缺 <html> 时返回 None。
@@ -726,8 +770,12 @@ mod tests {
 
         let csp = res.headers().get(header::CONTENT_SECURITY_POLICY)
             .and_then(|v| v.to_str().ok()).unwrap().to_string();
-        assert!(csp.contains("style-src 'self' 'unsafe-inline' 'nonce-"),
-            "HTML 响应的 CSP 必须带 nonce 与 unsafe-inline：{csp}");
+        assert!(csp.contains("style-src-elem 'self' 'nonce-"),
+            "HTML 响应的 CSP 必须在 style-src-elem 携带本次 nonce：{csp}");
+        assert!(!csp.contains("'unsafe-inline' 'nonce-"),
+            "同指令内 nonce + unsafe-inline 会让浏览器忽略 unsafe-inline：{csp}");
+        assert!(csp.contains("style-src-attr 'unsafe-inline'"),
+            "属性式内联样式必须由 style-src-attr 放行：{csp}");
         // 从 CSP 头抠出 nonce
         let nonce = csp.split("nonce-").nth(1).and_then(|s| s.split('\'').next()).unwrap();
         assert_eq!(nonce.len(), 32);
@@ -766,7 +814,10 @@ mod tests {
         let csp = res.headers().get(header::CONTENT_SECURITY_POLICY)
             .and_then(|v| v.to_str().ok()).unwrap();
         assert!(!csp.contains("nonce-"), "非 HTML 响应不该下发无用 nonce：{csp}");
-        assert!(csp.contains("style-src 'self'"));
+        assert!(csp.contains("style-src 'self' 'unsafe-inline';"));
+        assert!(csp.contains("style-src-elem 'self';"));
+        assert!(csp.contains("style-src-attr 'unsafe-inline'"));
+        assert!(csp.contains("script-src 'self'"));
         assert_eq!(res.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
         let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
         assert_eq!(&body[..], b"{\"data\":1}", "JSON body 不能被改写");

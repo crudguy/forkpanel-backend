@@ -112,10 +112,30 @@ for needle, desc in [
         ok(f"含 {desc}")
     else:
         bad(f"安全头实现缺 {desc}（{needle}）")
-if "CSP 使用 nonce" in mid or "nonce 在渲染" in mid:
-    bad("middleware.rs 仍有「nonce」不实注释（实现是静态 script-src 'self' + style-src nonce/unsafe-inline）")
+mid_prod = mid_code.split("#[cfg(test)]", 1)[0]
+for needle, desc in [
+    ("style-src 'self' 'unsafe-inline';", "回退 style-src（不带 nonce，老浏览器兜底）"),
+    ("style-src-elem 'self' 'nonce-{nonce}'", "style-src-elem 只认本次 nonce（xterm 动态 <style>）"),
+    ("style-src-attr 'unsafe-inline'", "style-src-attr 放行属性式内联样式"),
+    ("csp_header_value_without_nonce", "非 HTML 响应的无 nonce 同款策略"),
+]:
+    if needle in mid_prod:
+        ok(f"含 {desc}")
+    else:
+        bad(f"CSP 缺 {desc}（{needle}）")
+# 负向：同指令内 nonce 与 unsafe-inline 并存会让浏览器忽略 unsafe-inline（旧版 bug）
+if re.search(r"style-src-elem[^;]*'unsafe-inline'", mid_prod) or re.search(r"style-src-attr[^;]*nonce-", mid_prod):
+    bad("style-src-elem 混入 unsafe-inline 或 style-src-attr 混入 nonce（职责混写）")
 else:
-    ok("CSP 注释与实现一致（script-src 严格 'self'；style-src 带 nonce + unsafe-inline 供属性式内联样式）")
+    ok("style-src-elem 与 style-src-attr 职责不混（nonce / unsafe-inline 分属不同指令）")
+if re.search(r"(?:^|[;\s])style-src(?!-)(?:\s+'[^']*')*'nonce-", mid_prod):
+    bad("回退 style-src 带了 nonce（同指令内 unsafe-inline 会被忽略，属性样式重新被拦）")
+else:
+    ok("回退 style-src 不带 nonce（老浏览器回退的 unsafe-inline 真实生效）")
+if "CSP 使用 nonce" in mid or "nonce 在渲染" in mid:
+    bad("middleware.rs 仍有「nonce」不实注释（实现是静态 script-src 'self' + style-src-elem nonce / style-src-attr unsafe-inline）")
+else:
+    ok("CSP 注释与实现一致（script-src 严格 'self'；style-src-elem 走 nonce，style-src-attr 走 unsafe-inline）")
 
 print("== [4] Secure/HSTS 共用 HTTPS 判定，转发头只信回环 peer ==")
 for needle, desc in [

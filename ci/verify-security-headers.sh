@@ -98,6 +98,50 @@ for p in "${PATHS[@]}"; do
   [ "$missing" -eq 0 ] && ok "$p 五类安全头齐全且各一次"
 done
 
+# ── CSP 样式指令拆分真机断言 ──
+# 浏览器语义：同一条 style 指令里 nonce 与 unsafe-inline 并存时后者被忽略。
+# 故拆成 style-src-elem（只认 nonce，供 xterm 动态 <style>）+ style-src-attr
+# （unsafe-inline，放行模板 style="..." / setAttribute('style')），另留不带
+# nonce 的 style-src 给老浏览器回退。要求单次响应内「头 ↔ HTML nonce」一致。
+csp_directive() { # $1=完整 CSP 头行, $2=指令名；输出该指令的源列表
+  printf '%s\n' "$1" | tr ';' '\n' | sed -n "s/^[[:space:]]*${2}[[:space:]]*\(.*\)$/\1/p" | head -1
+}
+html_resp="$(curl -sS -D - "$BASE/" 2>/dev/null | tr -d '\r')"
+html_csp="$(printf '%s\n' "$html_resp" | grep -i -m1 '^content-security-policy:')"
+html_body="$(printf '%s\n' "$html_resp" | sed '1,/^$/d')"
+html_script="$(csp_directive "$html_csp" script-src)"
+case "$html_script" in
+  "'self'") ok "HTML 响应 script-src 保持严格 'self'（无 nonce / unsafe-inline）" ;;
+  *) bad "HTML 响应 script-src 被放宽或缺失：$html_script" ;;
+esac
+html_legacy_style="$(csp_directive "$html_csp" style-src)"
+case "$html_legacy_style" in
+  "'self' 'unsafe-inline'") ok "回退 style-src 为 'self' 'unsafe-inline'（不带 nonce）" ;;
+  *"nonce-"*) bad "回退 style-src 带了 nonce（unsafe-inline 会被浏览器忽略）：$html_legacy_style" ;;
+  *) bad "回退 style-src 缺失或写法漂移：$html_legacy_style" ;;
+esac
+html_elem="$(csp_directive "$html_csp" style-src-elem)"
+html_nonce="$(printf '%s\n' "$html_elem" | sed -n "s/^'self' 'nonce-\([0-9a-f]\{32\}\)'$/\1/p")"
+if [ -n "$html_nonce" ]; then
+  ok "style-src-elem 为 'self' 'nonce-<32hex>'（只认 nonce）"
+  case "$html_body" in
+    *"data-csp-nonce=\"$html_nonce\""*) ok "HTML <html data-csp-nonce> 与 CSP 头 nonce 一致" ;;
+    *) bad "HTML 的 data-csp-nonce 与 CSP 头不一致（nonce=$html_nonce）" ;;
+  esac
+else
+  bad "style-src-elem 缺 'self' 'nonce-<32hex>'：$html_elem"
+fi
+html_attr="$(csp_directive "$html_csp" style-src-attr)"
+case "$html_attr" in
+  "'unsafe-inline'") ok "style-src-attr 为 'unsafe-inline'（放行属性式内联样式）" ;;
+  *) bad "style-src-attr 缺失或写法漂移：$html_attr" ;;
+esac
+api_csp="$(curl -sS -D - -o /dev/null "$BASE/api/v1/version" 2>/dev/null | tr -d '\r' | grep -i -m1 '^content-security-policy:')"
+case "$api_csp" in
+  *"nonce-"*) bad "非 HTML/API 响应下发了无用 nonce：$api_csp" ;;
+  *) ok "非 HTML/API 响应不含 nonce" ;;
+esac
+
 # HSTS / Secure Cookie 必须感知真实连接：PANEL_HSTS=1 已打开显式开关，
 # 但明文回环请求不能下发 HSTS；只有回环 peer 转发 X-Forwarded-Proto: https
 # 才算是 HTTPS。公网 peer 自填该头由单测守住（本机无法从公网 peer 打回环监听）。
