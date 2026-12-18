@@ -24,16 +24,18 @@
 //! 只接受 `table` / `json` 两个字面量，Go 模板形态会被拒——与 network/volume
 //! 的命令形态不同，勿照抄，故走 JSON 解析）。
 //! `create` 的宿主机任意代码执行风险由 `validate_create` 强制拦截：禁 `--privileged`、
-//! 禁挂载 `/` `/etc` `/proc` `/sys` `/var/run/docker.sock`，且路由层需二次确认词
+//! 禁挂载 `/` `/etc` `/proc` `/sys` `/var/run/docker.sock` 及 `/run/docker.sock`
+//! （`/var/run` 在 systemd 上是 `/run` 软链，两种写法都拦），且路由层需二次确认词
 //! 「创建容器」。
 //! **已开放**的 compose 生命周期写操作：`up` / `stop` / `restart` / `down`
 //! （`down` **永不传 `-v`**，见 [`ComposeAction::Down`]）；面板编排（stack 定义）
 //! 见 [`crate::linux::compose_stack`]。
 //! **已提供**：删除镜像（`docker rmi`，**不带 `-f`**；被容器引用时由守护进程拒绝，
 //! 需先删除相关容器——不替用户"强删"）。
-//! **未提供**（刻意，非遗漏）：`docker exec`；
+//! **已提供**：进入容器 `docker exec -i -t`（WS 端点 `exec_ws`，shell 由 provider 探测）。
+//! **未提供**（刻意，非遗漏）：
 //! 卷的创建/删除（**只读列举已开放**；删除卷=数据丢失，且卷数据不可重建）；
-//! compose **项目级日志**（`docker compose logs` 未接，请用 CLI）；
+//! compose **项目级日志**（`docker compose logs` 未接，容器级日志已开放，请用 CLI）；
 //! `docker compose` 的 `pull` / `build` / `scale` 等其余子命令。
 //! 网络侧刻意**只读列举**：创建/删除网络、容器接入/断开网络等写操作未实现
 //! （改网络连通性影响面大，交由 `docker` CLI 手动执行）。
@@ -158,7 +160,7 @@ impl LinuxContainers {
             return Err(PanelError::Validation { field: "image", reason: "镜像名不能为空".into() });
         }
         if !image_is_safe(&req.image) {
-            return Err(PanelError::Validation { field: "image", reason: "镜像名含非法字符（空白或 shell 元字符）".into() });
+            return Err(PanelError::Validation { field: "image", reason: "镜像名非法（不得以 - 开头，且不得含空白或 shell 元字符）".into() });
         }
         for v in &req.volumes {
             if let Some(s) = sensitive_host_mount(v) {
@@ -252,6 +254,7 @@ impl ContainerProvider for LinuxContainers {
             CmdOpt { timeout: LIST_TIMEOUT, ..Default::default() },
         ).await?;
         LinuxContainers::check(&out, "docker ps")?;
+        warn_truncated(&out, "docker ps");
         Ok(parse_ps(&out.stdout))
     }
 
@@ -263,6 +266,7 @@ impl ContainerProvider for LinuxContainers {
             CmdOpt { timeout: LIST_TIMEOUT, ..Default::default() },
         ).await?;
         LinuxContainers::check(&out, "docker images")?;
+        warn_truncated(&out, "docker images");
         Ok(parse_images(&out.stdout))
     }
 
@@ -408,7 +412,7 @@ impl ContainerProvider for LinuxContainers {
         if !image_is_safe(image) {
             return Err(PanelError::Validation {
                 field: "image",
-                reason: "镜像引用含非法字符（仅允许字母数字与 . _ : / -，不得含空白或 shell 元字符）".into(),
+                reason: "镜像引用非法（不得以 - 开头；仅允许字母数字与 . _ : / -，不得含空白或 shell 元字符）".into(),
             });
         }
         let out = crate::cmd::run(
@@ -447,7 +451,7 @@ impl ContainerProvider for LinuxContainers {
         if !image_is_safe(image) {
             return Err(PanelError::Validation {
                 field: "image",
-                reason: "镜像引用含非法字符（仅允许字母数字与 . _ : / -，不得含空白或 shell 元字符）".into(),
+                reason: "镜像引用非法（不得以 - 开头；仅允许字母数字与 . _ : / -，不得含空白或 shell 元字符）".into(),
             });
         }
         let out = crate::cmd::run(
@@ -533,7 +537,24 @@ impl ContainerProvider for LinuxContainers {
             CmdOpt { timeout: Duration::from_secs(20), ..Default::default() },
         ).await?;
         LinuxContainers::check(&out, "docker logs")?;
-        Ok(parse_logs(&out.stdout, opts.timestamps))
+        // ⭐ `cmd::run` 把 stdout/stderr **分别** piped 收集：docker logs 把容器 stdout
+        // 写到进程 stdout、stderr 写到进程 stderr。旧实现只传 out.stdout，容器写往
+        // stderr 的日志（错误栈、panic 大多在此）全部丢失。合并两流；带 --timestamps
+        // 时按 ts 排序恢复时序（两流各自缓冲，直接拼接会打乱先后）。
+        let merged = merge_log_streams(&out.stdout, &out.stderr);
+        let mut lines = parse_logs(&merged, opts.timestamps);
+        // 输出触到 cmd 的 1MB 上限时，末尾追加一条显式提示行——绝不静默截断，
+        // 否则用户会把"日志只有这些"误当成"程序没打更多日志"。
+        if out.truncated {
+            lines.push(ContainerLogLine {
+                ts: None,
+                text: "⚠ 日志输出超过上限已被截断，仅显示最近部分；完整日志请用 docker logs 查看。".into(),
+            });
+        }
+        if opts.timestamps {
+            lines.sort_by(|a, b| a.ts.cmp(&b.ts));
+        }
+        Ok(lines)
     }
 
     async fn stats_all(&self) -> Result<Vec<ContainerStatsLine>> {
@@ -558,6 +579,7 @@ impl ContainerProvider for LinuxContainers {
         )
         .await?;
         LinuxContainers::check(&out, "docker stats")?;
+        warn_truncated(&out, "docker stats");
         Ok(parse_stats(&out.stdout))
     }
 
@@ -583,6 +605,7 @@ impl ContainerProvider for LinuxContainers {
         )
         .await?;
         LinuxContainers::check(&out, "docker network ls")?;
+        warn_truncated(&out, "docker network ls");
         Ok(parse_networks(&out.stdout))
     }
 
@@ -608,6 +631,7 @@ impl ContainerProvider for LinuxContainers {
         )
         .await?;
         LinuxContainers::check(&out, "docker volume ls")?;
+        warn_truncated(&out, "docker volume ls");
         Ok(parse_volumes(&out.stdout))
     }
 
@@ -636,6 +660,7 @@ impl ContainerProvider for LinuxContainers {
         )
         .await?;
         LinuxContainers::check(&out, "docker compose ls")?;
+        warn_truncated(&out, "docker compose ls");
         parse_compose_projects(&out.stdout)
     }
 
@@ -809,7 +834,34 @@ fn compose_probe_verdict(code: Option<i32>) -> Option<&'static str> {
     }
 }
 
-/// 解析 `docker logs` 输出（不带 --follow）：每行一条，stdout/stderr 已合并。
+/// 列举类命令输出触到 `cmd::run` 上限时记一条服务端警告。列举结果本身是 Vec，
+/// 无法像 logs 那样在返回里追加提示行，故至少让运维在日志里看见"数据可能不全"。
+fn warn_truncated(out: &crate::cmd::CmdOutput, what: &str) {
+    if out.truncated {
+        tracing::warn!(target: "panel.containers", cmd = what, "输出超过上限被截断，列表可能不完整");
+    }
+}
+
+/// 合并 `docker logs` 的两路输出为单一文本流。cmd::run 分别收集 stdout/stderr，
+/// 容器 stderr（错误栈等）不能被丢弃。仅在两流都不为空且 stdout 未以换行收尾时补一个
+/// 换行，避免把两行粘成一行；stderr 为空时不引入多余空行。
+fn merge_log_streams(stdout: &str, stderr: &str) -> String {
+    if stderr.is_empty() {
+        return stdout.to_string();
+    }
+    if stdout.is_empty() {
+        return stderr.to_string();
+    }
+    let mut merged = String::with_capacity(stdout.len() + stderr.len() + 1);
+    merged.push_str(stdout);
+    if !stdout.ends_with('\n') {
+        merged.push('\n');
+    }
+    merged.push_str(stderr);
+    merged
+}
+
+/// 解析 `docker logs` 合并输出（不带 --follow）：每行一条。
 /// 带 `--timestamps` 时每行前缀为 RFC3339 时间戳 + 空格，拆出作为 `ts`；
 /// 不带则为纯日志文本（`ts` 为 None）。
 fn parse_logs(stdout: &str, with_ts: bool) -> Vec<ContainerLogLine> {
@@ -941,9 +993,15 @@ fn parse_compose_projects(stdout: &str) -> Result<Vec<ContainerComposeProjectLin
 
 /// 镜像名不得含空白或 shell 元字符：docker 把 image 当单参数，
 /// 含空白会分裂 argv、含元字符可能被 shell 误解析（虽本项目走 argv 直传，仍守底线）。
+///
+/// ⭐ 首字符亦不得为 `-`：image 作为**独立 argv 元素**压到 `docker create/pull/rmi`
+/// 的位置参数位，pflag 会把 `--privileged` / `-f` 之类当**选项**解析（参数注入，
+/// 与 shell 注入同源）。若只禁元字符，`image="--privileged", cmd=["alpine"]` 会拼成
+/// `docker create --name x --privileged alpine`，绕过 `privileged==false` 校验提权。
+/// 与 `is_valid_container_ref`「不得以 - 开头」同一口径。
 pub(crate) fn image_is_safe(img: &str) -> bool {
-    if img.is_empty() {
-        return false; // 空镜像名本身即非法
+    if img.is_empty() || img.starts_with('-') {
+        return false; // 空镜像名或 CLI 选项注入均非法
     }
     !img.chars().any(|c| c.is_whitespace() || ";&|$`\\'\"<>(){}".contains(c))
 }
@@ -966,7 +1024,14 @@ pub(crate) fn sensitive_host_mount(spec: &str) -> Option<&'static str> {
     if parts.nth(1).map(str::trim) == Some("ro") && RO_MOUNT_OK.contains(&src) {
         return None;
     }
-    const SENSITIVE: &[&str] = &["/", "/etc", "/var/run/docker.sock", "/proc", "/sys", "/var/run"];
+    // ⭐⭐ Debian/systemd 上 `/var/run` 是 `/run` 的软链，docker socket 真实路径是
+    // `/run/docker.sock`。只挡 `/var/run/docker.sock` 可被 `/run/docker.sock` 绕过
+    // （挂进容器＝宿主 root）。两组路径都列；`/run/docker.sock` 必须排在 `/run` 之前，
+    // 否则长前缀先命中会返回不够精确的匹配项。
+    const SENSITIVE: &[&str] = &[
+        "/", "/etc", "/var/run/docker.sock", "/run/docker.sock",
+        "/proc", "/sys", "/var/run", "/run",
+    ];
     for s in SENSITIVE {
         if src == *s || src.starts_with(&format!("{s}/")) {
             return Some(s);
@@ -1455,6 +1520,18 @@ mod tests {
         assert!(!image_is_safe(""));          // 空
     }
 
+    /// ⭐ 负向对照：首字符 `-` 会作为独立 argv 元素被 pflag 当选项解析，
+    /// 绕过 create 的 `privileged==false` 校验（提权）。这些载荷必须全部被拒。
+    #[test]
+    fn image_is_safe_rejects_leading_dash_option_injection() {
+        for evil in ["--privileged", "-f", "--force", "-v", "--network=host", "--entrypoint=/bin/sh"] {
+            assert!(!image_is_safe(evil), "CLI 选项注入载荷必须被拒: {evil}");
+        }
+        // 正常镜像名中间的 `-` 仍须放行（防止过度收紧误杀合法 tag）
+        assert!(image_is_safe("nginx:1.27-alpine"));
+        assert!(image_is_safe("my-registry/my-image:v2"));
+    }
+
     #[test]
     fn image_is_safe_allows_normal_refs() {
         assert!(image_is_safe("nginx:1.27-alpine"));
@@ -1712,6 +1789,21 @@ mod tests {
         assert_eq!(sensitive_host_mount("/var/run:/x"), Some("/var/run"));
     }
 
+    /// ⭐⭐ 负向对照（真机 `/var/run -> /run` 软链）：modern systemd 上 socket 真实路径
+    /// 是 `/run/docker.sock`。旧名单只有 `/var/run/...`，这条挂载可绕过＝宿主 root。
+    #[test]
+    fn sensitive_host_mount_blocks_run_symlink_docker_sock() {
+        assert_eq!(
+            sensitive_host_mount("/run/docker.sock:/var/run/docker.sock"),
+            Some("/run/docker.sock")
+        );
+        // 整个 /run 目录（systemd runtime，含各类 socket）同样拒
+        assert_eq!(sensitive_host_mount("/run:/x"), Some("/run"));
+        assert_eq!(sensitive_host_mount("/run/docker.sock:/x:ro"), Some("/run/docker.sock"));
+        // 非敏感的 /run 子路径仍按原逻辑放行（不误杀普通数据卷）
+        assert!(sensitive_host_mount("/srv/data:/data").is_none());
+    }
+
     #[test]
     fn sensitive_host_mount_allows_named_volume_and_data() {
         assert!(sensitive_host_mount("myvol:/data").is_none());          // 具名卷
@@ -1813,6 +1905,21 @@ mod tests {
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].ts, None);
         assert_eq!(v[0].text, "2026-10-20T08:00:00Z-no-space");
+    }
+
+    /// ⭐ 负向对照：容器 stderr（panic/错误栈）走进程 stderr，旧实现只取 stdout 丢弃。
+    #[test]
+    fn merge_log_streams_keeps_stderr_and_avoids_line_glue() {
+        // 两流都非空、stdout 未以换行收尾 → 补一个换行再拼 stderr
+        assert_eq!(merge_log_streams("line1", "err1\nerr2"), "line1\nerr1\nerr2");
+        // stdout 已以换行收尾 → 不重复补
+        assert_eq!(merge_log_streams("line1\n", "err1"), "line1\nerr1");
+        // 单侧为空 → 原样返回，不引入空行
+        assert_eq!(merge_log_streams("only-out", ""), "only-out");
+        assert_eq!(merge_log_streams("", "only-err"), "only-err");
+        // 合并后能被 parse_logs 正确拆成 3 行（含 stderr 那一行）
+        let merged = merge_log_streams("out1", "err1\nerr2");
+        assert_eq!(parse_logs(&merged, false).len(), 3);
     }
 
     #[test]

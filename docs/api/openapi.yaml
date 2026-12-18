@@ -4270,11 +4270,21 @@ paths:
         目标用户取**面板进程的 effective uid**（不是登录用户）——docker socket 权限取决于
         面板进程身份，加错人对管理容器毫无帮助。
         高危：docker 组等同 root 级权限（可借 docker 提权到宿主 root）。
-        需 container.manage 权限 + 前端二次确认词；完成后需重启面板使新组生效。
+        需 container.manage 权限 + **后端强制**确认词「加入 docker 组」（前端确认不构成边界）；
+        完成后需重启面板使新组生效。
       security: [cookieAuth, csrfHeader]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm_token]
+              properties:
+                confirm_token: { type: string, description: 必须为「加入 docker 组」 }
       responses:
         '200': { description: ok，返回 user 与命令输出 }
-        '400': { description: 守护进程已可达，无需加组 }
+        '400': { description: 确认词不正确，或守护进程已可达无需加组 }
         '30000': { description: usermod 执行失败（如面板非 root 运行） }
   /api/v1/containers/{id}/start:
     post:

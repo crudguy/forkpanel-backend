@@ -109,7 +109,7 @@ fn validate_stack_services(services: &[ComposeStackService]) -> Result<()> {
         if !image_is_safe(&s.image) {
             return Err(PanelError::Validation {
                 field: "services",
-                reason: "镜像名含非法字符（空白或 shell 元字符）".into(),
+                reason: "镜像名非法（不得以 - 开头，且不得含空白或 shell 元字符）".into(),
             });
         }
 

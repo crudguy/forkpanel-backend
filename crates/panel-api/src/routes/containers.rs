@@ -41,8 +41,11 @@
 //! - **暂未实现**（非安全刻意排除，后续可补）：
 //!   网络的创建/删除与容器接入/断开（**只读列举已开放**）、卷的创建/删除
 //!   （**只读列举已开放**；删除卷=数据丢失，且卷数据不可重建）、compose 的
-//!   up/down/restart/logs 等生命周期写操作（**只读列举已开放**，影响面大，
-//!   交由 `docker compose` CLI 手动执行）、stack。
+//!   **项目级日志**（容器级日志已开放；项目级聚合日志交由 `docker compose logs`）。
+//! - **编排 stack（已实现）**：`GET /containers/stacks` + `GET|PUT /containers/stacks/{project}`
+//!   + `POST /containers/stacks/import-preview`。结构化表单生成 compose.yaml，
+//!   不做自由 YAML（字段由类型白名单限定）；compose 生命周期 up/down/restart 见上文，
+//!   均已提供，不再需要 CLI 手动执行。
 //!
 //! ## 参数安全
 //! 容器 ID/名称直接进 `docker` 的 argv，因此经 `rules::is_valid_container_ref`
@@ -139,7 +142,12 @@ pub async fn list(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<Json<
             Ok(m)
         })
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|e| {
+            // 备注是辅助信息：DB 故障不该拖垮整个容器列表（docker 数据仍可用），
+            // 但也不静默吞掉——记一条 warn，运维能发现备注联查坏了。
+            eprintln!("[warn] containers.list: 备注联查失败，本页备注降级为空: {e}");
+            std::collections::HashMap::new()
+        });
     let mut arr = serde_json::to_value(&items).map_err(|e| {
         ApiError::new(60000, StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
     })?;
@@ -810,6 +818,7 @@ pub async fn stack_list(
     Auth(s): Auth,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::CONTAINER_VIEW)?;
+    crate::ratelimit::check_read(&state, &s.username, "container.stack_list")?;
     let items = state.os.containers().compose_stacks().await?;
     Ok(ok(items))
 }
@@ -821,6 +830,7 @@ pub async fn stack_get(
     AxPath(project): AxPath<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::CONTAINER_VIEW)?;
+    crate::ratelimit::check_read(&state, &s.username, "container.stack_get")?;
     let st = state.os.containers().compose_stack_get(&project).await?;
     Ok(ok(st))
 }
@@ -835,6 +845,7 @@ pub async fn stack_save(
     PanelJson(req): PanelJson<StackSaveReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::CONTAINER_MANAGE)?;
+    crate::ratelimit::check_heavy(&state, &s.username, "container.stack_save")?;
 
     let existed = state.os.containers().compose_stack_get(&project).await.is_ok();
 
@@ -856,6 +867,8 @@ pub async fn stack_import_preview(
     PanelJson(req): PanelJson<StackImportPreviewReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::CONTAINER_MANAGE)?;
+    // 导入预览会解析 256KB YAML + 递归展开锚点，是可被反复调用的重活，走 heavy 档。
+    crate::ratelimit::check_heavy(&state, &s.username, "container.stack_import_preview")?;
     let preview = state
         .os
         .containers()
@@ -886,6 +899,20 @@ pub struct InstallReq {
 
 /// 二次确认词：手输才有效，防止误触一键安装宿主级服务。
 const INSTALL_CONFIRM: &str = "安装 Docker";
+
+/// 加入 docker 组请求。docker 组等同 root，**后端强制**校验确认词，
+/// 不接受空 `{}`（旧实现前端拦、API 裸调可绕过）。
+#[derive(Debug, Deserialize)]
+pub struct JoinDockerGroupReq {
+    pub confirm_token: Option<String>,
+}
+
+/// 加入 docker 组的确认词（逐字、大小写敏感）。
+const JOIN_CONFIRM: &str = "加入 docker 组";
+
+fn is_join_confirm(token: Option<&str>) -> bool {
+    token == Some(JOIN_CONFIRM)
+}
 
 /// 一键安装 Docker（仅当二进制缺失时可用）。
 ///
@@ -946,13 +973,18 @@ pub async fn install(
 /// 加错人对管理容器毫无帮助（之前前端提示 `usermod -aG docker <登录用户>` 就是误导）。
 ///
 /// 高危：docker 组等同 root 级权限（可借 docker 提权到宿主 root）。
-/// 权限（CONTAINER_MANAGE）+ 前端二次确认词「加入 docker 组」双重门禁。
+/// 权限（CONTAINER_MANAGE）+ **后端强制**二次确认词「加入 docker 组」双重门禁——
+/// 与 `install` 同口径：前端确认只是引导，真正门禁必须在后端，否则直接调 API 可绕过。
 /// 完成后需重启面板使新组生效（前端再调 `services/panel/restart`）。
 pub async fn join_docker_group(
     State(state): State<Shared>,
     Auth(s): Auth,
+    PanelJson(req): PanelJson<JoinDockerGroupReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::CONTAINER_MANAGE)?;
+    if !is_join_confirm(req.confirm_token.as_deref()) {
+        return Err(ApiError::bad_request("confirm_token", "需手输确认词「加入 docker 组」"));
+    }
     // 已可达则无需操作（加了也白加）
     if state.os.containers().unavailable_reason().is_none() {
         return Err(ApiError::bad_request("docker", "Docker 守护进程已可达，无需加入 docker 组"));
@@ -1027,6 +1059,13 @@ mod tests {
         assert!(!is_install_confirm(Some("安装docker"))); // 大小写敏感
         assert!(!is_install_confirm(None));
     }
+    #[test]
+    fn join_docker_group_confirm_requires_exact_word() {
+        assert!(is_join_confirm(Some("加入 docker 组")));
+        assert!(!is_join_confirm(Some("加入docker组")));   // 空格敏感
+        assert!(!is_join_confirm(Some("加入 docker 组 "))); // 不 trim
+        assert!(!is_join_confirm(None));                    // 空 {} 必须被拒（旧漏洞）
+    }
 
     fn sess(permissions: &[&str]) -> crate::auth::Session {
         crate::auth::Session {
@@ -1078,6 +1117,20 @@ mod tests {
         assert!(body.contains("state.read_only"), "只读模式必须拒绝（容器内可改写宿主挂载目录）");
         assert!(body.contains("origin_ok"), "WS 升级无法带 CSRF 头，必须做同源校验");
         assert!(body.contains("is_valid_container_ref"), "容器引用必须过白名单（id 直接进 docker argv）");
+    }
+
+    /// ⭐ 接线守卫：join_docker_group 是 root 级高危操作（docker 组≈宿主 root），
+    /// 后端必须**强制**确认词。删掉 handler 里那行校验不会让任何行为测试变红
+    /// （功能照常），只能源码级断言——与 exec_gate / ratelimit 守卫同纪律。
+    #[test]
+    fn join_docker_group_enforces_confirm_in_handler() {
+        let src = crate::test_support::production_source(include_str!("containers.rs"));
+        let start = src.find("pub async fn join_docker_group(").expect("join_docker_group 必须存在");
+        let end = src[start..].find("\n}\n").map(|i| start + i).expect("函数体必须闭合");
+        let body = &src[start..end];
+        assert!(body.contains("PanelJson(req)"), "handler 必须接收请求体（旧实现空请求体可绕过）");
+        assert!(body.contains("is_join_confirm"), "handler 必须调用确认词校验，前端确认不是安全边界");
+        assert!(body.contains("confirm_token"), "错误信息必须指向 confirm_token 字段");
     }
 
     #[test]

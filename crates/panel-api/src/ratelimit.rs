@@ -235,7 +235,7 @@ mod tests {
     /// 教训的同类：只能源码级断言。写法参照 auth.rs 的 LoginGuard 接线守卫。
     #[test]
     fn heavy_handlers_are_actually_wired() {
-        let cases: [(&str, &str, &str); 27] = [
+        let cases: [(&str, &str, &str); 29] = [
             (include_str!("routes/services/packages.rs"), "pkg.install", "services::install"),
             (include_str!("routes/services/packages.rs"), "pkg.upgrade", "services::package_upgrade"),
             (include_str!("routes/services/packages.rs"), "pkg.remove", "services::package_remove"),
@@ -266,6 +266,9 @@ mod tests {
             (include_str!("routes/sites/conf.rs"), "site.conf_rollback", "sites::conf_rollback"),
             // 2026-11-06 F-02②：LLM 测试连接单次最长 8s 外发，曾实测 8 秒 40 次无 429。
             (include_str!("routes/settings.rs"), "settings.llm_test", "settings::test_llm"),
+            // 2026-12-18 容器审查：编排保存写盘、导入预览解析 256KB YAML+递归锚点，都是重活。
+            (include_str!("routes/containers.rs"), "container.stack_save", "containers::stack_save"),
+            (include_str!("routes/containers.rs"), "container.stack_import_preview", "containers::stack_import_preview"),
         ];
         // 清单只能证明「被点名的 action 还在」，证明不了「新加的写 handler 有没有接线」。
         // 对高风险文件额外按文件钉住数量：删一行 / 新增一个没接线的 handler 都会红。
@@ -306,7 +309,7 @@ mod tests {
             assert!(n > 0, "{who} 未扫到任何限流接线（扫描失效，绝不能算通过）");
             n
         }).sum();
-        assert_eq!(total, 28, "全仓 check_heavy 接线总数 = {total}，期望 28；\
+        assert_eq!(total, 30, "全仓 check_heavy 接线总数 = {total}，期望 30；\
             删掉任一接线或新增未接线的重活 handler 都必须显式更新本断言");
         for (src, action, who) in cases {
             // 生产段：剔注释行 + 剥离测试块（测试里出现同形 needle 会假绿，
@@ -338,7 +341,7 @@ mod tests {
     /// **没有任何行为测试会变红**（少一层保护，功能照常），只能源码级断言。
     #[test]
     fn read_handlers_are_actually_wired() {
-        let cases: [(&str, &str, &str); 13] = [
+        let cases: [(&str, &str, &str); 15] = [
             (include_str!("routes/databases.rs"), "db.rows", "databases::rows"),
             (include_str!("routes/databases.rs"), "db.export", "databases::export_csv"),
             (include_str!("routes/services/mod.rs"), "service.journal", "services::journal"),
@@ -352,6 +355,9 @@ mod tests {
             (include_str!("routes/containers.rs"), "container.networks", "containers::networks"),
             (include_str!("routes/containers.rs"), "container.volumes", "containers::volumes"),
             (include_str!("routes/containers.rs"), "container.compose_projects", "containers::compose_projects"),
+            // 2026-12-18 容器审查：编排 list/get 读盘点，走只读档（比 heavy 宽松）。
+            (include_str!("routes/containers.rs"), "container.stack_list", "containers::stack_list"),
+            (include_str!("routes/containers.rs"), "container.stack_get", "containers::stack_get"),
         ];
         for (src, action, who) in cases {
             // 生产段：剔注释行 + 剥离测试块（测试里出现同形 needle 会假绿，
