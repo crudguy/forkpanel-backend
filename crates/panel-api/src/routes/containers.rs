@@ -42,8 +42,8 @@
 //!   网络的创建/删除与容器接入/断开（**只读列举已开放**）、卷的创建/删除
 //!   （**只读列举已开放**；删除卷=数据丢失，且卷数据不可重建）、compose 的
 //!   **项目级日志**（容器级日志已开放；项目级聚合日志交由 `docker compose logs`）。
-//! - **编排 stack（已实现）**：`GET /containers/stacks` + `GET|PUT /containers/stacks/{project}`
-//!   + `POST /containers/stacks/import-preview`。结构化表单生成 compose.yaml，
+//! - **编排 stack（已实现）**：`GET /containers/stacks`、`GET|PUT /containers/stacks/{project}`
+//!   与 `POST /containers/stacks/import-preview` 三个端点。结构化表单生成 compose.yaml，
 //!   不做自由 YAML（字段由类型白名单限定）；compose 生命周期 up/down/restart 见上文，
 //!   均已提供，不再需要 CLI 手动执行。
 //!
