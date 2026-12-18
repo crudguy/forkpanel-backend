@@ -402,10 +402,16 @@ fn build_layout(_os: &Arc<dyn panel_os::OsAdapter>, cfg: Option<&Config>) -> Arc
     panel_os::layout_with_overrides(&ov)
 }
 
-/// 档位探测：宿主规模**必须**来自 OsAdapter，CLI 不得自行读 procfs
+/// 档位探测：宿主规模**必须**来自 OsAdapter，CLI 不得自行读 procfs。
+///
+/// 内存取 `host_profile().0`；CPU **必须**取 `online_cpu_count()`（宿主在线核数），
+/// 不能取 `host_profile().1`——后者尊重 cgroup CPUQuota，panel.service 的
+/// `CPUQuota=20%` 会把 2 核机器报成 1 核，`Tier::detect` 的 `cpus<=1` 随即把整台
+/// 16G/2 核机器判成 nano，连带关掉历史落盘、把采样降到 5s。档位描述的是宿主规模，
+/// 不是"面板进程分到多少 CPU"，两个口径不能混用（负载分母同理，见 AppState）。
 fn detect_tier(os: &dyn panel_os::OsAdapter, cfg: &Config) -> Tier {
-    let (mem_mb, cpus) = os.host_profile();
-    cfg.tier(mem_mb, cpus)
+    let (mem_mb, _) = os.host_profile();
+    cfg.tier(mem_mb, os.online_cpu_count())
 }
 
 /// 该监听地址是否**非回环**（即暴露到本机之外）。
@@ -1937,5 +1943,25 @@ mod expose_tests {
         assert!(body.contains("stdin()"), "token 必须从 stdin 读，位置参数会进 shell history");
         assert!(body.contains("load_cfg("), "必须按 [paths].data 定位，不能用默认目录");
         assert!(!body.contains("write_config_key"), "绝不写回被 git 跟踪的 config.toml");
+    }
+
+    /// 档位探测必须按宿主在线核数判档：panel.service 的 CPUQuota=20% 会把 2 核
+    /// 机器报成 1 核，`Tier::detect` 的 cpus<=1 随即把 16G/2 核判成 nano，连带
+    /// 关掉历史落盘。判据指向生产段（剔注释），并钉死两种口径确实落不同档位。
+    #[test]
+    fn tier_detection_uses_host_wide_cpu_count() {
+        let prod = panel_testutil::production_source(include_str!("main.rs"));
+        let start = prod.find("fn detect_tier").expect("detect_tier 必须存在");
+        let end = prod[start..].find("\nfn ").map(|i| start + i).unwrap_or(prod.len());
+        let body = &prod[start..end];
+        assert!(body.contains("os.online_cpu_count()"),
+            "档位探测必须取宿主在线核数，不能用配额核数");
+        assert!(!body.contains("host_profile().1"),
+            "档位探测不得取 host_profile().1（CPUQuota 会把 2 核压成 1 核）");
+
+        // 行为对照：同一台 16G 机器，配额口径（1 核）落 nano，在线口径（2 核）落 small
+        let cfg = super::Config::default();
+        assert_eq!(cfg.tier(16384, 1), super::Tier::Nano, "1 核口径确实会误判 nano");
+        assert_eq!(cfg.tier(16384, 2), super::Tier::Small, "2 核口径应判 small");
     }
 }

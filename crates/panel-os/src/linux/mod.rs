@@ -190,10 +190,11 @@ pub fn host_profile() -> (u64, u32) {
 
 /// 宿主在线逻辑 CPU 数（**不被 cgroup CPUQuota / 进程亲和性压缩**）。
 ///
-/// `host_profile()` 用 `available_parallelism()`，它尊重 CPUQuota：dev 单元的
-/// `CPUQuota=20%` 会把 2 核机器报成 1 核，档位探测需要这个语义。但 `/proc/loadavg`
-/// 的 load1 是宿主口径的绝对数，拿压缩后的核数当分母会把负载放大数倍
-/// （实测 3.40 / 1 = 340%，而宿主实际是 3.40 / 2 = 170%）。两条口径必须各自独立。
+/// `host_profile()` 用 `available_parallelism()`，它尊重 CPUQuota：单元的
+/// `CPUQuota=20%` 会把 2 核机器报成 1 核。而 `/proc/loadavg` 的 load1 和档位探测
+/// 都是宿主口径：拿压缩后的核数当负载分母会把负载放大数倍（实测 3.40 / 1 = 340%，
+/// 而宿主实际是 3.40 / 2 = 170%），拿它判档会把 16G/2 核机器判成 nano。两条口径
+/// 必须各自独立。
 pub fn online_cpu_count() -> u32 {
     if let Ok(s) = std::fs::read_to_string("/sys/devices/system/cpu/online") {
         let n = parse_cpu_list(&s);

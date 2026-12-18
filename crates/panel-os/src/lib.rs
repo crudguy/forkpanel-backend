@@ -43,12 +43,13 @@ pub trait OsAdapter: Send + Sync + 'static {
     fn platform(&self) -> PlatformInfo;
     /// 能力矩阵：前端菜单/按钮的唯一开关来源（禁止前端写 if (isLinux)）
     fn capabilities(&self) -> CapabilityMap;
-    /// 宿主规模：`(总内存 MB, CPU 数)`，用于档位探测。
+    /// 宿主规模：`(总内存 MB, 配额口径 CPU 数)`。档位探测只取 `.0`——`.1` 尊重
+    /// cgroup CPUQuota，不能用来判档（见 `online_cpu_count`）。
     /// 必须走 trait —— CLI 里直接读 /proc/meminfo 会让平台知识泄漏到业务层。
     fn host_profile(&self) -> (u64, u32);
     /// 宿主在线逻辑 CPU 数：**不受 cgroup CPUQuota 影响**。
-    /// `load1` 是宿主口径绝对数，画成占比时只能用这个分母；
-    /// 档位探测仍用 `host_profile()`（它尊重配额，是另一套语义）。
+    /// `load1` 是宿主口径绝对数，画成占比时只能用这个分母；档位探测判档也用它——
+    /// 档位描述宿主规模，不是面板进程分到的配额。
     fn online_cpu_count(&self) -> u32;
 
     fn paths(&self) -> &dyn PathLayout;
