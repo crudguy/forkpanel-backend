@@ -604,7 +604,7 @@ fn expose_public(
         println!("    确认地址无误后手动继续即可（自签证书不可能被公共信任库认可）。");
     } else {
         println!("  · ⚠ 当前是明文 HTTP：owner 口令与会话 Cookie 会明文过网。");
-        println!("    初始化完成后建议尽快改成 https（加 --self-signed 或改用域名 + 可信证书）。");
+        println!("    初始化完成后建议尽快改成 https（加 --self-signed，或改用域名加 --acme --email <邮箱> 申请可信证书）。");
     }
     println!("  · 初始化码在安装输出 / 服务器终端（journalctl -u panel）；30 分钟有效，");
     println!("    创建 owner 后立即失效。");

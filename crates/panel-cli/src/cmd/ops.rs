@@ -6,11 +6,11 @@
 //! 但都不改任何状态，故与 `system`（改本机安装态）/ `security`（改访问控制）
 //! 分开。
 //!
-//! 命令一览：
-//! - `panel log <source>`：按源读日志（panel / system / service:<unit> / site:<name>/{access|error}）
-//! - `panel audit --since 1h [--user <u>]`：按时间窗 / 用户查审计明细
-//! - `panel proc top --cpu | --mem | -n <N>`：Top-N 进程（按 CPU / 内存 / PID 排序）
-//! - `panel monitor [--since 5m]`：一次系统指标快照（CPU/内存/磁盘/网络/TCP/进程数）
+//! 命令一览（入口是 `panel ops ...`）：
+//! - `panel ops log <source>`：按源读日志（panel / system / service:<unit> / site:<name>/{access|error}）
+//! - `panel ops audit --since 1h [--user <u>]`：按时间窗 / 用户查审计明细（当前未实装）
+//! - `panel ops proc top [--mem | --pid] -n <N>`：Top-N 进程（按 CPU / 内存 / PID 排序）
+//! - `panel ops monitor`：一次系统指标快照（CPU/内存/磁盘/网络/TCP/进程数）
 //!
 //! ⚠ 分层纪律：所有外部命令走 `panel-os` 的 Provider（`OsAdapter` 抽象），
 //! CLI 里**不出现** `journalctl` / `ps` / `systemctl` 等命令名——业务层不关心
@@ -33,9 +33,9 @@ fn rt<T>(fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     rt.block_on(fut)
 }
 
-// ═══════════════════════════ panel log <source> ═══════════════════════════
+// ═══════════════════════════ panel ops log <source> ═══════════════════════════
 
-/// `panel log <source> [-n N] [--grep P] [--level L]`：按源读最近 N 行。
+/// `panel ops log <source> [-n N] [--grep P] [--level L]`：按源读最近 N 行。
 ///
 /// 源 id 口径与 `/api/v1/logs/{id}` 一致（`panel` / `system` / `service:<unit>` /
 /// `site:<name>/access` / `site:<name>/error`）。CLI 只做「一次性读」，不做
@@ -86,9 +86,9 @@ fn print_log_line(l: &LogLine) {
     }
 }
 
-// ═══════════════════════════ panel audit ═══════════════════════════
+// ═══════════════════════════ panel ops audit ═══════════════════════════
 
-/// `panel audit --since 1h [--user <u>] [--limit N]`：查审计明细。
+/// `panel ops audit --since 1h [--user <u>] [--limit N]`：查审计明细（当前未实装）。
 ///
 /// ⚠ **未实装占位（诚实失败）**：审计明细存在 `panel.db` 的 `audit_log` 表，
 /// 按时间窗 / 用户查需要 `panel-db` 的查询能力。当前 `panel-cli` 只接入了
@@ -119,9 +119,9 @@ pub(crate) fn audit(
     ))
 }
 
-// ═══════════════════════════ panel proc top ═══════════════════════════
+// ═══════════════════════════ panel ops proc top ═══════════════════════════
 
-/// `panel proc top [-n N] [--cpu | --mem | --pid]`：Top-N 进程。
+/// `panel ops proc top [-n N] [--mem | --pid]`：Top-N 进程（缺省按 CPU）。
 ///
 /// 与 `panel-os::ProcessProvider::list` 同口径：按需 Top-N（禁全量扫描，
 /// 实测 200 进程全扫描 3~10ms）。`-n` 缺省 15（终端常见宽度）。
@@ -131,7 +131,7 @@ pub(crate) fn proc_top(
     n: u32,
     sort: ProcessSort,
 ) -> Result<()> {
-    let _ = cli; // 占位：后续接 layout 时会用
+    let _ = cli; // 不读配置：数据全部来自 os Provider
     let proc: &dyn ProcessProvider = os.processes();
     let rows = rt(proc.list(n as usize, sort))?;
     if rows.is_empty() {
@@ -177,16 +177,14 @@ fn fmt_kib(kib: u64) -> String {
     format!("{kib:>8}")
 }
 
-// ═══════════════════════════ panel monitor ═══════════════════════════
+// ═══════════════════════════ panel ops monitor ═══════════════════════════
 
-/// `panel monitor`：一次系统指标快照（CPU / 内存 / 磁盘 / 网络 / 进程数 / TCP 连接）。
+/// `panel ops monitor`：一次系统指标快照（CPU / 内存 / 磁盘 / 网络 / 进程数 / TCP 连接）。
 ///
 /// 与面板「概览」页同源（`MetricsProvider::snapshot`），CLI 侧只打终端表格，
-/// 不渲染趋势图。`--since 5m` 参数保留为占位（后续可扩展成「最近 N 分钟
-/// 的指标摘要 + 峰值」），当前未消费——这是诚实的占位（参数收下但不做
-/// 事会在 `--help` 里说明），不是假控制。
-pub(crate) fn monitor(cli: &Cli, os: Arc<dyn OsAdapter>, _since: Option<&str>) -> Result<()> {
-    let _ = cli; // 占位：后续接 layout 时会用
+/// 不渲染趋势图。不做趋势摘要——也不提供「收下但不生效」的占位参数。
+pub(crate) fn monitor(cli: &Cli, os: Arc<dyn OsAdapter>) -> Result<()> {
+    let _ = cli; // 不读配置：数据全部来自 os Provider
     let m: &dyn MetricsProvider = os.metrics();
     let snap: SystemSnapshot = rt(m.snapshot())?;
     print_snapshot(&snap);
@@ -281,18 +279,19 @@ mod tests {
         }
     }
 
-    /// `monitor` 的 since 参数当前未消费（占位）：诚实标注，不留假控制。
-    /// 实装「最近 N 分钟指标摘要」后，把 `_since` 改成 `since` 并补负向对照。
+    /// `ops monitor` 不再接受占位参数 `--since`：收下却不生效的参数是假控制，
+    /// clap 必须直接拒绝；不带该参数时函数本身要能跑通。
     #[test]
-    fn monitor_since_is_documented_placeholder() {
-        // 构造能跑通的 Cli（走真实子命令树：panel ops monitor）。
+    fn monitor_has_no_placeholder_flag_and_runs() {
         let cli = Cli::try_parse_from(["panel", "ops", "monitor"]).expect("clap parse");
+        assert!(
+            Cli::try_parse_from(["panel", "ops", "monitor", "--since", "5m"]).is_err(),
+            "monitor 不得接受不生效的 --since 占位参数"
+        );
         let os: Arc<dyn OsAdapter> = Arc::new(panel_os::mock::MockOsAdapter::default());
-        // MockOsAdapter 的 metrics().snapshot() 必须能跑通（不 panic、不 Err）
         let snap = rt::<SystemSnapshot>(os.metrics().snapshot()).expect("mock snapshot 必须 Ok");
         assert!(snap.cpu.total_pct >= 0.0, "mock 快照 cpu 非负");
-        // 同时验证 monitor 函数本身能跑通（_since 未消费，但函数签名存在）
-        let r = super::monitor(&cli, os, None);
+        let r = super::monitor(&cli, os);
         assert!(r.is_ok(), "mock 下 monitor 应 Ok：{r:?}");
     }
 

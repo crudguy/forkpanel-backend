@@ -83,6 +83,23 @@ pub(crate) fn healthcheck(
     let (svc, timer) = bootstrap::healthcheck_units("panel", &script);
 
     if uninstall {
+        // 先停 timer 再删文件（见模块头第 2 条）：只删单元不停 timer 会留下
+        // 「每分钟触发、ExecStart 指向不存在脚本」的残态。
+        let has_systemctl = panel_os::run_sync(panel_os::Bin::Systemctl, &["--version"])
+            .map(|o| o.code == Some(0))
+            .unwrap_or(false);
+        if has_systemctl {
+            let stopped = panel_os::run_sync(
+                panel_os::Bin::Systemctl,
+                &["disable", "--now", "panel-healthcheck.timer"],
+            )
+            .map(|o| o.code == Some(0))
+            .unwrap_or(false);
+            if !stopped {
+                println!("· 未能停止 panel-healthcheck.timer（权限不足或 timer 未安装）；\
+若 timer 仍在运行请执行：sudo systemctl disable --now panel-healthcheck.timer");
+            }
+        }
         let mut removed = 0;
         for p in [dir.join("panel-healthcheck.service"), dir.join("panel-healthcheck.timer")] {
             if p.exists() { std::fs::remove_file(&p).ok(); removed += 1; }
@@ -116,8 +133,6 @@ pub(crate) fn healthcheck(
         println!("  脚本  {}", script.display());
         println!("  单元  {}/panel-healthcheck.{{service,timer}}", dir.display());
         println!("下一步：systemctl daemon-reload && systemctl enable --now panel-healthcheck.timer");
-    } else {
-        print!("{svc}\n--- timer ---\n{timer}");
     }
     Ok(())
 }
@@ -285,5 +300,21 @@ mod sudo_entry_tests {
         for name in ["panel", "forkpanel", "fp"] {
             assert!(body.contains(name), "三个等价入口都要清：{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod healthcheck_tests {
+    /// `healthcheck --uninstall` 必须先 `systemctl disable --now` 停 timer 再删单元文件。
+    /// 只删文件不停 timer 会留下「每分钟触发、ExecStart 指向不存在脚本」的残态。
+    #[test]
+    fn healthcheck_uninstall_disables_timer_before_removing_units() {
+        let src = panel_testutil::production_source(include_str!("system.rs"));
+        let body = src.split("pub(crate) fn healthcheck(").nth(1).expect("healthcheck 定义存在")
+            .split("pub(crate) fn capabilities(").next().expect("结束锚点存在");
+        let off = body.find("\"disable\", \"--now\", \"panel-healthcheck.timer\"")
+            .expect("--uninstall 必须先停 timer");
+        let rm = body.find("remove_file(&p)").expect("删单元文件存在");
+        assert!(off < rm, "必须先 disable --now timer 再删文件");
     }
 }

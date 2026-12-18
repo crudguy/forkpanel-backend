@@ -534,7 +534,7 @@ port = 2083
 localhost_only = true
 
 # 公网访问有两条受支持入口（不要手改本文件去暴露）：
-#   1) 域名 + 可信证书（推荐）：sudo panel expose -d panel.example.com -a <出口IP>/32
+#   1) 域名 + 可信证书（推荐）：sudo panel expose -d panel.example.com -a <出口IP>/32 --acme --email <邮箱>
 #   2) 公网 IP + 端口（明文 HTTP）：sudo panel expose --public
 #      需要加密：sudo panel expose --public --self-signed
 #      面板会生成带 IP SAN 的自签证书并自己终结 TLS；浏览器会提示证书不受信任

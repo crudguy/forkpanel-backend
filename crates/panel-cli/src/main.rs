@@ -132,7 +132,7 @@ fn run(cli: Cli) -> Result<()> {
     let os: Arc<dyn panel_os::OsAdapter> = panel_os::default_adapter();
 
     // 裸跑（无子命令）：
-    //  - TTY：进入交互式面板配置菜单（替代原 forkpanel / fp 壳）
+    //  - TTY：进入交互式配置菜单（panel / forkpanel / fp 三入口等价）
     //  - 非 TTY（脚本 / 管道）：打印帮助并以非零退出，等价于 clap 缺子命令
     if cli.cmd.is_none() {
         if std::io::stdin().is_terminal() {
@@ -142,7 +142,7 @@ fn run(cli: Cli) -> Result<()> {
         println!();
         return Err(PanelError::Validation {
             field: "command",
-            reason: "缺少子命令：脚本环境请显式指定子命令（如 `panel config --status`），交互终端直接运行 `panel` 即进入配置菜单".into(),
+            reason: "缺少子命令：脚本环境请显式指定子命令（如 `panel config status`），交互终端直接运行 `panel` 即进入配置菜单".into(),
         });
     }
     let cmd = cli.cmd.clone().unwrap();
@@ -200,7 +200,7 @@ fn run(cli: Cli) -> Result<()> {
         },
 
         // 运维排障（只看不动）：日志 / 审计 / 进程 Top / 系统指标。
-        // audit 未实装（panel-db 未暴露审计查询），走 501 占位。
+        // audit 当前未实装（panel-db 未暴露审计查询），调用会明确报错退出。
         Cmd::Ops { action } => match action {
             OpsAction::Log { ref source, n, ref grep, ref level } =>
                 cmd::ops::log(&cli, os.clone(), source, n, grep.as_deref(), level.as_deref()),
@@ -214,13 +214,12 @@ fn run(cli: Cli) -> Result<()> {
                     cmd::ops::proc_top(&cli, os.clone(), n, sort)
                 }
             },
-            OpsAction::Monitor { since } =>
-                cmd::ops::monitor(&cli, os.clone(), since.as_deref()),
+            OpsAction::Monitor => cmd::ops::monitor(&cli, os.clone()),
         },
 
         // 资源管理（改某类资源的状态）：站点 / 服务 / 证书 / 计划任务 / 防火墙 / 备份。
-        // service restart / service list / task list / backup list 已实装；
-        // site / cert / firewall / task run 等 panel-os 侧对应 Provider 契约稳定后实装（501 占位）。
+        // service list/restart、task list、backup list 已实装；
+        // site / cert / firewall / task run 当前未实装，调用会明确报错退出。
         Cmd::Resource { action } => match action {
             ResourceAction::Site { action } => match action {
                 SiteAction::List => cmd::resource::site_list(&cli, os.clone()),
@@ -436,14 +435,15 @@ fn warn_if_exposed(addr: &std::net::SocketAddr, tls: bool) {
     eprintln!("════════════════════════════════════════════════════════");
     eprintln!("[panel] ⚠ [security] 监听非回环地址 {addr}");
     if tls {
-        eprintln!("  面板以 root 运行，当前已启用 TLS（自签证书，浏览器会提示不受信任）。");
+        eprintln!("  面板以 root 运行，当前已启用 TLS（若为自签证书，浏览器会提示不受信任）。");
         eprintln!("  公网可达不等于可信：仍建议限制来源 IP，并使用强口令 + 双步验证。");
     } else {
         eprintln!("  面板以 root 运行，且本次未启用 TLS：此处监听是明文 HTTP。");
         eprintln!("  若这台机器能被局域网/公网访问，口令与 Cookie 会明文过网。");
         eprintln!("  · 只想本机访问：把 [server] localhost_only 设为 true（它会强制覆盖 bind）；");
         eprintln!("  · 需要加密：sudo panel expose --public --self-signed（自签 IP 证书）；");
-        eprintln!("  · 有域名：sudo panel expose -d <域名> -a <出口IP>/32（可信证书，推荐）。");
+        eprintln!("  · 有域名：sudo panel expose -d <域名> -a <出口IP>/32 --acme --email <邮箱>（自动申请可信证书，推荐）；");
+        eprintln!("  · 域名但暂不加 --acme：sudo panel expose -d <域名> -a <出口IP>/32（默认自签证书）；");
     }
     eprintln!("  · 应急后门始终可用：ssh -L {}:127.0.0.1:{} <user>@<server>", addr.port(), addr.port());
     eprintln!("════════════════════════════════════════════════════════");
@@ -595,7 +595,7 @@ fn run_config(
     }
 }
 
-/// 打印面板配置与运行状态（不需要 root）。
+/// 打印面板配置与运行状态（读取安装配置需要相应权限，普通用户读不到 0750 的配置目录）。
 fn show_panel_status(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
     let layout0 = build_layout(os, None);
     let cfgp = cli.config.clone().unwrap_or_else(|| layout0.config_dir().join("config.toml"));
@@ -796,7 +796,7 @@ fn do_set_bind(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>, addr: &str, yes: bo
         return Err(PanelError::Validation {
             field: "bind",
             reason: format!(
-                "拒绝直接改到非回环地址：{addr}\n  面板以 root 运行且无内置 HTTPS，直接绑出去等于把 root 面板暴露到网络。\n  确需公网访问，优先用：sudo panel expose -d <域名> -a <出口IP>/32\n  仍要直接改，请显式加 --yes（会同时设置 localhost_only=false，否则 bind 不生效）。",
+                "拒绝直接改到非回环地址：{addr}\n  面板以 root 运行，直接绑出去等于把 root 面板暴露到网络。\n  确需公网访问，优先用：sudo panel expose -d <域名> -a <出口IP>/32 --acme --email <邮箱>\n  （或 sudo panel expose --public --self-signed，使用 IP 自签证书）\n  仍要直接改，请显式加 --yes（会同时设置 localhost_only=false，否则 bind 不生效）。",
             ),
         });
     }
@@ -888,7 +888,7 @@ fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
         println!();
         println!("==== ForkPanel 配置 ====");
         if !panel_os::fs::is_root() {
-            println!("  ⚠ 当前非 root：2/3/5/6/7/9 项需 sudo panel 重新进入才能执行");
+            println!("  ⚠ 当前非 root：2/3/4/5/6/7/9 项及运维工具多数操作需 sudo 权限（建议 sudo panel 重新进入）");
         }
         // 初始化码没有 Web 取码通道，也没有独立的 reset 命令；唯一重生成入口是
         // 「尚无 owner 时重启服务」。刚装完就进菜单的用户最容易在这里找不到，故常驻提示。
@@ -896,11 +896,11 @@ fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
         println!("            若尚未创建 owner，过期/丢失可执行 sudo systemctl restart panel 重新生成");
         println!("            （旧码作废、30 分钟有效；已有 owner 后本条不再适用）");
         println!("  1) 查看状态");
-        println!("  2) 修改监听端口");
-        println!("  3) 修改监听地址（含公网风险确认）");
-        println!("  4) 修改用户口令（调用 panel passwd）");
-        println!("  5) 公网暴露（自动执行）");
-        println!("  6) 升级面板（自动升级）");
+        println!("  2) 修改监听端口（需二次确认）");
+        println!("  3) 修改监听地址（非回环地址需二次确认）");
+        println!("  4) 修改用户口令（panel passwd）");
+        println!("  5) 公网暴露（域名反代：交互填域名与出口 IP）");
+        println!("  6) 升级面板（下载、验签并替换）");
         println!("  7) 卸载面板");
         println!("  8) 查看全部命令");
         println!("  9) 重启面板");
@@ -949,8 +949,19 @@ fn run_menu(cli: &Cli, os: &Arc<dyn panel_os::OsAdapter>) -> Result<()> {
                         }
                     }
                     "2" => {
-                        let b = prompt_line("地址：")?;
-                        if let Err(e) = do_set_bind(cli, os, &b, false) {
+                        let b = prompt_line("地址（非 127.0.0.1 / ::1 会暴露到网络）：")?;
+                        let addr = b.trim();
+                        let needs_confirm = !matches!(addr, "127.0.0.1" | "::1");
+                        if needs_confirm {
+                            let token = prompt_line(
+                                "非回环地址会把 root 面板暴露到网络。输入「确认监听地址」继续：",
+                            )?;
+                            if token.trim() != "确认监听地址" {
+                                eprintln!("panel: 已取消（确认词不匹配）");
+                                continue;
+                            }
+                        }
+                        if let Err(e) = do_set_bind(cli, os, addr, needs_confirm) {
                             eprintln!("panel: {e}");
                         }
                     }
@@ -1107,7 +1118,7 @@ fn is_upgrade_confirm(token: &str) -> bool {
 fn do_upgrade_from_menu(cli: &Cli) -> Result<SubmenuFlow> {
     println!("升级：下载签名发行包 → 验签 → 替换并重启；配置与数据保留。");
     // 钉死 tag 的手工安装样板保留在菜单里：发版门禁要求本文件仍展示它。
-    println!("手工钉版示例：wget -O get-panel.sh https://raw.githubusercontent.com/crudguy/forkpanel-backend/$TAG/deploy/get-panel.sh");
+    println!("手工钉版示例（把 $TAG 换为目标版本，如 v0.1.0）：wget -O get-panel.sh https://raw.githubusercontent.com/crudguy/forkpanel-backend/$TAG/deploy/get-panel.sh");
     let pick = read_menu_choice(
         "  1) 最新版本\n  2) 指定版本\n选择 [1-2，r 返回上级，回车退出]：", true)?;
     let choice = match pick {
@@ -1187,7 +1198,7 @@ fn do_ops_tools_from_menu(cli: &Cli) -> Result<SubmenuFlow> {
             run_subcommand(cli, Cmd::VerifyBackup { path })?;
         }
         "4" => {
-            let raw = prompt_line("日志源（回车=panel；可填 system / service:<unit> / site:<name>/access）：")?;
+            let raw = prompt_line("日志源（回车=panel；可填 system / service:<unit> / site:<name>/access / site:<name>/error）：")?;
             let source = if raw.trim().is_empty() {
                 "panel".to_string()
             } else {
@@ -1198,7 +1209,7 @@ fn do_ops_tools_from_menu(cli: &Cli) -> Result<SubmenuFlow> {
             } })?;
         }
         "5" => run_subcommand(cli, Cmd::Ops {
-            action: OpsAction::Monitor { since: None },
+            action: OpsAction::Monitor,
         })?,
         "6" => run_subcommand(cli, Cmd::Ops { action: OpsAction::Proc {
             action: ProcAction::Top { n: 15, mem: false, pid: false },
@@ -1306,6 +1317,18 @@ mod menu_tests {
         }
     }
 
+    /// 菜单第 3 项自定义监听地址：非回环必须输入确认词，确认后才带 yes 写配置。
+    /// 判据剔注释后指向 run_menu 生产段（旧实现把 yes 写死为 false，非回环必被拒）。
+    #[test]
+    fn bind_menu_item_confirms_non_loopback_before_writing() {
+        let src = panel_testutil::production_source(include_str!("main.rs"));
+        let body = src.split("fn run_menu(").nth(1).expect("run_menu 存在")
+            .split("fn run_subcommand(").next().expect("结束锚点存在");
+        assert!(body.contains("确认监听地址"), "非回环地址必须要求输入确认词");
+        assert!(body.contains("do_set_bind(cli, os, addr, needs_confirm)"),
+            "确认后才带 yes 写配置，未确认必须取消");
+    }
+
     #[test]
     fn upgrade_confirm_requires_exact_word() {
         assert!(is_upgrade_confirm("确认升级"));
@@ -1395,7 +1418,7 @@ mod menu_tests {
             "Cmd::Backup { out: None, no_encrypt: false }",
             "Cmd::VerifyBackup { path }",
             "OpsAction::Log {",
-            "OpsAction::Monitor { since: None }",
+            "OpsAction::Monitor,",
             "ProcAction::Top {",
             "ServiceAction::List {",
             "ServiceAction::Restart { unit }",
@@ -1726,6 +1749,21 @@ mod cli_flags_tests {
                  收下参数却不生效比直接报错更危险"
             );
         }
+    }
+
+    /// 互斥 / 枚举参数必须由 clap 直接拒绝，不能「收下参数却不生效」。
+    /// 同时钉住不生效的占位参数不再被接受（monitor 曾收下 --since 却什么都不做）。
+    #[test]
+    fn conflicting_and_enum_flags_are_rejected() {
+        assert!(Cli::try_parse_from(["panel", "healthcheck", "--install", "--uninstall"]).is_err(),
+            "healthcheck --install 与 --uninstall 互斥");
+        assert!(Cli::try_parse_from(["panel", "ops", "proc", "top", "--mem", "--pid"]).is_err(),
+            "proc top 的 --mem 与 --pid 互斥");
+        assert!(Cli::try_parse_from(["panel", "ops", "monitor", "--since", "5m"]).is_err(),
+            "ops monitor 不得接受不生效的占位参数");
+        assert!(Cli::try_parse_from(["panel", "resource", "service", "list", "--state", "bogus"]).is_err(),
+            "service list --state 必须拒绝非法枚举值");
+        assert!(Cli::try_parse_from(["panel", "resource", "service", "list", "--state", "active"]).is_ok());
     }
 
     /// `panel expose` 子命令必须能被 clap 正常解析（域名 + 至少一个来源网段）。

@@ -13,7 +13,8 @@ port = 2083
 #   公网访问用受支持入口（会自动改 bind 并在失败时回滚）：
 #     sudo panel expose --public                    # 公网 IP + 端口，明文 HTTP
 #     sudo panel expose --public --self-signed      # 同上，面板自己终结自签 TLS
-#     sudo panel expose -d <域名> -a <出口IP>/32     # 域名反代 + 可信证书（推荐长期）
+#     sudo panel expose -d <域名> -a <出口IP>/32 --acme --email <邮箱>  # 域名反代 + 可信证书（推荐长期）
+#     sudo panel expose -d <域名> -a <出口IP>/32     # 域名反代，默认自签证书（未加 --acme）
 #   撤销：sudo panel expose --public --uninstall
 localhost_only = true
 

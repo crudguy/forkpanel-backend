@@ -242,7 +242,7 @@ localhost_only = true     # ← 为真时 Config::addr() 强制只监听 127.0.0
 | 入口 | 适用 | 传输 | 命令 |
 |---|---|---|---|
 | **① 公网 IP + 端口** | 没有域名、要装完即开首启页 | 默认明文；`--self-signed` 走自签 IP 证书 | `sudo panel expose --public [--self-signed]` |
-| **② 域名 + 反代** | 长期生产 | 可信证书（ACME）或自带证书 | `sudo panel expose -d panel.example.com -a <出口IP>/32` |
+| **② 域名 + 反代** | 长期生产 | 可信证书（ACME）或自带证书 | `sudo panel expose -d panel.example.com -a <出口IP>/32 --acme --email <邮箱>`（自带证书用 `--fullchain` / `--key`；都不给默认自签） |
 
 > ⚠ 方式①默认明文，口令/Cookie 会明文过网；它适合「先把 owner 建起来」的窗口，
 > 长期使用建议换 ② 或加 `--self-signed`。

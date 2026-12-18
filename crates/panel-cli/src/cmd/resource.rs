@@ -7,30 +7,23 @@
 //! 故与 `ops`（纯只读排障）/ `system`（改本机安装态）分开。
 //!
 //! 命令一览：
-//! - `panel site list`：列出站点（id / 域名 / 状态）
-//! - `panel site up|down|reload <name>`：按域名操作站点（幂等）
-//! - `panel service list [--filter P]`：列服务（可过滤）
-//! - `panel service restart <unit>`：重启服务（走 `ServiceProvider::restart`，
-//!   与裸 `systemctl restart` 的区别：面板会记审计日志，裸命令不会）
-//! - `panel cert list` / `panel cert renew <id>`：ACME 证书列表 / 续期
-//! - `panel task list` / `panel task run <id>`：计划任务清单 / 手动触发
-//! - `panel firewall list` / `panel firewall add <ip> [--ttl 10m] [--allow]`：
-//!   规则清单 / 临时封禁或放行
-//! - `panel backup list [--last N]`：备份产物清单（**只列**，还原走 `panel restore-db`）
+//! - `panel resource site list`：列出站点（当前未实装，返回 Unsupported）
+//! - `panel resource site up|down|reload <name>`：按域名操作站点（当前未实装）
+//! - `panel resource service list [--filter P] [--state S]`：列服务（可过滤 / 按状态筛）
+//! - `panel resource service restart <unit>`：重启服务（走 `ServiceProvider::restart`）
+//! - `panel resource cert list` / `cert renew <id>`：证书列表 / 续期（当前未实装）
+//! - `panel resource task list`：计划任务清单（已实装）；`task run <id>` 当前未实装
+//! - `panel resource firewall list` / `firewall add <ip> [--ttl 10m] [--allow]`（当前未实装）
+//! - `panel resource backup list [--last N]`：备份产物清单（**只列**，还原走 `panel restore-db`）
 //!
 //! ⚠ 分层纪律：所有外部命令走 `panel-os` 的 Provider，CLI 里**不出现**
 //! `systemctl` / `nginx` / `openssl` / `certbot` 等命令名——业务层只关心
 //! 「能做什么」，不关心「怎么做」（见 `panel-os/src/traits.rs` §0.3）。
 //!
-//! ⚠ 实装状态：本文件**全部为骨架占位**（clap 定义 + 函数签名 + 诚实
-//! Unsupported 失败）。实装顺序建议：
-//! ① `service restart`（Provider 已有 `restart`，最简）；
-//! ② `site list` / `site up|down`（WebServerProvider 已有 `list` / `start` / `stop` / `reload`）；
-//! ③ `backup list`（`PathLayout::backup_dir` 直接读目录，不依赖 Provider）；
-//! ④ `firewall list/add`（FirewallProvider 已有 `list_rules` / `apply`）；
-//! ⑤ `cert list/renew`（CertsProvider 已有 `list` / `renew`）；
-//! ⑥ `task list/run`（SchedulerProvider 已有 `list` / `runs`，但「手动触发」
-//!    需新增 `trigger(id)` 能力——当前 Provider 只有「读历史」，没有「触发」）。
+//! ⚠ 实装状态（以此为准，别再写「全部占位」）：
+//! - 已实装：`service list` / `service restart`、`task list`、`backup list`；
+//! - 未实装（调用返回 `PanelError::Unsupported`，并说明实装前置）：
+//!   `site list/up/down/reload`、`cert list/renew`、`task run`、`firewall list/add`。
 
 use std::sync::Arc;
 
@@ -84,7 +77,7 @@ pub(crate) fn service_list(
     filter: Option<&str>,
     state: Option<ServiceState>,
 ) -> Result<()> {
-    let _ = cli; // 占位：后续接 layout 时会用
+    let _ = cli; // 不读配置：数据全部来自 os Provider
     let services = os.services();
     let f = ServiceFilter {
         name_contains: filter.map(|s| s.to_string()),
@@ -110,12 +103,12 @@ pub(crate) fn service_list(
     Ok(())
 }
 
-/// `panel service restart <unit>`：重启服务。
+/// `panel resource service restart <unit>`：重启服务。
 ///
-/// 与裸 `systemctl restart` 的区别：**面板会记审计日志**（谁在什么时候重启了
-/// 哪个服务），裸命令不会。故 CLI 走 Provider 而非直接调 systemctl。
+/// 走 `ServiceProvider::restart`（而不是直接调 systemctl），unit 名先经
+/// `panel_core::unit_name` 校验（拒绝路径穿越 / 超长 / 非法字符）。
 pub(crate) fn service_restart(cli: &Cli, os: Arc<dyn OsAdapter>, unit: &str) -> Result<()> {
-    let _ = cli; // 占位：后续接 layout 时会用
+    let _ = cli; // 不读配置：数据全部来自 os Provider
     let services = os.services();
     // UnitName 是带校验的 newtype：走 `panel_core::unit_name` 校验器
     // （拒绝路径穿越 / 超长 / 非法字符）。校验失败报 10001（input 校验），
@@ -170,7 +163,7 @@ pub(crate) fn cert_renew(cli: &Cli, os: Arc<dyn OsAdapter>, id: &str) -> Result<
 ///
 /// 与面板「计划任务」页同源（`SchedulerProvider::list`）。
 pub(crate) fn task_list(cli: &Cli, os: Arc<dyn OsAdapter>) -> Result<()> {
-    let _ = cli; // 占位：后续接 layout 时会用
+    let _ = cli; // 不读配置：数据全部来自 os Provider
     let sched = os.scheduler();
     let rows = rt(sched.list())?;
     if rows.is_empty() {
@@ -277,8 +270,8 @@ pub(crate) fn backup_list(
     let mut shown = 0usize;
     for e in entries.iter().take(last as usize) {
         let name = e.file_name().to_string_lossy().to_string();
-        // 只列面板库产物（.db / .db.enc / 站点 .tar.gz / .tar.gz.enc），
-        // 跳过 `pre-restore-*` 快照与临时文件。
+        // 只列面板库产物（.db / .db.enc / 站点 .tar.gz / .tar.gz.enc）与
+        // `pre-restore-*` 还原前快照，跳过临时文件。
         let is_panel = name.starts_with("panel-") || name.starts_with("pre-restore-");
         if !is_panel { continue; }
         let meta = e.metadata().ok();

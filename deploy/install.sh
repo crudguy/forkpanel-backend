@@ -444,7 +444,7 @@ else
   ACCESS_TITLE="ForkPanel 已安装（端口 $PORT，当前仅本机可访问）"
   ACCESS_ADDR="  面板地址   http://127.0.0.1:$PORT"
   ACCESS_RISK="当前仅监听回环（安全默认）。需要公网：sudo panel expose --public
-   有域名时优先用可信证书：sudo panel expose -d <域名> -a <出口IP>/32"
+   有域名时优先用可信证书：sudo panel expose -d <域名> -a <出口IP>/32 --acme --email <邮箱>"
 fi
 
 cat <<EOF
