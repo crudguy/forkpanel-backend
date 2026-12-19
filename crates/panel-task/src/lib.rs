@@ -17,9 +17,10 @@
 //!    `output_path: Some(..)` 都指向各自任务的**业务产物**（备份 .db/.tar.gz、
 //!    证书 .crt、DB dump），全在 data 目录下，与日志目录无关。任务日志走内存
 //!    bus 推送 SSE（`Progress::log`），不落盘。
-//!    故 `TaskRunner::output_dir` 是个**预留而未接线的字段**（`#[allow(dead_code)]`，
-//!    构造签名保留以维持注入契约）——将来真要把 stdout 落盘时用它，别自己另拼路径。
-//!    本条曾是"注释声称落了盘、实际没人写"的失真，2026-10-19 核对后改正。
+//!    2026-12-19 复盘据此**移除了 `TaskRunner::output_dir` 预留字段**：它登记了
+//!    却没有消费者，是"配置项假控制"的同型残留；将来真要把 stdout 落盘时，从
+//!    PathLayout 取路径重新接线，别在这个构造函数里留一个没人读的参数。
+//!    本条曾是"注释声称落了盘、实际没人写"的失真，2026-10-19 就已核对改正。
 //! 3. **任务内禁止持有写事务**：实测长事务耗时 1:1 传导给其他写者
 //!    （持有 1000ms → 其他写者等 1046ms）。任务进度更新走 WriterActor 的短事务。
 
@@ -219,10 +220,6 @@ pub struct TaskRunner {
     /// 拿不到锁而直接失败（实测 1 秒内 exit 1）。这里按组串行：后到者停在
     /// `queued` 排队等锁，而不是撞锁报错。分组判据见 [`TaskKind::exclusive_group`]。
     exclusive: Arc<Mutex<HashMap<&'static str, Arc<Semaphore>>>>,
-    /// 输出目录（来自 PathLayout，不由任务中心自己拼）。
-    /// 任务输出落盘功能接入前未读取；构造签名保留该参数以维持注入契约。
-    #[allow(dead_code)]
-    output_dir: PathBuf,
     /// `[db.synchronous]` 透传：任务创建的 INSERT 独立连接也遵循用户配置的断电强保证档。
     synchronous: String,
     /// 任务创建专用写库路径。
@@ -247,7 +244,7 @@ pub struct TaskRunner {
 pub type TaskFailureHook = Arc<dyn Fn(i64, &'static str, String) + Send + Sync>;
 
 impl TaskRunner {
-    pub fn new(writer: Arc<WriterActor>, tier: Tier, output_dir: PathBuf, db_path: PathBuf, synchronous: String) -> Self {
+    pub fn new(writer: Arc<WriterActor>, tier: Tier, db_path: PathBuf, synchronous: String) -> Self {
         Self {
             writer,
             bus: Arc::new(ProgressBus::new()),
@@ -255,7 +252,6 @@ impl TaskRunner {
             slots: Arc::new(Semaphore::new(tier.task_concurrency())),
             idempotency: Arc::new(Mutex::new(HashMap::new())),
             exclusive: Arc::new(Mutex::new(HashMap::new())),
-            output_dir,
             db_path,
             synchronous,
             failure_hook: std::sync::Mutex::new(None),
@@ -275,6 +271,8 @@ impl TaskRunner {
     /// 且 guard 绝不跨 await（跨 await 持 std guard 会让 future 非 Send，
     /// 所有 await 本函数的 axum handler 都会编译失败）。
     fn group_gate(&self, group: &'static str) -> Arc<Semaphore> {
+        // 恢复模式已论证：临界区仅一次 HashMap entry/clone，无 panic、guard 不跨
+        // await ⇒ 不可能毒化。详见 panel_core::sync 模块头「已论证的例外」。
         let mut m = self.exclusive.lock().unwrap_or_else(|e| e.into_inner());
         m.entry(group).or_insert_with(|| Arc::new(Semaphore::new(1))).clone()
     }
@@ -294,6 +292,8 @@ impl TaskRunner {
         // 否则 submit 的 future 非 Send，所有 await 它的 axum handler 都会
         // 因 `Handler` 要求 Future: Send 而编译失败。
         let existing: Option<i64> = {
+            // 恢复模式已论证：临界区仅 HashMap retain/get，无 panic、guard 块内
+            // 立即释放不跨 await ⇒ 不可能毒化。详见 panel_core::sync 模块头。
             let mut m = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
             // 顺带清理超过 1 小时的记录，避免 map 无限增长
             m.retain(|_, (_, t)| t.elapsed() < std::time::Duration::from_secs(3600));
@@ -620,7 +620,7 @@ mod tests {
         }
 
         let writer = std::sync::Arc::new(panel_db::WriterActor::spawn(db.clone(), Tier::Nano, "NORMAL").unwrap());
-        let runner = TaskRunner::new(writer, Tier::Nano, dir.clone(), db.clone(), "NORMAL".to_string());
+        let runner = TaskRunner::new(writer, Tier::Nano, db.clone(), "NORMAL".to_string());
 
         let req = |k: &str| TaskRequest {
             idempotency_key: k.to_string(),
@@ -663,7 +663,7 @@ mod tests {
             panel_db::migrate::apply(&mut c).unwrap();
         }
         let writer = std::sync::Arc::new(panel_db::WriterActor::spawn(db.clone(), Tier::Nano, "NORMAL").unwrap());
-        let runner = TaskRunner::new(writer, Tier::Nano, dir.clone(), db.clone(), "NORMAL".to_string());
+        let runner = TaskRunner::new(writer, Tier::Nano, db.clone(), "NORMAL".to_string());
 
         let req = |k: &str| TaskRequest {
             idempotency_key: k.to_string(),
@@ -719,7 +719,7 @@ mod tests {
             panel_db::migrate::apply(&mut c).unwrap();
         }
         let writer = std::sync::Arc::new(panel_db::WriterActor::spawn(db.clone(), Tier::Nano, "NORMAL").unwrap());
-        let runner = TaskRunner::new(writer, Tier::Nano, dir.clone(), db.clone(), "NORMAL".to_string());
+        let runner = TaskRunner::new(writer, Tier::Nano, db.clone(), "NORMAL".to_string());
         let (id, _) = runner.submit(TaskRequest {
             idempotency_key: "timeout-offloaded".into(),
             kind: TaskKind::Service,
@@ -874,7 +874,7 @@ mod tests {
             panel_db::migrate::apply(&mut c).unwrap();
         }
         let writer = std::sync::Arc::new(panel_db::WriterActor::spawn(db.clone(), tier, "NORMAL").unwrap());
-        (TaskRunner::new(writer, tier, dir.clone(), db, "NORMAL".to_string()), dir)
+        (TaskRunner::new(writer, tier, db, "NORMAL".to_string()), dir)
     }
 
     /// 轮询等所有任务进终态（上限 20s）。不用固定 sleep，避免偶发翻红。

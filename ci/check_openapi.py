@@ -436,8 +436,17 @@ def main():
     # ── 3. 两份副本一致性 ──
     print("== [E3] 前后端副本逐字节一致 ==")
     if not os.path.exists(frontend):
-        print(f"  · 跳过：前端副本不存在（{frontend}）；"
-              f"用 PANEL_FRONTEND_OPENAPI 或第二参数指定")
+        # 与 check-api-contract.sh / check-embed-fresh.sh 同纪律：CI 里前端仓
+        # 可能只 checkout 后端仓（前端检出带 continue-on-error），此时**诚实跳过**
+        # 并喊出「没验」；但本地开发两仓都在，缺失即异常，必须判红——否则本地
+        # 单仓误操作会让契约一致性静默失效（恒绿比没门禁更危险）。
+        if os.environ.get('CI'):
+            print(f"  [skip] E3：前端副本不存在（{frontend}）——CI 只 checkout 后端仓，"
+                  f"本轮跳过契约一致性（非通过）")
+        else:
+            print(f"  ✗ 前端副本不存在（{frontend}）——本地开发应有前端仓；"
+                  f"用 PANEL_FRONTEND_OPENAPI 或第二参数指定")
+            fails.append("前端契约副本缺失（本地开发不应跳过）")
     else:
         a = open(backend, encoding='utf-8').read()
         b = open(frontend, encoding='utf-8').read()

@@ -978,7 +978,7 @@ mod tests {
             panel_db::WriterActor::spawn(db_path.clone(), tier, "NORMAL").unwrap());
         let pool = std::sync::Arc::new(panel_db::ReadPool::new(&db_path, tier).unwrap());
         let tasks = std::sync::Arc::new(panel_task::TaskRunner::new(
-            writer.clone(), tier, dir.join("tasks"), db_path.clone(), "NORMAL".to_string()));
+            writer.clone(), tier, db_path.clone(), "NORMAL".to_string()));
         let metrics = std::sync::Arc::new(std::sync::Mutex::new(
             panel_db::aggregator::Aggregator::new(tier)));
         let master = panel_core::crypto::MasterKey::from_bytes(&[7u8; 32]).unwrap();
@@ -1049,7 +1049,7 @@ mod tests {
             panel_db::WriterActor::spawn(db_path.clone(), tier, "NORMAL").unwrap());
         let pool = std::sync::Arc::new(panel_db::ReadPool::new(&db_path, tier).unwrap());
         let tasks = std::sync::Arc::new(panel_task::TaskRunner::new(
-            writer.clone(), tier, dir.join("tasks"), db_path.clone(), "NORMAL".to_string()));
+            writer.clone(), tier, db_path.clone(), "NORMAL".to_string()));
         let metrics = std::sync::Arc::new(std::sync::Mutex::new(
             panel_db::aggregator::Aggregator::new(tier)));
         let master = panel_core::crypto::MasterKey::from_bytes(&[7u8; 32]).unwrap();

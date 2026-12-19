@@ -641,6 +641,9 @@ impl LoginGuard {
     /// `blocked_attempts_do_not_advance_the_counter` 已随之改写——若它还在且为绿，
     /// 说明计数没接上）。
     pub fn check(&self, key: &str) -> Option<u64> {
+        // 恢复模式已论证：本临界区只有 retain/duration_since/push 等饱和运算，
+        // 无 panic 路径、无 await ⇒ 不可能毒化。详见 panel_core::sync 模块头
+        // 「已论证的例外」；引入可 panic 操作须同步改严格取锁。
         let mut m = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let v = m.get_mut(key)?;
@@ -686,6 +689,7 @@ impl LoginGuard {
     /// 到达 `max_keys` 时淘汰**最久没有活动**的 key（按该 key 最后一条记录的时间
     /// 取最早者）——宁可错杀一个陈旧 key，也不能让表无限增长。
     pub fn record_failure(&self, key: &str) -> usize {
+        // 恢复模式已论证（同 check）：临界区无 panic、无 await，不可能毒化。
         let mut m = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
         if !m.contains_key(key) && m.len() >= self.max_keys {
             let oldest = m

@@ -12,6 +12,7 @@
 
 用法：python3 ci/check_migrate_safety.py [仓库根目录]
 """
+import re
 import sys
 from pathlib import Path
 
@@ -116,6 +117,47 @@ for needle, desc in [
         ok(f"deployment.md 含 {desc}")
     else:
         bad(f"deployment.md 缺 {desc}（{needle}）")
+
+print("== [4b] LATEST 数值与破坏性迁移清单随事实源动态同步 ==")
+# 旧守卫只核对固定字符串存在，文档写 LATEST=30 而代码已 47 也不会红——文档漂移
+# 直接误导回滚排障。这里从事实源动态提取后比对：新增破坏性迁移时强制同步文档。
+migrate_src = read("crates/panel-db/src/migrate.rs")
+mm = re.search(r"pub const LATEST:\s*u32\s*=\s*(\d+)\s*;", migrate_src) if migrate_src else None
+if not mm:
+    bad("从 migrate.rs 提取不到 LATEST 常量（判据塌成空）")
+else:
+    latest = mm.group(1)
+    dm = re.search(r"当前 `LATEST = (\d+)`", doc)
+    if not dm:
+        bad("deployment.md 提取不到「当前 `LATEST = N`」（判据塌成空）")
+    elif dm.group(1) != latest:
+        bad(f"deployment.md 的 LATEST={dm.group(1)} 与 migrate.rs 实际 {latest} 不一致——回滚排障会误判")
+    else:
+        ok(f"deployment.md 的 LATEST={latest} 与事实源一致")
+
+# 破坏性 = DROP COLUMN / DROP TABLE（真表，非临时 _ 前缀）。DELETE 去重不改 schema、
+# 旧码读新库正常，不算破坏性（012 即此类），避免把数据清理误当兼容破坏。
+mig_dir = ROOT / "migrations"
+if not mig_dir.is_dir():
+    bad("migrations/ 目录不存在——无法扫描破坏性迁移")
+else:
+    destructive = []
+    for sql in sorted(mig_dir.glob("*.sql")):
+        body = strip_comments(sql.read_text())
+        drop_col = re.search(r"DROP\s+COLUMN", body, re.I)
+        drop_tbl = re.findall(r"DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([`\w]+)", body, re.I)
+        real_tbl = [t for t in drop_tbl if not t.strip('`').startswith('_')]
+        if drop_col or real_tbl:
+            destructive.append(sql.name)
+    if not destructive:
+        bad("扫不到任何破坏性迁移（扫描塌成空，绝不能当作通过）")
+    else:
+        ok(f"扫描到 {len(destructive)} 个破坏性迁移：{', '.join(destructive)}")
+    for name in destructive:
+        if name not in doc:
+            bad(f"deployment.md 回滚表缺破坏性迁移 {name}——新增后未同步文档")
+        else:
+            ok(f"deployment.md 已登记 {name}")
 
 print("== [5] 锁与快照都有真行为单测 ==")
 for label, src, expect in [("instance_lock.rs", lock, 2), ("migrate_snapshot.rs", snap, 2)]:

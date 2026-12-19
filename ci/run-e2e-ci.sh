@@ -152,4 +152,19 @@ if [ "${PANEL_E2E_VERIFY:-1}" != "0" ]; then
     fi
   done
 fi
+
+# ── 7. 离线分发链 E2E（安装器验签 / 镜像投毒防护）──
+# 这两个脚本不依赖 panel 实例：用本地 http 源冒充下载源 + 自签 ed25519 密钥，
+# 验 get-panel.sh 的验签/死源回退/断点续传、mirror-sync.sh 的坏源拒收。
+# 它们是分发信任链的**行为**验证（静态守卫只能证明公钥一致/接线，不能证明验签
+# 真的拒绝篡改包）；此前只在 Makefile 手动入口，回归不被 CI 发现。无条件执行，
+# 不设可选开关——「写了但没跑」正是本项目反复防范的恒绿形态。
+DIST_LIST="e2e-get-panel.sh e2e-mirror.sh"
+for d in $DIST_LIST; do
+  say "  · 离线分发链 E2E $d …"
+  if ! ( cd "$ROOT" && bash "ci/$d" ); then
+    say "!! 离线分发链 E2E 失败：$d"
+    rc=1
+  fi
+done
 exit $rc

@@ -188,6 +188,16 @@ if "guard_write_tightens_browsers_without_breaking_token_clients" in mid:
 else:
     bad("缺少 guard_write 双缺失行为测试——静态接线绿也挡不住实现被掏空")
 
+print("== [6] CSP 头在热路径上 fallible 构造，不 unwrap（panic=abort 下 unwrap=进程终止） ==")
+# Cargo.toml 设 panic=abort：中间件里 HeaderValue::from_str(...).unwrap() 一旦失败
+# 就是进程级终止，而非单请求 500。判据直接盯安全头中间件生产段。
+if re.search(r"HeaderValue::from_str\(&csp\)\s*\.unwrap\(\)", mid_prod):
+    bad("CSP 头构造又用回 unwrap——热路径 panic 会进程级终止")
+elif "match HeaderValue::from_str(&csp)" in mid_prod and "HeaderValue::from_static" in mid_prod:
+    ok("CSP 头 fallible 构造且有 from_static 静态回落")
+else:
+    bad("找不到 CSP 头 fallible 构造 + 静态回落（判据塌成空）")
+
 if fail:
     print("✗ check_security_headers：安全响应头接线未通过")
     sys.exit(1)

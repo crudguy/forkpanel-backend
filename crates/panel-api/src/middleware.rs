@@ -223,7 +223,17 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
         Some(n) => csp_header_value(n),
         None => csp_header_value_without_nonce(),
     };
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&csp).unwrap());
+    // ⚠ 热路径不 panic：Cargo.toml 设了 panic=abort，此处一旦 unwrap 失败是进程级
+    // 终止而非单请求 500。nonce 来自安全字符集，正常不会失败；但构造失败时仍要
+    // 下发一条有效 CSP——回落到无 nonce 的同款静态策略（此时页面里可能有 nonce，
+    // 但 CSP 不含它只是让那些动态 <style> 不生效，绝不比"进程崩掉"更糟）。
+    match HeaderValue::from_str(&csp) {
+        Ok(v) => { h.insert(header::CONTENT_SECURITY_POLICY, v); }
+        Err(_) => {
+            h.insert(header::CONTENT_SECURITY_POLICY,
+                     HeaderValue::from_static("default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"));
+        }
+    }
     // PANEL_HSTS 是用户显式开关（HSTS 在 max-age 内无法撤回），https 是**生效前提**：
     // 只在开关打开且本请求确实走 HTTPS 时才下发。明文 http 即使误设开关也不能缓存强制跳转。
     if env_flag("PANEL_HSTS") && https {

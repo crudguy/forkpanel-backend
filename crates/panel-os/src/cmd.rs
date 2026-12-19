@@ -401,7 +401,14 @@ pub async fn run(bin: Bin, args: &[&str], opt: CmdOpt) -> Result<CmdOutput> {
     if let Some(input) = &opt.stdin {
         use tokio::io::AsyncWriteExt;
         if let Some(mut sin) = child.stdin.take() {
-            let _ = sin.write_all(input.as_bytes()).await;
+            // ⚠ 不再静默吞写入失败：stdin 承载 SQL 脚本/恢复 dump，写入失败（且
+            // 可能只写了一半）若子进程恰好以 0 退出，上层 run_checked 只看到成功
+            // 退出码，会表现为「恢复成功但数据不全」。至少留下明确告警，让事实
+            // 不再永久丢失；shutdown/drop 仍照常执行以保证子进程拿到 EOF、不会挂。
+            if let Err(e) = sin.write_all(input.as_bytes()).await {
+                tracing::warn!(bin = %bin.as_str(), bytes = input.len(), error = %e,
+                    "写入子进程 stdin 失败：输入可能不完整（脚本/恢复可能只执行了一部分）");
+            }
             let _ = sin.shutdown().await;
             drop(sin);
         }

@@ -56,12 +56,39 @@ if n == 1:
     ok("ci.yml 有且仅有 1 条 run: bash ci/run-e2e-ci.sh 步骤")
 else:
     bad(f"ci.yml 的 E2E 调用应恰好 1 处，实得 {n}（删了/写进注释/重复都算异常）")
-if re.search(r"continue-on-error", wf_code) and re.search(r"run-e2e-ci", wf_code):
-    # 仅提示：其它 job 也可能合法使用 continue-on-error（私有前端仓 checkout），
-    # 故这里只在 E2E 步骤所在行附近精确判断。
-    m = re.search(r"run:\s*bash ci/run-e2e-ci\.sh[\s\S]{0,200}", wf_code)
-    if m and "continue-on-error" in m.group(0):
-        bad("E2E 步骤附近出现 continue-on-error（失败会被吞掉）")
+# 其它 job 也可能合法使用 continue-on-error（私有前端仓 checkout），故只在
+# 「run: bash ci/run-e2e-ci.sh 所在的那个 step 整块」内判断。⚠ 不能从 run: 行
+# 向后取窗口：YAML 里 continue-on-error 按惯例写在 run: 之前（name → 该字段 →
+# run → env），向后窗口抓不到前置字段 ⇒ 守卫声称能挡、实则挡不住（恒绿洞）。
+def step_block_containing_run(text: str, run_pattern: str) -> str:
+    """提取包含指定 run: 行的 step 整块（从上一个 `- name:`/`- uses:` 到下一个同级 step）。"""
+    lines = text.splitlines()
+    run_idx = next(
+        (i for i, l in enumerate(lines) if re.search(run_pattern, l)),
+        None,
+    )
+    if run_idx is None:
+        return ""
+    step_start = next(
+        (i for i in range(run_idx, -1, -1)
+         if re.match(r"^\s{4,8}-\s+(name|uses):", lines[i])),
+        run_idx,
+    )
+    step_end = next(
+        (j for j in range(run_idx + 1, len(lines))
+         if re.match(r"^\s{4,8}-\s+(name|uses):", lines[j])),
+        len(lines),
+    )
+    return "\n".join(lines[step_start:step_end])
+
+
+e2e_step = step_block_containing_run(wf_code, r"^\s*run:\s*bash ci/run-e2e-ci\.sh\s*$")
+if not e2e_step:
+    bad("提取不到 E2E 调用所在的 step 整块（判据塌成空，绝不能当作通过）")
+elif re.search(r"^\s*continue-on-error\s*:", e2e_step, re.M):
+    bad("E2E 步骤内出现 continue-on-error（无论写在 run 前还是后，失败都会被吞掉）")
+else:
+    ok("E2E 步骤整块内无 continue-on-error（前后向都已覆盖）")
 
 print("== [2] runner 确实调用聚合器（没改成别的不完整入口） ==")
 if re.search(r"bash ci/e2e-all\.sh", strip_comments(runner)):
@@ -144,6 +171,25 @@ for name in VERIFY:
         bad(f"VERIFY_LIST 未列出 ci/{name}（剔注释后），真机验收会失去覆盖")
     else:
         ok(f"VERIFY_LIST 含 ci/{name} 且脚本存在")
+
+print("== [6] 离线分发链 E2E（安装器验签 / 镜像投毒）确实被 runner 调用 ==")
+# get-panel / mirror 是分发信任链的行为验证：静态守卫只能证明公钥一致/接线，
+# 证明不了验签真的拒绝篡改包。此前只在 Makefile 手动入口，回归不被 CI 发现。
+# 判据分两层：名单在 + 循环调用在，缺一即「写了但没跑」（恒绿）。
+DIST = ["e2e-get-panel.sh", "e2e-mirror.sh"]
+md = re.search(r'DIST_LIST="([^"]*)"', runner_code)
+dlisted = md.group(1) if md else ""
+if not re.search(r'bash\s+"ci/\$d"', runner_code):
+    bad("run-e2e-ci.sh 没有 `bash \"ci/$d\"` 循环调用——离线分发链 E2E 不会被运行")
+else:
+    ok("runner 有 `bash \"ci/$d\"` 循环调用")
+for name in DIST:
+    if not (ROOT / "ci" / name).is_file():
+        bad(f"ci/{name} 不存在——runner 名单里列了不存在的脚本")
+    elif name not in dlisted:
+        bad(f"DIST_LIST 未列出 ci/{name}（剔注释后），分发链行为验证失去覆盖")
+    else:
+        ok(f"DIST_LIST 含 ci/{name} 且脚本存在")
 
 if fail:
     print("✗ check_e2e_wired：E2E 接线或 skip 语义未通过")

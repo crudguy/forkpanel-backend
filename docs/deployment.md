@@ -251,6 +251,11 @@ localhost_only = true     # ← 为真时 Config::addr() 强制只监听 127.0.0
 > `[server].tls` 三者的关系，并在重启失败时回滚整份配置。
 > `[server].tls` 现在由 serve 真实读取（`tls_serve` 分支），不再是被拒绝的占位字段；
 > 但手写容易漏掉证书路径/权限，优先用 `panel expose`。
+>
+> **公网暴露前建议开启自动封禁**：`deploy/config.toml` 的 `auto_ban_on_lockout`
+> 默认 `false`；登录防暴力已有 15 分钟锁定，但面板以 root 运行，弱口令场景仅靠锁定
+> 爆破成本仍偏低。公网暴露时把它设为 `true`（锁定即联动 fail2ban 封 IP），或在面板前
+> 置一层 fail2ban；`auto_ban` 只封可信来源 IP、失败只记日志不影响登录响应，可安全开启。
 
 #### 方式①：公网 IP + 端口（安装默认）
 
@@ -473,6 +478,7 @@ sudo panel --config /etc/forkpanel/config.toml passwd admin --pass '<新口令>'
    `--self-signed` 或改域名 + 可信证书。撤销用 `panel expose --public --uninstall`。
 2. **`--owner-pass` / `--pass` 只用于脚本**。命令行参数会进 shell history 且 `ps` 可见；手工部署一律用交互模式（口令关回显）。
 3. **不做多用户注册**。面板账号即服务器管理员。未来有团队需求应做"owner 邀请子账号"，而非注册页——主流集中式面板都是这个模型。
+4. **管理员会话等同 root shell**。内置终端与安全页高危操作持有 `SYSTEM_MANAGE` 权限即可执行，面板以 root 运行，拿到管理员会话等于拿到主机 root（二次提权/管理模式已于 2026-12-08 全量拆除，不再有"管理模式"这一层额外确认）。因此：**不要复用管理员账号做日常浏览**、用完及时登出（登出会清服务端会话与 sid/csrf 双 cookie）、会话有 idle + absolute 双超时兜底。信任模型是"管理员可信"，不是"会话可被降级为只读"。
 
 ---
 
@@ -898,6 +904,21 @@ include-flate → zstd 0.13`，只解压编译期嵌入的自有前端资源，�
 前端同批修掉 7 条 advisory（vite 6.4.3 → 6.4.6、source-map-js 1.2.1 → 1.2.2、
 minimatch 9.0.9 → 11.0.1）。当前两端扫描均 0 漏洞。
 
+### 5.2.6 审计日志的完整性与边界（如实说明）
+
+审计表 `audit_log` 由 SQLite append-only 触发器 + HMAC 哈希链保护，`audit_hash_anchor`
+记录链尾，`/api/v1/audit/verify` 可校验是否被删改（2026-12-19 起 `detail_json` 在
+唯一写入口 `audit_actor` 统一做敏感键脱敏，口令/token 不会明文落库）。这套机制能发现
+"删了几条 / 改了某条 / 尾部截断"，但有一个**已承认的边界**：
+
+> 审计表与锚点表同在一个面板库。若攻击者拿到该库文件的写权限，可同时清空
+> `audit_log` 与 `audit_hash_anchor`，把痕迹一并抹掉——同库校验无法防同库抹除。
+
+因此面板库文件与备份目录须保持 `0600` / `0700`、仅面板进程可写（安装脚本已设），
+不要把库放到共享可写目录。**高安全场景**可选把审计转发到异地只追加存储（远程
+syslog 或 WORM 对象存储），由外部系统保管第二份证据；这属于部署侧加固，面板本身
+暂不内置转发器（避免引入新的网络出口与依赖）。
+
 ### 5.3 停机恢复面板库（runbook，已真机演练）
 
 **适用范围**：`kind=panel` 的备份（面板自身数据库）。
@@ -1061,20 +1082,26 @@ sudo panel uninstall
 
 ### 7.1 只有前向迁移，**没有 down migration**
 
-`panel-db/migrate.rs` 的 `MIGRATIONS` 是纯前向数组（当前 `LATEST = 30`），
-`schema_migrations` 只记录已应用版本与校验和。两个破坏性变更使旧二进制无法
-在同一库上工作：
+`panel-db/migrate.rs` 的 `MIGRATIONS` 是纯前向数组（当前 `LATEST = 47`；
+**以该常量为准**，新增迁移后须同步本处数字），`schema_migrations` 只记录已应用
+版本与校验和。下列破坏性变更使旧二进制无法在同一库上工作：
 
 | 版本 | 动作 | 后果 |
 |---|---|---|
 | `025_server_notes.sql` | 建 `server_notes` 后 `DROP TABLE server_note` | 旧码仍按 `server_note` 查，表已不存在 |
 | `029_drop_api_tokens.sql` | `DROP TABLE IF EXISTS api_tokens` | 零引用的表被删除，旧码若有引用即失败 |
+| `040_quick_commands_drop_label.sql` | `DELETE` 去重后 `DROP COLUMN label`（唯一锚点 label→cmd） | 旧码若 SELECT/INSERT `label` 列报 `no such column` |
+| `046_db_connections_drop_tls_mode.sql` | `DROP COLUMN tls_mode`（死字段下线） | 旧码若 SELECT/INSERT `tls_mode` 列报 `no such column` |
 
 另有一个**非破坏性但后向不兼容**的变更（不丢数据，但旧码的某条路径会失败）：
 
 | 版本 | 动作 | 后果 |
 |---|---|---|
 | `030_audit_append_only.sql` | 建 `_audit_permit` 令牌表 + `audit_log` append-only 触发器（UPDATE 全禁，DELETE 须持令牌） | 旧二进制的 `prune_audit` 没有令牌逻辑，清理任务每次执行报 `audit_log is append-only`；其余读写正常 |
+
+> 非破坏性的数据清理迁移（如 `012_task_idempotency.sql` 去重 `task_runs` 并删临时表
+> `_dup_task_ids`）不在此表：它不改变 schema，旧码读新库正常。判据是「旧码能否在
+> 新 schema 上工作」，不是「迁移里有没有 DELETE/DROP」。
 
 因此**回滚 = 整库还原 + 换回旧二进制**，不是「跑一条 down SQL」。项目不为已删数据
 硬写反向脚本（那会造出「表结构回来了、数据没了」的假回退）。

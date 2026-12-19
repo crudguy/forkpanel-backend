@@ -573,7 +573,9 @@ pub async fn audit_actor(state: &AppState, actor: &str, ip: &str, action: &'stat
     let actor = actor.to_string();
     let ip = ip.to_string();
     let target = target.to_string();
-    let detail = detail_json.to_string();
+    // 统一敏感键脱敏（S1）：不能只靠调用方纪律不塞口令/token。append-only + 哈希链
+    // 让误落的敏感值几乎无法撤回，故在唯一写入口强制过一遍；脱敏后再截断。
+    let detail = crate::audit_redact::redact_audit_detail(detail_json);
     let detail = if detail.len() > 2048 {
         let mut end = 2048;
         while end > 0 && !detail.is_char_boundary(end) { end -= 1; }
@@ -668,7 +670,7 @@ mod tests {
             panel_db::WriterActor::spawn(db_path.clone(), tier, "NORMAL").unwrap());
         let pool = std::sync::Arc::new(panel_db::ReadPool::new(&db_path, tier).unwrap());
         let tasks = std::sync::Arc::new(panel_task::TaskRunner::new(
-            writer.clone(), tier, dir.join("tasks"), db_path.clone(), "NORMAL".to_string()));
+            writer.clone(), tier, db_path.clone(), "NORMAL".to_string()));
         let metrics = std::sync::Arc::new(std::sync::Mutex::new(
             panel_db::aggregator::Aggregator::new(tier)));
         let state = std::sync::Arc::new(crate::AppState::new(

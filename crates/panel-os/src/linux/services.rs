@@ -248,7 +248,17 @@ impl ServiceProvider for LinuxServices {
                 // 原子替换：先备份为 .panel.bak（best-effort；文件可能尚不存在），
                 // 再写临时文件并 rename。不原地写——半写状态会让 unit 文件损坏、
                 // 该服务再也起不来。
-                let _ = tokio::fs::copy(&path, format!("{path}.panel.bak")).await;
+                //
+                // ⚠ 区分「源文件不存在（首次创建，正常跳过）」与「存在却备份失败
+                // （异常，须告警）」：后者若静默，紧接着的 temp+rename 会覆盖原文件，
+                // 而 .panel.bak 是旧的或缺失——回滚依据失效却不自知。
+                match tokio::fs::copy(&path, format!("{path}.panel.bak")).await {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => eprintln!(
+                        "[warn] 备份 systemd unit {path} 失败：{e}——随后将覆盖原文件，回滚依据可能失效"
+                    ),
+                }
                 let tmp = format!("{path}.panel.tmp");
                 tokio::fs::write(&tmp, content.as_bytes()).await
                     .map_err(|e| panel_core::PanelError::Io(format!("write {tmp}: {e}")))?;

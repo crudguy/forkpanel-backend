@@ -15,6 +15,19 @@
 //! 状态机推进），中毒意味着不变量可能已破坏，那时应当返回 500 并要求重启，
 //! 而不是恢复。**恢复的前提是"坏了也能重建"**。
 //!
+//! ## 已论证的例外：防爆破计数与任务幂等账本
+//! 下列账本类状态目前**也**用恢复模式，理由是"临界区不可能毒化"已被论证，
+//! 而非"坏了能重建"。其一是 `panel-api/src/auth.rs` 的 `LoginGuard.attempts`，
+//! 临界区只有 `retain`、`duration_since`、`push` 等饱和运算，无 `unwrap`/panic、
+//! 无 await。其二是 `panel-task/src/lib.rs` 的 `idempotency` 与 `exclusive`，
+//! 临界区只有 HashMap 的 `entry`/`retain`/`clone`，同样无 panic、无 await
+//! （`std::sync::MutexGuard` 非 Send，跨 await 会在编译期失败）。
+//! 即"能毒化的前提不存在"，故恢复与严格取锁在这些临界区行为等价。
+//! ⚠ **维护不变量**：若将来往这几处临界区引入任何可 panic 的操作，必须同步改为
+//! 严格取锁（中毒返回 500 要求重启），否则幂等账本丢条目会致同一任务副作用执行
+//! 两次、登录计数错乱会削弱爆破防护。`ci/check_lock_unwrap.py` 禁止裸 `lock()`，
+//! 但需人工守住"临界区不含 panic"这条前提。
+//!
 //! ## 守卫
 //! `ci/check_lock_unwrap.py`（已接 `make guards`）禁止生产代码里出现
 //! `lock().unwrap()` —— 新增的锁一律走这里。

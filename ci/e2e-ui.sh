@@ -64,11 +64,11 @@ trap cleanup EXIT
 
 if [ -z "$AB" ]; then
   say "[skip] 找不到 agent-browser（可用 AGENT_BROWSER=/path/to/agent-browser 指定）—— 本脚本未验证任何东西"
-  exit 0
+  exit 2
 fi
 if ! curl -s -m 3 "$API/api/v1/version" > /dev/null; then
   say "[skip] 后端不可达：$API —— 本脚本未验证任何东西（前端 dev 的 /api 代理也指向它）"
-  exit 0
+  exit 2
 fi
 
 # 前端 dev server：没有就起一个（起了才由我们负责关）
@@ -86,7 +86,7 @@ if ! curl -s -m 3 "$FE/" > /dev/null; then
   fi
   if ! curl -s -m 3 "$FE/" > /dev/null; then
     say "[skip] 前端 dev 起不来（$FE）—— 请手动起 vite 后重跑；日志 /tmp/forkpanel-e2e-ui-vite.log"
-    exit 0
+    exit 2
   fi
 fi
 say "=== 0. 环境就绪（前端 $FE → 后端 $API）==="

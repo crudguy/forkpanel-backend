@@ -165,6 +165,28 @@ def main() -> int:
             print(f"  {v}")
         return 1
 
+    # 审计 detail_json 脱敏（2026-12-19 复盘 S1）：audit_actor 是 append-only 审计
+    # 的唯一写入口，必须先过 redact_audit_detail 再落库，否则调用方一旦把请求体
+    # 片段记入审计，口令/token 会静默落库且哈希链难以撤回。判据盯被检查的那份文件。
+    routes = (CRATES / "panel-api" / "src" / "routes.rs").read_text()
+    if "pub async fn audit_actor(" not in routes:
+        print("FAIL：routes.rs 找不到 audit_actor 定义（判据塌成空）")
+        return 1
+    astart = routes.index("pub async fn audit_actor(")
+    abody = routes[astart:astart + 1600]
+    if "redact_audit_detail(detail_json)" not in abody:
+        print("FAIL：audit_actor 未调用 redact_audit_detail——审计 detail 可能明文落库")
+        return 1
+    redact_mod = (CRATES / "panel-api" / "src" / "audit_redact.rs").read_text()
+    if "pub fn redact_audit_detail(" not in redact_mod or "AUDIT_SENSITIVE_KEYS" not in redact_mod:
+        print("FAIL：panel-api::audit_redact 缺少审计 detail 脱敏函数/敏感键表")
+        return 1
+    lib = (CRATES / "panel-api" / "src" / "lib.rs").read_text()
+    if "pub mod audit_redact;" not in lib:
+        print("FAIL：panel-api/lib.rs 未声明 audit_redact 模块（脱敏不会被编译）")
+        return 1
+    print("PASS：audit_actor 已接审计 detail 脱敏（panel-api::audit_redact + 敏感键表）")
+
     print(f"PASS：{total} 个构造点、{sanitize_calls} 处 sanitize 调用、0 违例")
     return 0
 

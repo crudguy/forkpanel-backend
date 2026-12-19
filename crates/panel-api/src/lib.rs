@@ -58,6 +58,7 @@ pub mod webhook;
 pub mod alert;
 pub mod alert_rules;
 pub mod audit_chain;
+pub mod audit_redact;
 pub mod ssh_login;
 
 use error::{ApiError, ApiResult};
@@ -386,7 +387,7 @@ pub(crate) mod test_support {
             panel_db::WriterActor::spawn(db_path.clone(), tier, "NORMAL").unwrap());
         let pool = std::sync::Arc::new(panel_db::ReadPool::new(&db_path, tier).unwrap());
         let tasks = std::sync::Arc::new(panel_task::TaskRunner::new(
-            writer.clone(), tier, dir.join("tasks"), db_path.clone(), "NORMAL".to_string()));
+            writer.clone(), tier, db_path.clone(), "NORMAL".to_string()));
         let metrics = std::sync::Arc::new(std::sync::Mutex::new(
             panel_db::aggregator::Aggregator::new(tier)));
         crate::AppState::new(

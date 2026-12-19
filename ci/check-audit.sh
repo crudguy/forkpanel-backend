@@ -40,7 +40,17 @@ echo "  使用：$AUDIT_BIN"
 
 # 先联网拉新库；仅网络类失败才回退本地缓存（--no-fetch）。
 out="$("$AUDIT_BIN" audit 2>&1)"; rc=$?
-if [ $rc -ne 0 ] && printf '%s' "$out" | grep -qiE 'fetch|network|IO error|git operation|dns|tcp|connection'; then
+# ⚠ 别用 `printf '%s' "$out" | grep -q …`：grep -q 首次匹配即退出，大 $out 让
+#   printf 收到 SIGPIPE 141，`set -o pipefail` 下整条管道非 0 ⇒ 网络失败时误判为
+#   「非网络错误」直接判红（假红）。用 case 匹配，零管道、零 SIGPIPE。
+network_failure() {
+  local low="${out,,}"
+  case "$low" in
+    *fetch*|*network*|*'io error'*|*'git operation'*|*dns*|*tcp*|*connection*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+if [ $rc -ne 0 ] && network_failure; then
   echo "  · 联网更新 advisory-db 失败，回退本地缓存（--no-fetch）重判"
   out="$("$AUDIT_BIN" audit --no-fetch 2>&1)"; rc=$?
 fi

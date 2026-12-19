@@ -100,9 +100,7 @@ pub(crate) fn run(cli: &Cli, os: Arc<dyn panel_os::OsAdapter>) -> Result<()> {
     }
 
     // 任务中心：输出落文件而非入库（实测：stdout 塞进 DB 会让体积失控）
-    let task_out = layout.log_dir().join("tasks");
-    std::fs::create_dir_all(&task_out).ok();
-    let tasks = Arc::new(panel_task::TaskRunner::new(writer.clone(), tier, task_out, db_path.clone(), cfg.db.synchronous.clone()));
+    let tasks = Arc::new(panel_task::TaskRunner::new(writer.clone(), tier, db_path.clone(), cfg.db.synchronous.clone()));
     // 任务失败 → 外部告警（G8）。接在 runner 的**终态处置点**，一次覆盖所有任务
     // 类型：备份（`Ok(Failed)`）、ACME 证书（`Err`）、站点下发、容器等。若改成在
     // 各 TaskBody 里逐处调用，三条失败出口（Err / 超时 / Ok(Failed)）必漏其一。
