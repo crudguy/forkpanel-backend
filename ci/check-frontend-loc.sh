@@ -40,7 +40,11 @@ if [ -z "$FE_SRC" ]; then
   exit 1
 fi
 
-# 当前实际最大值：.vue 1125（SiteFormDialog.vue）、.ts 495（ExposeWizardView.behavior.test.ts，types.ts 已豁免）
+# 当前实际最大值：.vue 1125（SiteFormDialog.vue）、.ts 493（api/endpoints.ts，types.ts 已豁免）
+# 已完成：ExposeWizardView.behavior.test.ts 按 describe 拆成 behavior(281) + guards(167)，
+#         共享夹具 exposeWizardFixture.ts(104)；此前 495 行贴 TS_MAX=500 红线。
+#         ⚠ endpoints.ts 被后端 ci/check-api-method.py 硬编码单文件解析（MIN_ENDPOINTS=50），
+#           把端点搬到别的 .ts 会让那道契约门禁静默失明——不要拆它，TS_MAX 也就无法再收紧。
 # 已完成：AppsView 拆出 AppFormDialog（1072 → 350）、ServicesView 拆出 usePackageOps（1067 → 952）、
 #        SiteFormDialog 拆出 useSiteSave / useSiteLogs（1351 → 1125）、
 #        BackupsView 拆出 backupModel / useBackupPlans / useBackupSystem / useBackupArtifacts /
