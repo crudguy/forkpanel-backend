@@ -45,6 +45,7 @@ pub mod terminal;
 use crate::webhook;
 
 use crate::{auth::Session, error::ApiError, AppState, Envelope};
+use panel_core::cap_keys;
 use axum::{
     extract::{FromRequestParts, Request},
     http::{request::Parts, StatusCode},
@@ -90,12 +91,59 @@ impl FromRequestParts<Shared> for MaybeAuth {
     }
 }
 
+/// 生产模式开关（P1-9）：`PANEL_STRICT_MODULES=1` 时，未启用能力域的路由**整组不注册**，
+/// 该域所有端点走统一 404 fallback；默认关闭，维持既有「端点仍在、handler 诚实 501」的
+/// 可诊断语义。
+///
+/// 为什么是显式 opt-in：能力位来自启动期 OS 探测，容器 daemon 临时不可达等瞬时波动
+/// 会让整域端点消失——默认开启等于把「暂时探测失败」升级成「功能下线」。只有明确
+/// 选择缩小攻击面的部署才承担这个代价。
+pub fn strict_modules_enabled() -> bool {
+    std::env::var("PANEL_STRICT_MODULES").map(|v| v == "1").unwrap_or(false)
+}
+
+/// 某能力位在本机是否可用（缺失即视为不可用，fail-closed）。
+fn module_cap_enabled(state: &Shared, cap: &str) -> bool {
+    state.capabilities.get(cap).map(|c| c.supported).unwrap_or(false)
+}
+
+/// 域 Router → 主能力位。仅在严格模式下用于决定是否 merge；守卫
+/// `module_gates_match_wired_routers` 会把它与生产代码里的实际 `if … merge` 对照，
+/// 防止表与挂载链各写一份、其中一份悄悄漂移。
+///
+/// 一个域可能还含**子能力位**（如 svc_r 里的 package.install / upgrade，site_r 里的
+/// ssl.acme / selfsigned，fw_r 里的 fail2ban，proc_r 里的 process.signal）：这些子位
+/// 继续由各自 handler 的 `.get(cap_keys::*)` 门负责（见 `capability_gates_census`），
+/// 不在本表重复表达。本表回答的是「整域有没有存在的前提」。
+///
+/// 只在测试里作为**期望值**与生产代码的实际 if-merge 对照；生产构建不需要它，
+/// 也不该让它成为第二个可漂移的事实源。
+#[cfg(test)]
+pub(crate) const MODULE_CAP_GATES: &[(&str, &str, &str)] = &[
+    // (merge 的 Router 变量名, cap_keys 常量名, 能力位字面值)
+    ("svc_r", "SERVICE_MANAGE", cap_keys::SERVICE_MANAGE),
+    ("proc_r", "PROCESS_LIST", cap_keys::PROCESS_LIST),
+    ("site_r", "WEBSERVER_MANAGE", cap_keys::WEBSERVER_MANAGE),
+    ("fw_r", "FIREWALL_MANAGE", cap_keys::FIREWALL_MANAGE),
+    ("cron_r", "SCHEDULER_MANAGE", cap_keys::SCHEDULER_MANAGE),
+    ("log_r", "LOGS_READ", cap_keys::LOGS_READ),
+    ("db_r", "DBMS_MANAGE", cap_keys::DBMS_MANAGE),
+    ("container_r", "CONTAINER_MANAGE", cap_keys::CONTAINER_MANAGE),
+    ("terminal_r", "TERMINAL_MANAGE", cap_keys::TERMINAL_MANAGE),
+];
+
 /// 构造完整路由。
 ///
 /// 中间件顺序（**顺序即语义，不要改**）：
 /// `require_auth` → `guard_write`(仅写) → `read_only_guard`(仅写) → handler
 /// 安全响应头 `security_headers` 不挂在本函数内，见下方说明与 `cmd/serve.rs` 的生产链。
 pub fn build_router(state: Shared) -> Router {
+    build_router_with(state, strict_modules_enabled())
+}
+
+/// `strict` 显式传入而非在此读 env：测试可直接构造两种模式，不受进程级环境变量
+/// 与并行测试顺序影响（env 竞态是这类开关最常见的假绿来源）。
+fn build_router_with(state: Shared, strict: bool) -> Router {
     // ── 公开路由（无需登录） ──
     let public = Router::new()
         .route("/api/v1/version", get(system::version))
@@ -475,7 +523,10 @@ pub fn build_router(state: Shared) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), crate::middleware::require_auth));
 
     // ── 需登录的根路由 ──
-    let authed = Router::new()
+    // 严格模式：能力位不支持的整域**不注册**（端点走统一 404 fallback，而不是
+    // handler 的 501 诊断）。条件 merge 集中在这一段，便于
+    // `module_gates_match_wired_routers` 与 MODULE_CAP_GATES 逐条对照。
+    let mut authed = Router::new()
         .route("/api/v1/auth/logout", post(auth::logout))
         .route("/api/v1/auth/me", get(auth::me))
         .route("/api/v1/auth/password", post(auth::change_password))
@@ -483,20 +534,19 @@ pub fn build_router(state: Shared) -> Router {
         .route("/api/v1/auth/mfa/enroll", post(auth::mfa_enroll))
         .route("/api/v1/auth/mfa/verify", post(auth::mfa_verify))
         .route("/api/v1/auth/mfa/disable", post(auth::mfa_disable))
-        .merge(system_r)
-        .merge(proc_r)
-        .merge(svc_r)
-        .merge(site_r)
-        .merge(file_r)
-        .merge(file_upload_r)
-        .merge(db_r)
-        .merge(fw_r)
-        .merge(sec_r)
-        .merge(cron_r)
-        .merge(log_r)
-        .merge(notify_r)
-        .merge(backup_r)
-        .merge(container_r)
+        .merge(system_r);
+    if !strict || module_cap_enabled(&state, cap_keys::PROCESS_LIST) { authed = authed.merge(proc_r); }
+    if !strict || module_cap_enabled(&state, cap_keys::SERVICE_MANAGE) { authed = authed.merge(svc_r); }
+    if !strict || module_cap_enabled(&state, cap_keys::WEBSERVER_MANAGE) { authed = authed.merge(site_r); }
+    authed = authed.merge(file_r).merge(file_upload_r);
+    if !strict || module_cap_enabled(&state, cap_keys::DBMS_MANAGE) { authed = authed.merge(db_r); }
+    if !strict || module_cap_enabled(&state, cap_keys::FIREWALL_MANAGE) { authed = authed.merge(fw_r); }
+    authed = authed.merge(sec_r);
+    if !strict || module_cap_enabled(&state, cap_keys::SCHEDULER_MANAGE) { authed = authed.merge(cron_r); }
+    if !strict || module_cap_enabled(&state, cap_keys::LOGS_READ) { authed = authed.merge(log_r); }
+    authed = authed.merge(notify_r).merge(backup_r);
+    if !strict || module_cap_enabled(&state, cap_keys::CONTAINER_MANAGE) { authed = authed.merge(container_r); }
+    authed = authed
         .merge(notes_r)
         .merge(quick_cmd_r)
         .merge(prefs_r)
@@ -512,10 +562,11 @@ pub fn build_router(state: Shared) -> Router {
         // 若误放到全局，登录接口会被自己的 401 挡在门外（历史 bug）。
         .layer(middleware::from_fn_with_state(state.clone(), crate::middleware::require_auth));
 
-    Router::new()
-        .merge(public)
-        .merge(authed)
-        .merge(terminal_r)
+    let mut root = Router::new().merge(public).merge(authed);
+    // 终端是独立子路由（WS 的 CSRF 在 handler 内用 Origin 校验），同样纳入严格模式：
+    // 它是本机最高危的入口，能力不支持时连端点都不该存在。
+    if !strict || module_cap_enabled(&state, cap_keys::TERMINAL_MANAGE) { root = root.merge(terminal_r); }
+    root
         .merge(asst_r)
         // ⚠ security_headers **刻意不挂在这里**：生产链在 build_router 之后还会
         //   `.route("/healthz")` 与 `.fallback(embed::static_handler)`，而 axum 的
@@ -689,6 +740,118 @@ mod tests {
             .await
             .expect("Router 应能处理请求");
         assert_eq!(res.status(), 200, "/api/v1/version 是公开端点，不该被鉴权或漏装配拦下");
+    }
+
+    /// P1-9：**能力位 ↔ 路由集合一致性**。
+    ///
+    /// 严格模式的挂载条件是运行时 `if`，删掉一条不会让任何既有测试变红——功能照常，
+    /// 只是少一层攻击面收敛（与 `capability_gates_census` 同一类只能源码级断言的接线）。
+    /// 这里把生产代码里真实的 `if … merge` 逐条抽出来，与 MODULE_CAP_GATES 对照：
+    /// 少挂一个域、把能力位写错、表名写错、开关被删，全都红。
+    #[test]
+    fn module_gates_match_wired_routers() {
+        let prod = crate::test_support::production_source(include_str!("routes.rs"));
+        // 生产段里只应有这一处开关（注释/test 段已被剥离），否则改了开关名守卫会恒绿。
+        assert_eq!(prod.matches("PANEL_STRICT_MODULES").count(), 1,
+            "严格模式开关必须恰好读一次环境变量");
+
+        fn wired(prod: &str) -> Vec<(String, String)> {
+            const NEEDLE: &str = "module_cap_enabled(&state, cap_keys::";
+            let mut out = Vec::new();
+            let mut rest = prod;
+            while let Some(i) = rest.find(NEEDLE) {
+                rest = &rest[i + NEEDLE.len()..];
+                let cap_end = rest.find(')').expect("能力位调用必须闭合");
+                let cap = &rest[..cap_end];
+                let after = &rest[cap_end..];
+                let m = after.find(".merge(").expect("能力位判断后必须紧跟 merge");
+                let mrest = &after[m + ".merge(".len()..];
+                let end = mrest.find(')').expect("merge 调用必须闭合");
+                out.push((mrest[..end].to_string(), cap.to_string()));
+                rest = mrest;
+            }
+            out
+        }
+        let mut actual = wired(&prod);
+        let mut expected: Vec<(String, String)> = MODULE_CAP_GATES
+            .iter()
+            .map(|(router, cap, _)| (router.to_string(), cap.to_string()))
+            .collect();
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected,
+            "严格模式的 if-merge 与 MODULE_CAP_GATES 必须逐条一致：\n实际 {actual:?}\n期望 {expected:?}");
+
+        let caps_src = include_str!("../../panel-core/src/lib.rs");
+        for (router, _, cap_value) in MODULE_CAP_GATES {
+            assert!(prod.contains(&format!("let {router} = Router::new()")),
+                "门控表里的 `{router}` 没有对应的 Router 定义");
+            assert!(caps_src.contains(&format!("\"{cap_value}\"")),
+                "门控表里的能力位 `{cap_value}` 不在 panel_core::cap_keys 中");
+        }
+    }
+
+    /// P1-9 行为：**关闭某域后该域所有端点 404**，其余域与默认模式不动。
+    ///
+    /// 未认证请求即可区分：路由存在 → require_auth 401；路由没挂 → fallback 404。
+    /// 这样不必构造合法会话，也不依赖任何 handler 的业务返回。
+    #[tokio::test]
+    async fn strict_mode_unmounts_disabled_module() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        async fn status(app: &axum::Router, uri: &str) -> axum::http::StatusCode {
+            app.clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .expect("Router 应能处理请求")
+                .status()
+        }
+        fn state_with_cap_off(cap: &str) -> Shared {
+            let mut st = crate::test_support::mock_app_state();
+            st.capabilities.insert(cap.to_string(), panel_core::Capability::no("forced_off"));
+            std::sync::Arc::new(st)
+        }
+
+        let off = state_with_cap_off(cap_keys::SCHEDULER_MANAGE);
+        let strict = build_router_with(off.clone(), true);
+        let normal = build_router_with(off, false);
+
+        assert_eq!(status(&strict, "/api/v1/cron/jobs").await, StatusCode::NOT_FOUND,
+            "严格模式下 scheduler.manage 不支持 → 整个 cron 域不该注册");
+        assert_eq!(status(&normal, "/api/v1/cron/jobs").await, StatusCode::UNAUTHORIZED,
+            "同一状态、非严格模式下路由仍在（401 证明它挂在 require_auth 之后）");
+        assert_eq!(status(&strict, "/api/v1/settings").await, StatusCode::UNAUTHORIZED,
+            "严格模式不得误伤未关闭的域");
+
+        let term_off = state_with_cap_off(cap_keys::TERMINAL_MANAGE);
+        let strict_term = build_router_with(term_off.clone(), true);
+        let normal_term = build_router_with(term_off, false);
+        assert_eq!(status(&strict_term, "/api/v1/terminal").await, StatusCode::NOT_FOUND,
+            "终端是独立子路由，严格模式同样要摘掉");
+        assert_ne!(status(&normal_term, "/api/v1/terminal").await, StatusCode::NOT_FOUND,
+            "非严格模式终端仍挂载");
+    }
+
+    /// 默认模式是既有部署的兼容底线：所有域都必须在，一个都不能被严格模式误裁。
+    #[tokio::test]
+    async fn default_mode_keeps_all_module_routers_mounted() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let app = build_router_with(std::sync::Arc::new(crate::test_support::mock_app_state()), false);
+        for uri in [
+            "/api/v1/processes", "/api/v1/services", "/api/v1/sites",
+            "/api/v1/firewall/status", "/api/v1/cron/jobs", "/api/v1/logs/sources",
+            "/api/v1/db/engines", "/api/v1/containers", "/api/v1/terminal",
+        ] {
+            let res = app.clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .expect("Router 应能处理请求");
+            assert_ne!(res.status(), StatusCode::NOT_FOUND,
+                "{uri} 在默认模式下不该被摘掉（严格模式必须显式 opt-in）");
+        }
     }
 
     /// ⭐⭐ **能力门接线普查**（二轮审计 P1-22）。

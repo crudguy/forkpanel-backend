@@ -307,6 +307,17 @@ cargo build -p panel-cli --release --features panel-os/force-mock
 panel serve                       # 监听地址取自 config.toml 的 [server].bind / port（dev 默认 2083）
 ```
 
+### 生产模式：按能力位裁掉未启用模块（可选）
+
+`PANEL_STRICT_MODULES=1 panel serve` 开启严格挂载：启动期探测为不支持的能力域
+（服务、进程、站点、防火墙、任务、日志、数据库、容器、终端）在路由层**整组不注册**，
+该域所有端点返回统一结构化 404；前端能力矩阵同步置灰，两侧口径一致。
+
+默认关闭：端点仍注册，handler 按能力位返回 `501 Unsupported`，便于诊断为什么不能用。
+只有明确要缩小攻击面的部署才打开——能力位来自运行期探测，容器 daemon 临时不可达
+这类瞬时波动在严格模式下会让整域端点消失。域与能力位的对应关系由
+`routes::MODULE_CAP_GATES` 与源码守卫 `module_gates_match_wired_routers` 双向钉住。
+
 ## 接口契约
 
 - 唯一事实源：`docs/api/openapi.yaml`（OpenAPI 3.1）。
