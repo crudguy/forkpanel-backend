@@ -165,5 +165,40 @@ else
   fi
 fi
 
+# 8) 定位声明：两份 README 必须写清「未实施范围」，避免评审把设计稿当成可用功能
+#    （12-19 复盘 §6 明确要求）。只钉「声明存在且列出各项」，不钉措辞与理由——
+#    点名式文档断言会随需求演化失效，真实能力由代码/契约守卫负责。
+SCOPE_HEAD='## 产品定位与未实施范围'
+SCOPE_ITEMS=(多节点纳管 插件 多租户 无状态 i18n GPU SMART FTS5)
+scope_doc_check() { # $1=README 路径, $2=标签
+  local r="$1" tag="$2" section it missing=''
+  if [ ! -f "$r" ]; then
+    bad "$tag：缺少 README——定位声明无法核对"
+    return
+  fi
+  section="$(awk -v h="$SCOPE_HEAD" 'index($0,h)==1{f=1;next} /^## /{f=0} f' "$r")"
+  if [ -z "$section" ]; then
+    bad "$tag：找不到「$SCOPE_HEAD」小节（或小节为空）——标题/正则已失效，这条会恒绿"
+    return
+  fi
+  for it in "${SCOPE_ITEMS[@]}"; do
+    case "$section" in
+      *"$it"*) ;;
+      *) missing="$missing $it" ;;
+    esac
+  done
+  if [ -n "$missing" ]; then
+    bad "$tag：未实施范围漏项：$missing"
+  else
+    ok "$tag：未实施范围声明齐全（${#SCOPE_ITEMS[@]} 项）"
+  fi
+}
+scope_doc_check "$HERE/README.md" '后端 README'
+if [ -d "$FE" ]; then
+  scope_doc_check "$FE/README.md" '前端 README'
+else
+  printf '  [skip] 前端仓不在 %s，跳过定位声明核对\n' "$FE"
+fi
+
 [ $fail -eq 0 ] || exit 1
 echo "PASS：文档 ↔ 代码一致性通过"
