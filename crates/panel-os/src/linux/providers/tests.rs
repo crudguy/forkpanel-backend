@@ -344,6 +344,43 @@ use super::*;
         assert!(!off.contains("limit_conn"), "未配置连接数上限就不该出现 limit_conn：\n{off}");
     }
 
+    /// 429 的 Retry-After 响应头（第一波①）：只在**真正**可能产生 429 的站点
+    /// （限速或并发上限至少开了一项）才生成；纯拦截规则（ua/sqli/xss/trav）从不
+    /// 产生 429，不该附带这条 map + add_header（非 429 响应会白挂一个空值头）。
+    ///
+    /// `always` 是硬约束：nginx 的 add_header 默认对 4xx 状态码**不发**（只有
+    /// 200/204/206/3xx），缺了 always 就形同虚设。负向对照：删掉 map 或 add_header
+    /// 任一断言即红。
+    #[test]
+    fn retry_after_is_rendered_only_when_a_429_source_is_configured() {
+        // 开限速 → http 级 map + server 级 add_header 必须都在，且 map 先于 server
+        let s = spec_waf(WafProfile::Basic, Some(10), 20);
+        let out = render_nginx(&s);
+        let map = out.find("map $status $panel_example_com_retry").expect("应有 429 → Retry-After 的 map");
+        let srv = out.find("server {").expect("应有 server 块");
+        assert!(map < srv, "map 是 http 级指令，必须排在 server 之前：\n{out}");
+        assert!(out.contains("map $status $panel_example_com_retry { default \"\"; 429 \"1\"; }"),
+            "map 的取值表必须钉死（429 才发 1）：\n{out}");
+        assert!(out.contains("add_header Retry-After $panel_example_com_retry always;"),
+            "缺 always 时 429 响应不携带该头，功能形同虚设：\n{out}");
+
+        // 只开并发上限、不开限速 → 同样生成（429 来源是 limit_conn）
+        let mut s2 = spec_waf(WafProfile::Basic, None, 0);
+        s2.waf.as_mut().unwrap().conn_max = Some(32);
+        let out2 = render_nginx(&s2);
+        assert!(out2.contains("add_header Retry-After $panel_example_com_retry always;"),
+            "并发上限产生的 429 也须携带 Retry-After：\n{out2}");
+
+        // 负向：纯拦截规则（无限速、无并发上限）→ 整条链不出现
+        let off = render_nginx(&spec_waf(WafProfile::Basic, None, 0));
+        assert!(!off.contains("Retry-After"), "无限速/并发上限时不该出现 Retry-After：\n{off}");
+        assert!(!off.contains("_retry"), "同上，map 变量也不该出现：\n{off}");
+
+        // 再反一遍：无 WAF 站点（连 map 都没有）同样不得泄漏
+        let bare = render_nginx(&spec_static());
+        assert!(!bare.contains("Retry-After"), "未开 WAF 时不得出现 Retry-After：\n{bare}");
+    }
+
     /// P1-6b：开了 access log 时，每条 `return` 前必须 `set $fw_hit`，且日志格式
     /// 必须带上该变量——否则威胁日志只能看到同色 403，无法归因。
     ///

@@ -1063,6 +1063,19 @@ pub(super) fn render_waf_http(
         o.push_str(&format!("limit_conn_zone $binary_remote_addr zone={t}_conn:10m;\n"));
         o.push_str("limit_conn_status 429;\n");
     }
+    // ── 429 Retry-After（第一波①）──
+    // 只在**真正**可能产生 429 时生成（限速或并发上限至少开了一项）：
+    //   - 只有拦截规则（ua/sqli/xss/trav/method/noua）的站点从不返回 429，
+    //     生成这条 map + add_header 就是给每个响应都多挂一个空值头的开销；
+    //   - `always` 标志是**必须**的：nginx 的 add_header 默认只对 2xx/3xx/200/204/206/3xx
+    //     发送，不带 always 时 429 响应恰恰**不携带**这个头——功能直接失效。
+    //   - `default ""`（空串）：非 429 响应时该头为**空值**，nginx 对空值的 add_header
+    //     一律不发送，行为与"没写这条"完全一致，零副作用。
+    if w.rate_per_sec.is_some() || w.conn_max.is_some() {
+        o.push_str(&format!(
+            "map $status ${t}_retry {{ default \"\"; 429 \"1\"; }}\n"
+        ));
+    }
     o.push('\n');
     o
 }
@@ -1177,6 +1190,12 @@ pub(super) fn render_waf_server(server_names: &[String], w: &WafSpec) -> String 
     }
     if let Some(n) = w.conn_max {
         o.push_str(&format!("    limit_conn {t}_conn {n};\n"));
+    }
+    // 429 响应附带 Retry-After: 1（与 http 级 `${t}_retry` map 配对；只在真正
+    // 有 429 来源时才生成，见 render_waf_http）。`always` 必须——没有它 nginx
+    // 对 429 状态码根本不发 add_header，功能形同虚设。
+    if w.rate_per_sec.is_some() || w.conn_max.is_some() {
+        o.push_str(&format!("    add_header Retry-After ${t}_retry always;\n"));
     }
 
     o
