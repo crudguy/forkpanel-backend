@@ -65,18 +65,25 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 
-# ---- 运行器：在伪 root 下跑 get-panel.sh（--no-install），捕获输出与退出码 ----
+# ---- 运行器：跑 get-panel.sh（--no-install），捕获输出与退出码 ----
 # 统一把 PANEL_CACHE_DIR 关进 $ROOT/cache，避免 E2E 触碰真实 /var/cache 或 $HOME。
+# 不用 unshare -r：GitHub Actions 等 CI 环境可能禁用 userns；脚本本身不需要真 root，
+# 且 GNU tar 作为普通用户解包时默认不还原归档 uid/gid。
 run_gp() {  # run_gp [--install] <env 赋值...>；默认 --no-install
   local extra=(--no-install)
   if [ "${1:-}" = "--install" ]; then extra=(); shift; fi
-  OUT="$(unshare -r env "$@" PANEL_CACHE_DIR="$ROOT/cache" bash "$GP" "${extra[@]}" 2>&1)"; RC=$?
+  OUT="$(env "$@" PANEL_CACHE_DIR="$ROOT/cache" bash "$GP" "${extra[@]}" 2>&1)"; RC=$?
 }
 
 pass=0; fail=0
 check() {  # check <名称> <表达式>
   if eval "$2"; then echo "  PASS  $1"; pass=$((pass+1));
-  else echo "  FAIL  $1"; fail=$((fail+1)); fi
+  else
+    echo "  FAIL  $1"; fail=$((fail+1))
+    echo "    ---- diag (rc=${RC:-?}) ----"
+    printf '%s\n' "${OUT:-}" | tail -20 | sed 's/^/    | /'
+    echo "    --------------------------"
+  fi
 }
 
 echo "==> 场景 1+2：死源 → 好源 回退并成功（同一次运行，覆盖两源都尝试）"
@@ -176,13 +183,24 @@ check "确实触发了续传（Range 服务器收到带 Range 的请求）" \
 
 echo "==> 场景 9：真跑安装路径，install.sh 必须在 bash 下执行"
 # 桩在 BASH_VERSION 缺失时退出 1；只有 get-panel.sh 显式用 bash 调用才会打印标记。
-run_gp --install "PANEL_RELEASE_BASE=http://127.0.0.1:$PORT/good" "PANEL_PUBKEY_FILE=$ROOT/test.pub.pem"
+# 安装分支要求 root；CI 里 unshare -r 可能被禁用，这里用作用域内的假 id(1) 让
+# get-panel.sh 的 root 门通过（仅本场景、仅测试进程），从而真实走到 install.sh 调用。
+FAKEBIN="$ROOT/fakebin"; mkdir -p "$FAKEBIN"
+REAL_ID="$(command -v id)"
+cat > "$FAKEBIN/id" <<SH
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-u" ]; then echo 0; else exec "$REAL_ID" "\$@"; fi
+SH
+chmod +x "$FAKEBIN/id" 
+OUT="$(env PATH="$FAKEBIN:$PATH" PANEL_RELEASE_BASE="http://127.0.0.1:$PORT/good" PANEL_PUBKEY_FILE="$ROOT/test.pub.pem" PANEL_CACHE_DIR="$ROOT/cache" bash "$GP" 2>&1)"; RC=$?
 check "正常安装 rc=0 且 install.sh 确实在 bash 下执行" \
   '[ "$RC" -eq 0 ] && printf "%s" "$OUT" | grep -q "install-ran-under-bash" && printf "%s" "$OUT" | grep -q "完成"'
 
 echo "==> 场景 10：用 sh 执行安装器必须被明确拒绝"
-OUT="$(unshare -r env PANEL_CACHE_DIR="$ROOT/cache" sh "$GP" --no-install 2>&1)"; RC=$?
-check "sh 调用退出非 0 且给出『请用 bash 执行』提示" \
+# 用显式 dash（Debian/Ubuntu 的 /bin/sh）验证拒绝路径；若无 dash 则退回 sh。
+SH_BIN="$(command -v dash 2>/dev/null || command -v sh 2>/dev/null || echo sh)"
+OUT="$(env PANEL_CACHE_DIR="$ROOT/cache" "$SH_BIN" "$GP" --no-install 2>&1)"; RC=$?
+check "sh/dash 调用退出非 0 且给出『请用 bash 执行』提示" \
   '[ "$RC" -ne 0 ] && printf "%s" "$OUT" | grep -q "请用 bash 执行"'
 
 echo

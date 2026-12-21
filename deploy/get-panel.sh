@@ -131,8 +131,8 @@ case "$(uname -m)" in
   *) echo "不支持的架构：$(uname -m)" >&2; exit 1 ;;
 esac
 
-# 需要 root
-[ "$(id -u)" -eq 0 ] || { echo "需要 root 权限（面板要管理系统服务/防火墙）。请 sudo 或 root 执行。" >&2; exit 1; }
+# 需要 root（仅真正安装时；--no-install 只下载/验签/解包，无系统写入）
+[ "${NO_INSTALL:-0}" -eq 1 ] || [ "$(id -u)" -eq 0 ] || { echo "需要 root 权限（面板要管理系统服务/防火墙）。请 sudo 或 root 执行。" >&2; exit 1; }
 
 # openssl 必需（验签）；缺失则尝试装
 if ! command -v openssl >/dev/null 2>&1; then
