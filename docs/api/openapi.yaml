@@ -1732,6 +1732,34 @@ components:
           minItems: 1
           maxItems: 5
           items: { $ref: '#/components/schemas/DashboardCardPref' }
+
+    ReadinessPayload:
+      type: object
+      required: [ready, checked, total, checks]
+      description: 首启就绪检查清单（P1-10）；ready=所有项均已勾选
+      properties:
+        ready:   { type: boolean }
+        checked: { type: integer, minimum: 0 }
+        total:   { type: integer, minimum: 0 }
+        checks:
+          type: object
+          required: [owner_created, reverse_proxy, tls, mfa, restore_drill, alert_watch]
+          properties:
+            owner_created: { type: boolean }
+            reverse_proxy: { type: boolean }
+            tls:           { type: boolean }
+            mfa:           { type: boolean }
+            restore_drill: { type: boolean }
+            alert_watch:   { type: boolean }
+        detected:
+          type: object
+          description: 后端可诚实自动判定的事实（只读提示，不覆盖人工勾选）；字段按可判定性出现
+          properties:
+            owner_created: { type: boolean }
+            tls:           { type: boolean }
+            mfa:           { type: boolean }
+            alert_watch:   { type: boolean }
+            localhost_only: { type: boolean }
     LlmTestReq:
       type: object
       description: F-02①：endpoint 仅用于与已保存值的一致性校验（不参与探测目标）；api_key 省略则回退到库里已存的密钥（Endpoint 已锁定，无外带风险），填了则优先用填的（先测后存）
@@ -5015,6 +5043,48 @@ paths:
       security: [cookieAuth, csrfHeader]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/DashboardLayout' } } } }
       responses: { '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/Envelope', properties: { data: { $ref: '#/components/schemas/DashboardLayout' } } } } } } }
+
+  /api/v1/settings/readiness:
+    get:
+      operationId: get_settings_readiness
+      tags: [settings]
+      summary: 首启就绪检查清单（P1-10，读）
+      description: |
+        返回部署硬约束清单的勾选状态与只读检测提示。缺失/损坏值回落全未勾选。
+        `detected` 仅包含后端能诚实判定的事实（tls/mfa/告警通道/localhost_only），
+        不覆盖人工勾选；无法判定的项不出现，避免假绿。仅需登录。
+      security: [cookieAuth]
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Envelope', properties: { data: { $ref: '#/components/schemas/ReadinessPayload' } } }
+    put:
+      operationId: put_settings_readiness
+      tags: [settings]
+      summary: 保存首启就绪检查清单（整体替换，需 settings.manage）
+      description: |
+        `checks` 为白名单 id -> bool 的对象（owner_created/reverse_proxy/tls/mfa/restore_drill/alert_watch）；
+        缺失 id 视为 false，未知 id / 非 bool 返回 400（不部分写入）。
+      security: [cookieAuth, csrfHeader]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [checks]
+              properties:
+                checks:
+                  type: object
+                  additionalProperties: { type: boolean }
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Envelope', properties: { data: { $ref: '#/components/schemas/ReadinessPayload' } } }
   /api/v1/settings/llm/test:
     post:
       operationId: post_settings_llm_test
