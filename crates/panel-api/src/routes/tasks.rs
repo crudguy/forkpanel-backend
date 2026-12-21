@@ -87,23 +87,21 @@ pub async fn cancel(
     AxPath(id): AxPath<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::TASK_MANAGE)?;
-    // 先确认任务存在且**处于可取消状态**：`TaskRunner::cancel` 只 UPDATE ...
-    // WHERE state IN ('queued','running') 且**丢弃 rows_changed**，对不存在的 id 也返回 Ok
-    // ⇒ 不做这层检查，"取消一个不存在的任务"会**报成功**（canceled: true），
-    // "取消一个已结束的任务"同样报成功——两种假成功（UI 会显示"已取消"）。
-    let st = state.pool.with(move |conn| {
-        conn.query_row("SELECT state FROM task_runs WHERE id = ?1", rusqlite::params![id], |r| r.get::<_, String>(0))
-            .optional()
-            .map_err(|e| PanelError::Database(e.to_string()))
-    }).await?;
-    let Some(st) = st else {
-        return Err(ApiError::not_found(format!("task {id}")));
-    };
-    if !matches!(st.as_str(), "queued" | "running") {
-        return Err(ApiError::conflict(format!("任务已结束（{st}），无法取消")));
+    // 原子取消：由 `TaskRunner::cancel` 一条 UPDATE（WHERE state IN ('queued','running')）
+    // 的 rows_changed 判定结果，不再「先查状态、再更新」——两段式之间任务可能刚好自己
+    // 结束，旧写法会返回 canceled:true 的假成功。0 行时回查当前状态给出精确错误。
+    let canceled = state.tasks.cancel(id).await.map_err(ApiError::from)?;
+    if !canceled {
+        let st = state.pool.with(move |conn| {
+            conn.query_row("SELECT state FROM task_runs WHERE id = ?1", rusqlite::params![id], |r| r.get::<_, String>(0))
+                .optional()
+                .map_err(|e| PanelError::Database(e.to_string()))
+        }).await?;
+        return match st {
+            None => Err(ApiError::not_found(format!("task {id}"))),
+            Some(st) => Err(ApiError::conflict(format!("任务已结束（{st}），无法取消"))),
+        };
     }
-    // 只置状态位；任务体在检查点优雅退出（强杀会留下半个副作用）
-    state.tasks.cancel(id).await.map_err(ApiError::from)?;
     audit(&state, &s, "task.cancel", &id.to_string(), "ok").await;
     Ok(ok(serde_json::json!({ "id": id, "canceled": true })))
 }

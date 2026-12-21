@@ -117,19 +117,20 @@ pub fn prune_audit(conn: &Connection, retention_days: u32, max_rows: u64) -> Res
     Ok(WriteAck { rows_changed: changed })
 }
 
-/// 修剪后把哈希链锚点收敛到当前链尾（035）。
+/// 修剪后核对哈希链锚点（035），绝不无条件重写锚点。
 ///
-/// 为什么必须做：锚点记着"链曾经到过哪一条"。正常修剪删的是**最老**的行，
-/// 锚点指向最新那条，所以一般不受影响——那次直连比较会直接短路返回，不写库。
+/// # 为什么必须收紧（2026-12-21 复盘 P1）
+/// 旧实现只要发现链尾与锚点不一致，就把锚点无条件 upsert 成当前 head。攻击者
+/// 删掉尾部若干条后，下一次定时清理会把锚点"合法化"成截断后的新尾部，`verify()`
+/// 的锚点检查随之通过——锚点存在的唯一目的（即使尾部被整段删除也能发现）被
+/// 定期自动抹除。
 ///
-/// 真正的风险在另一个方向：行数上限逻辑是「删最老的」，但如果某次修剪把
-/// 链尾那条也扫掉了（例如 max_rows 被设得极小、或时间窗跨过全部记录），
-/// 锚点就成了指向不存在行的悬空引用，`verify()` 会永远报"尾部被截断"，
-/// 把**正常的保留期清理**误报成攻击。运维一旦习惯了"这个红是误报"，
-/// 真正被篡改时也会被忽略——假红比没检测更毒。
+/// 正常修剪只删最旧的行，而 `append` 每次都会把锚点推进到最新一条，因此修剪后
+/// 链尾与锚点本应一致；不一致只可能是尾部被截断/篡改，或锚点被改动。这种情况
+/// 下拒绝重写锚点并告警（保留证据），让 `verify()` 如实报 Broken。
 ///
-/// 因此策略是「只在链尾与锚点不一致时收敛」。修剪导致的收敛是可解释的：
-/// 收敛前库内最后一条链上记录本身能完整校验通过；被攻击者截断则不会。
+/// 唯一允许写入的是锚点行缺失（老库升级或锚点表被清空后首次补写）：此时以当前
+/// 链尾建立锚点。
 pub fn rebase_audit_anchor(conn: &Connection) -> Result<()> {
     let head: Option<(i64, String)> = conn
         .query_row(
@@ -140,7 +141,7 @@ pub fn rebase_audit_anchor(conn: &Connection) -> Result<()> {
         .optional()
         .map_err(|e| PanelError::Database(format!("rebase anchor: read head: {e}")))?;
 
-    // 空链（新库/从未上链）什么都不做
+    // 空链（新库/从未上链/全量清理）什么都不做
     let Some((id, hash)) = head else { return Ok(()) };
 
     let cur: Option<(i64, String)> = conn
@@ -152,11 +153,21 @@ pub fn rebase_audit_anchor(conn: &Connection) -> Result<()> {
         .optional()
         .map_err(|e| PanelError::Database(format!("rebase anchor: read anchor: {e}")))?;
 
-    // 一致就不写：省一次写，也让"锚点被改过"这件事保持可辨识
-    if matches!(&cur, Some((cid, ch)) if *cid == id && ch == &hash) {
-        return Ok(());
+    match cur {
+        // 一致（正常修剪后的常态）：不写
+        Some((cid, ch)) if cid == id && ch == hash => return Ok(()),
+        // 不一致：拒绝改写锚点，保留证据。尾部截断/锚点被改都会落到这里。
+        Some((cid, ch)) => {
+            eprintln!(
+                "[error] 审计链尾与锚点不一致：锚点 id={cid} hash={ch}，链尾 id={id} hash={hash}；\
+                 拒绝重写锚点（尾部可能被截断，请运行审计校验）"
+            );
+            return Ok(());
+        }
+        None => {}
     }
 
+    // 锚点行缺失时才建立锚点（首次上链/迁移补写）
     conn.execute(
         "INSERT INTO audit_hash_anchor(id, last_id, last_hash, updated_ts) VALUES(1, ?1, ?2, ?3)
          ON CONFLICT(id) DO UPDATE SET last_id = ?1, last_hash = ?2, updated_ts = ?3",
@@ -482,10 +493,9 @@ mod tests {
         assert_eq!((lid, lhash.as_str()), (3, "hash3"), "锚点仍应指向链尾 id=3");
     }
 
-    /// 链尾被修剪扫掉时锚点必须收敛——否则 verify 会永远报「尾部被截断」，
-    /// 把正常保留期清理误报成攻击（假红会让人忽略真红）。
+    /// 全部过期被清空时链尾为空：锚点保留原值（无从收敛），函数不能 panic、不能写坏。
     #[test]
-    fn rebase_follows_head_when_tail_was_pruned() {
+    fn rebase_keeps_anchor_when_all_rows_pruned() {
         let c = audit_db_with_chain();
         let now = now_unix();
         push_chained(&c, 1, now - 200 * 86_400);
@@ -534,5 +544,46 @@ mod tests {
         rebase_audit_anchor(&c).unwrap();
         let n: i64 = c.query_row("SELECT count(*) FROM audit_hash_anchor", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0, "无链值时不该写锚点");
+    }
+
+    /// 尾部截断后跑清理：锚点绝不能被「合法化」到截断后的链尾。
+    /// 旧实现在这里无条件 upsert，verify 的尾部截断检测被静默架空。
+    #[test]
+    fn rebase_refuses_to_wash_anchor_after_tail_truncation() {
+        let c = audit_db_with_chain();
+        let now = now_unix();
+        push_chained(&c, 1, now - 300);
+        push_chained(&c, 2, now - 200);
+        push_chained(&c, 3, now - 100);
+        // 模拟攻击者删掉尾部 id=3（绕过 append-only 触发器）
+        c.execute("DELETE FROM audit_log WHERE id = 3", []).unwrap();
+
+        rebase_audit_anchor(&c).unwrap();
+
+        let (lid, lhash): (i64, String) = c
+            .query_row("SELECT last_id, last_hash FROM audit_hash_anchor WHERE id=1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(
+            (lid, lhash.as_str()),
+            (3, "hash3"),
+            "锚点必须保留原链尾，不得被截断后的 head 洗白"
+        );
+    }
+
+    /// 锚点行缺失时允许以当前链尾补写（首次上链/迁移补写）。
+    #[test]
+    fn rebase_initializes_missing_anchor_from_head() {
+        let c = audit_db_with_chain();
+        push_chained(&c, 1, now_unix() - 100);
+        c.execute("DELETE FROM audit_hash_anchor", []).unwrap();
+
+        rebase_audit_anchor(&c).unwrap();
+
+        let lid: i64 = c
+            .query_row("SELECT last_id FROM audit_hash_anchor WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(lid, 1, "锚点缺失时应以当前链尾补写");
     }
 }

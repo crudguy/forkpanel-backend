@@ -93,9 +93,11 @@ fn serialize(entries: &[Entry]) -> String {
         match e {
             Entry::Raw(line) => { s.push_str(line); s.push('\n'); }
             Entry::Job { id, user, expr, command, enabled, max_overlap } => {
-                // P2-3 防重入：max_overlap<=1 且宿主有 flock 时，用互斥锁包裹命令。
+                // P2-3 防重入：max_overlap==1 且宿主有 flock 时，用互斥锁包裹命令。
                 // max_overlap==0（不限制）或 >1（OS 级并发计数未实装）→ 裸命令。
-                let body = if *max_overlap <= 1 && Bin::Flock.available() {
+                // ⚠ 必须严格 `== 1`：此前写作 `<= 1`，把 0（不限制）也包成 flock，
+                // 与注释/受理语义相反——重叠执行被 `flock -n … || true` 静默跳过。
+                let body = if *max_overlap == 1 && Bin::Flock.available() {
                     wrap_overlap_guard(id, command)
                 } else {
                     command.clone()
@@ -563,5 +565,31 @@ mod tz_tests {
     fn overlap_guard_not_applied_to_plain_command() {
         // 非本模块生成的包裹形式不识别 → 整行作为命令，max_overlap 默认 1
         assert_eq!(unwrap_overlap_guard("0 9 * * * /usr/bin/backup.sh"), None);
+    }
+
+    /// 回归（复盘 P1）：`max_overlap=0`（不限制）不得被 flock 包裹——
+    /// 此前 `<= 1` 把 0 也包成互斥，重叠执行被 `flock -n … || true` 静默跳过。
+    #[test]
+    fn serialize_does_not_wrap_unlimited_overlap() {
+        if !super::Bin::Flock.available() {
+            eprintln!("[skip] 宿主无 flock，跳过 serialize 包裹断言");
+            return;
+        }
+        let mk = |mo: u32| super::Entry::Job {
+            id: "job1".into(),
+            user: "root".into(),
+            expr: "0 3 * * *".into(),
+            command: "echo hi".into(),
+            enabled: true,
+            max_overlap: mo,
+        };
+        let out0 = super::serialize(&[mk(0)]);
+        assert!(out0.contains("0 3 * * * echo hi"), "max_overlap=0 应为裸命令：{out0}");
+        assert!(!out0.contains("flock -n"), "max_overlap=0 不得被 flock 包裹：{out0}");
+        let out1 = super::serialize(&[mk(1)]);
+        assert!(
+            out1.contains("flock -n /run/lock/panel-cron-job1"),
+            "max_overlap=1 应被包裹：{out1}"
+        );
     }
 }

@@ -239,7 +239,13 @@ impl FileProvider for LinuxFileProvider {
         tokio::task::spawn_blocking(move || {
             let md = std::fs::symlink_metadata(&a)
                 .map_err(|e| PanelError::Io(e.to_string()))?;
-            if md.file_type().is_dir() {
+            if md.file_type().is_symlink() {
+                // 顶层符号链接也不跟随：重建链接本身（否则 fs::copy 会把目标内容物化过来）
+                let target = std::fs::read_link(&a)
+                    .map_err(|e| PanelError::Io(format!("read_link {}: {e}", a.display())))?;
+                std::os::unix::fs::symlink(&target, &b)
+                    .map_err(|e| PanelError::Io(format!("symlink {}: {e}", b.display())))
+            } else if md.file_type().is_dir() {
                 copy_dir_recursive(&a, &b)
             } else {
                 std::fs::copy(&a, &b).map(|_| ())
@@ -317,22 +323,81 @@ fn count_entries(dir: &Path, cap: usize) -> Result<usize> {
             let e = e.map_err(|e| PanelError::Io(e.to_string()))?;
             n += 1;
             if n > cap { return Ok(n); }
-            let md = e.metadata().map_err(|e| PanelError::Io(e.to_string()))?;
-            if md.is_dir() { stack.push(e.path()); }
+            // symlink_metadata：不跟随符号链接（否则 `link -> 祖先` 会让计数无限循环）。
+            // 只有真实目录才入栈，链接本身算一个条目、不再下钻。
+            let md = std::fs::symlink_metadata(e.path())
+                .map_err(|e| PanelError::Io(e.to_string()))?;
+            if md.file_type().is_dir() { stack.push(e.path()); }
         }
     }
     Ok(n)
 }
 
+/// 递归复制目录。**不跟随符号链接**：链接按原样重建（目标文本照抄）。
+///
+/// 之前这里用 `e.metadata()`（跟随链接）判类型 + `fs::copy`（跟随链接）复制内容：
+/// ① 目录内一个指向 `/etc/shadow`（或授权根之外）的符号链接，就能把目标内容
+///    物化成普通文件复制进来，绕过顶层 `ensure_not_sensitive` 与沙箱边界；
+/// ② 自环/互环链接会让递归永不终止（栈溢出/占满 blocking 池）。
+/// 现在用 `symlink_metadata` 分类型、链接只重建自身，并加条目上限 + (dev, ino)
+/// 环检测。
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    let mut budget = MAX_REMOVE_ENTRIES;
+    let mut stack = Vec::new();
+    copy_dir_inner(src, dst, &mut budget, &mut stack)
+}
+
+fn copy_dir_inner(
+    src: &Path,
+    dst: &Path,
+    budget: &mut usize,
+    stack: &mut Vec<(u64, u64)>,
+) -> Result<()> {
+    let dir_md = std::fs::symlink_metadata(src)
+        .map_err(|e| PanelError::Io(format!("copy {}: {e}", src.display())))?;
+    if !dir_md.is_dir() {
+        return Err(PanelError::Validation {
+            field: "path",
+            reason: format!("not a directory: {}", src.display()),
+        });
+    }
+    let key = (dir_md.dev(), dir_md.ino());
+    if stack.contains(&key) {
+        return Err(PanelError::Validation {
+            field: "path",
+            reason: format!("directory cycle detected at {}", src.display()),
+        });
+    }
+    stack.push(key);
+
     std::fs::create_dir_all(dst).map_err(|e| PanelError::Io(e.to_string()))?;
     for e in std::fs::read_dir(src).map_err(|e| PanelError::Io(e.to_string()))? {
         let e = e.map_err(|e| PanelError::Io(e.to_string()))?;
+        if *budget == 0 {
+            return Err(PanelError::Validation {
+                field: "path",
+                reason: format!("directory has >{MAX_REMOVE_ENTRIES} entries, refused"),
+            });
+        }
+        *budget -= 1;
+        let from = e.path();
         let t = dst.join(e.file_name());
-        let md = e.metadata().map_err(|e| PanelError::Io(e.to_string()))?;
-        if md.is_dir() { copy_dir_recursive(&e.path(), &t)?; }
-        else { std::fs::copy(e.path(), &t).map_err(|e| PanelError::Io(e.to_string()))?; }
+        let md = std::fs::symlink_metadata(&from)
+            .map_err(|e| PanelError::Io(e.to_string()))?;
+        if md.file_type().is_symlink() {
+            // 只复制链接本身，绝不读取/拷贝链接目标内容
+            let target = std::fs::read_link(&from)
+                .map_err(|e| PanelError::Io(format!("read_link {}: {e}", from.display())))?;
+            std::os::unix::fs::symlink(&target, &t)
+                .map_err(|e| PanelError::Io(format!("symlink {}: {e}", t.display())))?;
+        } else if md.is_dir() {
+            copy_dir_inner(&from, &t, budget, stack)?;
+        } else if md.is_file() {
+            std::fs::copy(&from, &t).map_err(|e| PanelError::Io(e.to_string()))?;
+        }
+        // 其余类型（FIFO/套接字/设备）跳过：不做会阻塞的打开/拷贝
     }
+    stack.pop();
     Ok(())
 }
 
@@ -460,6 +525,35 @@ mod tests {
         assert_eq!(names(&flat), vec!["big.bin", "small.bin", "adir", "zdir"],
             "dirs_first=false 时不得分组，纯按 sort 键排");
 
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// 回归（复盘 P1）：复制目录时不得跟随符号链接——
+    /// ① 链接目标内容不能被物化成普通文件（否则击穿敏感黑名单）；
+    /// ② 自环链接不得让递归无限进行。
+    #[tokio::test]
+    async fn copy_dir_does_not_follow_symlinks() {
+        let d = std::env::temp_dir().join(format!("panel-cp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let src = d.join("src");
+        let dst = d.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        let secret = d.join("secret.txt");
+        std::fs::write(&secret, b"TOP-SECRET").unwrap();
+        std::os::unix::fs::symlink(&secret, src.join("leak")).unwrap();
+        // 自环：src/loop -> src
+        std::os::unix::fs::symlink(&src, src.join("loop")).unwrap();
+
+        let p = LinuxFileProvider;
+        let from = unsafe { SafePath::from_raw(src.clone()) };
+        let to = unsafe { SafePath::from_raw(dst.clone()) };
+        p.copy(&from, &to).await.unwrap();
+
+        let leak = dst.join("leak");
+        let md = std::fs::symlink_metadata(&leak).unwrap();
+        assert!(md.file_type().is_symlink(), "链接应保持为链接，不得被物化成普通文件");
+        let loop_md = std::fs::symlink_metadata(dst.join("loop")).unwrap();
+        assert!(loop_md.file_type().is_symlink(), "自环链接应按原样重建，不得无限递归");
         std::fs::remove_dir_all(&d).ok();
     }
 }

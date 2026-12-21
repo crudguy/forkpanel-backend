@@ -221,16 +221,20 @@ pub(crate) fn check_caddy_waf_compat(
     }
     let Some(w) = waf else { return Ok(()) };
     if w.conn_max.is_some() {
-        return Err(ApiError::bad_request(
-            "waf.conn_max",
+        return Err(ApiError::new(
+            10009,
+            StatusCode::NOT_IMPLEMENTED,
             "当前 Web 服务器为 Caddy：标准版不支持并发连接数限制，此项不可用",
-        ));
+        )
+        .with_detail(serde_json::json!({ "field": "waf.conn_max" })));
     }
     if w.observe {
-        return Err(ApiError::bad_request(
-            "waf.observe",
+        return Err(ApiError::new(
+            10009,
+            StatusCode::NOT_IMPLEMENTED,
             "当前 Web 服务器为 Caddy：观察模式不受支持（会变成直接拦截），请先关闭观察模式",
-        ));
+        )
+        .with_detail(serde_json::json!({ "field": "waf.observe" })));
     }
     Ok(())
 }

@@ -358,7 +358,17 @@ pub(crate) mod test_support {
         let dir = std::env::temp_dir().join(format!("panel-captest-{}-{}", std::process::id(), n));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
-        build_state(std::sync::Arc::new(panel_os::mock::MockOsAdapter::new()), dir)
+        build_state(std::sync::Arc::new(panel_os::mock::MockOsAdapter::new()), dir, panel_core::Tier::Nano)
+    }
+
+    /// 指定档位的 mock 状态（如 `Standard`：`persist_history()` 为真，可测 history 端点）。
+    pub fn mock_app_state_with_tier(tier: panel_core::Tier) -> crate::AppState {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("panel-captest-tier-{}-{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        build_state(std::sync::Arc::new(panel_os::mock::MockOsAdapter::new()), dir, tier)
     }
 
     /// 供行为测试预置防火墙规则（复现「已有 deny 挡住新 allow」等真实交互）。
@@ -370,15 +380,15 @@ pub(crate) mod test_support {
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let mock_os = panel_os::mock::MockOsAdapter::new();
         for r in rules { mock_os.mock_firewall().seed_rule(r); }
-        build_state(std::sync::Arc::new(mock_os), dir)
+        build_state(std::sync::Arc::new(mock_os), dir, panel_core::Tier::Nano)
     }
 
     fn build_state(
         os: std::sync::Arc<dyn panel_os::OsAdapter>,
         dir: std::path::PathBuf,
+        tier: panel_core::Tier,
     ) -> crate::AppState {
         let db_path = dir.join("t.db");
-        let tier = panel_core::Tier::Nano;
         {
             let mut c = panel_db::open(&db_path, tier, "NORMAL").unwrap();
             panel_db::migrate::apply(&mut c).unwrap();

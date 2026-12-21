@@ -276,9 +276,16 @@ async fn send_json(sink: &mut SplitSink<WebSocket, Message>, v: &Value) -> bool 
 fn parse_resize(text: &str) -> Option<(u16, u16)> {
     let v: Value = serde_json::from_str(text).ok()?;
     if v.get("t").and_then(|x| x.as_str()) != Some("resize") { return None; }
-    let cols = v.get("cols").and_then(|x| x.as_u64()).unwrap_or(DEFAULT_COLS as u64) as u16;
-    let rows = v.get("rows").and_then(|x| x.as_u64()).unwrap_or(DEFAULT_ROWS as u64) as u16;
-    Some((cols, rows))
+    // 不用 `as u16` 强转：超大值（如 70000）会静默 wrap 成小值（4464）发给 PTY，
+    // 把终端布局弄乱。超出 u16 或为 0 一律回退默认值。
+    let dim = |key: &str, default: u16| -> u16 {
+        v.get(key)
+            .and_then(|x| x.as_u64())
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(default)
+    };
+    Some((dim("cols", DEFAULT_COLS), dim("rows", DEFAULT_ROWS)))
 }
 
 #[cfg(test)]
@@ -307,6 +314,15 @@ mod tests {
         assert_eq!(parse_resize(r#"{"t":"resize","cols":120,"rows":40}"#), Some((120, 40)));
         // 缺字段回退默认，不报错
         assert_eq!(parse_resize(r#"{"t":"resize"}"#), Some((DEFAULT_COLS, DEFAULT_ROWS)));
+        // 超大值不能 wrap 成小值；0 也不是合法尺寸
+        assert_eq!(
+            parse_resize(r#"{"t":"resize","cols":70000,"rows":0}"#),
+            Some((DEFAULT_COLS, DEFAULT_ROWS)),
+        );
+        assert_eq!(
+            parse_resize(r#"{"t":"resize","cols":65536,"rows":1}"#),
+            Some((DEFAULT_COLS, 1)),
+        );
         // 非 resize 控制帧忽略
         assert_eq!(parse_resize(r#"{"t":"ping"}"#), None);
         // 脏帧（非 JSON）忽略

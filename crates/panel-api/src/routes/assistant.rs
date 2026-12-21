@@ -581,6 +581,49 @@ fn ipv4_at(ch: &[char], i: usize) -> Option<usize> {
     Some(j)
 }
 
+/// IPv6 地址（完整 / `::` 压缩 / 内嵌 IPv4）。用 std 的 `Ipv6Addr` 解析做判据，
+/// 零新增依赖且覆盖所有合法写法。返回结束位置（不含）。
+///
+/// 为什么需要：`redact_for_llm` 之前只认 IPv4，日志里的 `2001:db8::1` 这类
+/// IPv6 地址会原样外发给第三方 LLM，与披露文案「脱敏 IP 地址」不符。
+fn ipv6_at(ch: &[char], i: usize) -> Option<usize> {
+    // 前边界：不从更长 hex / 地址串中段开始
+    if i > 0 && (ch[i - 1].is_ascii_hexdigit() || ch[i - 1] == ':' || ch[i - 1] == '.') {
+        return None;
+    }
+    // 最短合法 IPv6 是 `::`（2 字符）
+    if i + 1 >= ch.len() { return None; }
+    let mut j = i;
+    let mut colons = 0usize;
+    // 候选：hex 数字 / ':' / '.'（内嵌 IPv4），最多 45 字符（IPv6 最大文本长度）
+    while j < ch.len() && j - i < 46 {
+        let c = ch[j];
+        if c.is_ascii_hexdigit() || c == ':' || c == '.' {
+            if c == ':' { colons += 1; }
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    if colons < 2 { return None; }
+    // 后边界：不能是更长单词的一部分
+    if j < ch.len() && (ch[j].is_ascii_alphanumeric() || ch[j] == '_') { return None; }
+    // 末尾可能带句子标点 '.' ——去掉尾部 '.' 再试
+    let mut end = j;
+    loop {
+        let candidate: String = ch[i..end].iter().collect();
+        if candidate.parse::<std::net::Ipv6Addr>().is_ok() {
+            return Some(end);
+        }
+        if end > i && ch[end - 1] == '.' {
+            end -= 1;
+            if end <= i { return None; }
+            continue;
+        }
+        return None;
+    }
+}
+
 /// 邮箱（local@domain，域名须含点且不以点/连字符收尾）。返回结束位置（不含）。
 fn email_at(ch: &[char], i: usize) -> Option<usize> {
     if i > 0 && is_word_char(ch[i - 1]) { return None; }
@@ -605,10 +648,10 @@ fn email_at(ch: &[char], i: usize) -> Option<usize> {
 }
 
 /// 发送给第三方 LLM 前的脱敏。**纯函数、零新增依赖**（本仓无 regex，也不为它开
-/// 依赖口子——直接依赖有预算，且这四类形态手写判定比引正则更可控）。
+/// 依赖口子——直接依赖有预算，且这五类形态手写判定比引正则更可控）。
 ///
-/// 覆盖四类高危形态（journald error 行的常见泄漏）：
-/// 1. IPv4——内网地址拓扑；
+/// 覆盖五类高危形态（journald error 行的常见泄漏）：
+/// 1. IPv4 与 IPv6——内网地址拓扑（IPv6 含 `::` 压缩与内嵌 IPv4 写法）；
 /// 2. 邮箱——账号 / PII；
 /// 3. `api_key=…` / `token: …` 等密钥样式键值（键名保留、值替换）；
 /// 4. `Bearer <token>`——HTTP 认证头（含 `Authorization: Bearer x` 两段值）。
@@ -638,6 +681,11 @@ pub(crate) fn redact_for_llm(s: &str) -> String {
         }
         if let Some(end) = email_at(&ch, i) {
             out.push_str("<email>");
+            i = end;
+            continue;
+        }
+        if let Some(end) = ipv6_at(&ch, i) {
+            out.push_str("<ip>");
             i = end;
             continue;
         }
@@ -1155,6 +1203,24 @@ mod tests {
             redact_for_llm("CPU 使用率 92%，内存可用 5%"),
             "CPU 使用率 92%，内存可用 5%"
         );
+    }
+
+    /// 回归（复盘 P1）：IPv6 地址（完整 / 压缩 / 内嵌 IPv4）也必须脱敏——
+    /// 此前只认 IPv4，`2001:db8::1` 会原样外发给第三方 LLM。
+    #[test]
+    fn redact_for_llm_covers_ipv6_shapes() {
+        assert_eq!(redact_for_llm("来自 2001:db8::1 的连接"), "来自 <ip> 的连接");
+        assert_eq!(redact_for_llm("监听 [::1]:8080 失败"), "监听 [<ip>]:8080 失败");
+        assert_eq!(
+            redact_for_llm("fe80:0:0:0:0:0:0:1 链路本地"),
+            "<ip> 链路本地"
+        );
+        assert_eq!(
+            redact_for_llm("映射 ::ffff:192.168.1.1 成功"),
+            "映射 <ip> 成功"
+        );
+        // 不是 IPv6 的短冒号串（时间戳）不得误伤
+        assert_eq!(redact_for_llm("时间 12:30:45 触发"), "时间 12:30:45 触发");
     }
 
     #[test]

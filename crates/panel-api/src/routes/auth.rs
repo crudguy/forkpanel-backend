@@ -705,7 +705,31 @@ pub async fn mfa_disable(
         return Err(ApiError::bad_request("mfa", "MFA 未启用"));
     }
     let secret = match (&secret_enc, &state.master_key) {
-        (Some(blob), Some(master)) => master.decrypt(blob).ok(),
+        (Some(blob), Some(master)) => match master.decrypt(blob) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                // 解密失败不能静默当"未绑定"：用户拿动态口令永远对不上，却只看到
+                // "动态口令或恢复码不正确"。恢复码是逃生通道，命中即可继续关闭。
+                let given = crate::totp::hash_recovery_code(&req.code);
+                if !codes.iter().any(|c| c == &given) {
+                    return Err(ApiError::new(
+                        10999, StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("MFA 密钥无法解密（主密钥可能已更换或数据损坏）；请改用恢复码关闭 MFA: {e}"),
+                    ));
+                }
+                None
+            }
+        },
+        (Some(_), None) => {
+            let given = crate::totp::hash_recovery_code(&req.code);
+            if !codes.iter().any(|c| c == &given) {
+                return Err(ApiError::new(
+                    10999, StatusCode::INTERNAL_SERVER_ERROR,
+                    "MFA 密钥无法解密：主密钥未加载；请改用恢复码关闭 MFA",
+                ));
+            }
+            None
+        }
         _ => None,
     };
     if !factor_ok(secret.as_deref(), &codes, &req.code) {

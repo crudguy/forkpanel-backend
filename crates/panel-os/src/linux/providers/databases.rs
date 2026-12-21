@@ -1134,20 +1134,22 @@ impl DatabaseProvider for LinuxDatabases {
             }
             DbEngine::ClickHouse => {
                 let db = t.database.clone().unwrap_or_else(|| "default".into());
-                let esc_db = db.replace('\'', "''");
-                let esc = table.replace('"', "\"\"");
+                // 双引号标识符与单引号字面量各用各的转义，库名两种上下文都会出现。
+                let esc_db_ident = ch_ident(&db);
+                let esc_db_lit = ch_lit(&db);
+                let esc = ch_ident(table);
                 let total = LinuxDatabases::sql_query(
-                    t, &format!("SELECT count() FROM \"{esc_db}\".\"{esc}\""),
+                    t, &format!("SELECT count() FROM \"{esc_db_ident}\".\"{esc}\""),
                 ).await.ok().and_then(|r| r.into_iter().next())
                     .and_then(|r| r.into_iter().next())
                     .and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(-1);
-                let lit = table.replace('\'', "''");
+                let lit = ch_lit(table);
                 let columns: Vec<String> = LinuxDatabases::sql_query(
-                    t, &format!("SELECT name FROM system.columns WHERE database = '{esc_db}' \
+                    t, &format!("SELECT name FROM system.columns WHERE database = '{esc_db_lit}' \
                                  AND table = '{lit}' ORDER BY position"),
                 ).await.unwrap_or_default().into_iter().filter_map(|r| r.into_iter().next()).collect();
                 let rows = LinuxDatabases::sql_query(
-                    t, &format!("SELECT * FROM \"{esc_db}\".\"{esc}\" LIMIT {limit} OFFSET {offset}"),
+                    t, &format!("SELECT * FROM \"{esc_db_ident}\".\"{esc}\" LIMIT {limit} OFFSET {offset}"),
                 ).await?;
                 return Ok(DbRows {
                     columns,
@@ -1681,6 +1683,16 @@ impl DatabaseProvider for LinuxDatabases {
     }
 }
 
+/// ClickHouse 双引号标识符内转义：先转义反斜杠（CH 允许 `\` 转义），再把 `"` 写成 `""`。
+fn ch_ident(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\"\"")
+}
+
+/// ClickHouse 单引号字面量内转义：同上，把 `'` 写成 `''`。
+fn ch_lit(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "''")
+}
+
 #[cfg(test)]
 mod pg_dump_restore_guards {
     /// 取某个函数体内的某个引擎分支源码（**剔除注释行**）。
@@ -1731,6 +1743,36 @@ mod pg_dump_restore_guards {
         let b = branch_of("async fn backup(", "DbEngine::Postgres => {");
         assert!(b.contains("--clean"), "pg_dump 缺 --clean：产物无法覆盖恢复");
         assert!(b.contains("--if-exists"), "pg_dump 缺 --if-exists：DROP 会在对象不存在时先报一次错");
+    }
+
+    /// ⭐ ClickHouse 的库名会同时出现在 `"..."` 标识符与 `'...'` 字面量里，
+    /// 两个上下文必须用各自的转义规则，不能共用一份（P1：`esc_db` 曾把单引号转义结果
+    /// 塞进双引号标识符）。
+    #[test]
+    fn clickhouse_quoting_is_context_specific() {
+        use super::{ch_ident, ch_lit};
+        assert_eq!(ch_ident("a\"b"), "a\"\"b");
+        assert_eq!(ch_lit("a'b"), "a''b");
+        // 标识符上下文不该动单引号，字面量上下文不该动双引号。
+        assert_eq!(ch_ident("a'b"), "a'b");
+        assert_eq!(ch_lit("a\"b"), "a\"b");
+        // 反斜杠在 CH 字符串/标识符里是转义符，必须先自身加倍，否则 `\''` 会提前闭合字面量。
+        assert_eq!(ch_lit("a\\'b"), "a\\\\''b");
+        assert_eq!(ch_ident("a\\\"b"), "a\\\\\"\"b");
+
+        // 源码守卫：rows() 的 ClickHouse 分支必须按上下文各取一份。
+        let src = include_str!("databases.rs");
+        let code: Vec<&str> = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+        let joined = code.join("\n");
+        let f = joined.find("async fn rows(").expect("rows 必须存在");
+        let after = &joined[f..];
+        let s = after.find("DbEngine::ClickHouse => {").expect("ClickHouse 分支必须存在");
+        let e = after[s..].find("DbEngine::MongoDb => {").map(|i| s + i).expect("ClickHouse 分支应以 MongoDb 收尾");
+        let b = &after[s..e];
+        assert!(b.contains("ch_ident(&db)"), "库名标识符形式必须用 ch_ident");
+        assert!(b.contains("ch_lit(&db)"), "库名字面量形式必须用 ch_lit");
+        assert!(b.contains("database = '{esc_db_lit}'"), "system.columns 的库名必须走字面量转义");
+        assert!(b.contains("\\\"{esc_db_ident}\\\".\\\"{esc}\\\""), "FROM 的库名必须走标识符转义");
     }
 }
 

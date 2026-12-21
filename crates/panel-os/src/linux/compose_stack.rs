@@ -30,7 +30,7 @@
 //! 不依赖运行时黑名单。见 [`parse_compose_import`]。
 
 use crate::linux::containers::{
-    image_is_safe, mem_limit_is_safe, port_mapping_is_safe, sensitive_host_mount,
+    image_is_safe, mem_limit_is_safe, port_mapping_is_safe, sensitive_host_mount_resolved,
     validate_compose_project,
 };
 use crate::traits::{
@@ -123,7 +123,7 @@ fn validate_stack_services(services: &[ComposeStackService]) -> Result<()> {
         }
 
         for v in &s.volumes {
-            if let Some(bad) = sensitive_host_mount(v) {
+            if let Some(bad) = sensitive_host_mount_resolved(v) {
                 return Err(PanelError::Validation {
                     field: "services",
                     reason: format!("禁止挂载宿主敏感路径：{bad}"),
@@ -555,7 +555,7 @@ pub fn parse_compose_import(yaml: &str, env_text: Option<&str>) -> Result<Compos
             // docker.sock 这类挂载（前端会把它当"将创建的内容"展示出来）。
             let mut rel_mounts: Vec<String> = Vec::new();
             for vol in yaml_volumes(v) {
-                if let Some(bad) = sensitive_host_mount(&vol) {
+                if let Some(bad) = sensitive_host_mount_resolved(&vol) {
                     blocked_volumes.push(format!("服务 {name} 的卷 `{vol}` 命中宿主敏感路径 {bad}"));
                 } else {
                     if is_relative_host_mount(&vol) {

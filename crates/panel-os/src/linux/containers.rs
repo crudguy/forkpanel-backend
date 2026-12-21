@@ -163,7 +163,7 @@ impl LinuxContainers {
             return Err(PanelError::Validation { field: "image", reason: "镜像名非法（不得以 - 开头，且不得含空白或 shell 元字符）".into() });
         }
         for v in &req.volumes {
-            if let Some(s) = sensitive_host_mount(v) {
+            if let Some(s) = sensitive_host_mount_resolved(v) {
                 return Err(PanelError::Validation {
                     field: "volumes",
                     reason: format!("禁止挂载宿主敏感路径：{s}"),
@@ -226,6 +226,52 @@ impl LinuxContainers {
         ).await?;
         LinuxContainers::check(&out, "docker inspect")?;
         parse_limits(&out.stdout)
+    }
+
+    /// 工作目录必须落在「可信 compose 目录」内：面板编排根目录，或
+    /// `docker compose ls` 报告的既有项目配置目录（canonicalize 后比较）。
+    ///
+    /// 为什么：此前 `validate_compose_working_dir` 只校验绝对路径/无 `..`/无控制字符，
+    /// 持 `container.manage` 的调用方可以对任意目录（含 `privileged: true`、挂
+    /// `/var/run/docker.sock` 的 compose 文件）发 up，绕过 `validate_create` 的提权黑名单。
+    async fn ensure_trusted_compose_dir(&self, dir: &str) -> Result<()> {
+        // canonicalize 属于路径级 IO，必须进阻塞池（ci/check_sync_io.py 钉死）。
+        let dir_owned = dir.to_string();
+        let stacks_root = self.stacks_root();
+        let (canon, root) = crate::fs::blocking(move || {
+            let canon = std::fs::canonicalize(&dir_owned).ok();
+            let root = std::fs::canonicalize(&stacks_root).ok();
+            (canon, root)
+        }).await?;
+        let canon = canon.ok_or(PanelError::Validation {
+            field: "working_dir",
+            reason: "工作目录不存在或不可访问".into(),
+        })?;
+        // ① 面板编排目录（`<data_dir>/compose-stacks/...`）
+        if let Some(root) = root {
+            if canon.starts_with(&root) {
+                return Ok(());
+            }
+        }
+        // ② 既有 compose 项目的配置文件所在目录
+        let projects = self.compose_projects_all().await?;
+        let parents: Vec<std::path::PathBuf> = projects.iter()
+            .flat_map(|p| p.config_files.split(','))
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .filter_map(|f| std::path::Path::new(f).parent().map(|x| x.to_path_buf()))
+            .collect();
+        let canon_check = canon.clone();
+        let matched = crate::fs::blocking(move || {
+            parents.iter().any(|parent| {
+                std::fs::canonicalize(parent).map(|pc| pc == canon_check).unwrap_or(false)
+            })
+        }).await?;
+        if matched { return Ok(()); }
+        Err(PanelError::Validation {
+            field: "working_dir",
+            reason: "工作目录不在受信任范围（仅允许面板编排目录或已有 compose 项目目录）".into(),
+        })
     }
 }
 
@@ -637,14 +683,13 @@ impl ContainerProvider for LinuxContainers {
 
     async fn compose_projects_all(&self) -> Result<Vec<ContainerComposeProjectLine>> {
         self.ensure_ready()?;
-        // ⚠ 先区分「compose 子命令不存在」与「有子命令但执行失败」：前者是**能力缺失**
+        // ⚠ 区分「compose 子命令不存在」与「有子命令但执行失败」：前者是**能力缺失**
         // （诚实地报 Unsupported → 501，前端据此置灰并提示装插件），后者才是真错误。
         // 修复前此处直接 `check()`：插件没装时 docker 回 "docker: unknown command"，
         // 被包成 `PanelError::Command`（30000）→ **502 Bad Gateway**，前端只弹一条
         // 带原始 stderr 的红条，与本模块「诚实 501 + 可行动 reason」的纪律相悖。
-        if let Some(reason) = self.compose_unavailable_reason().await {
-            return Err(PanelError::Unsupported(reason));
-        }
+        //
+        // 只在 `docker compose ls` 真的失败后才探测插件（正常路径不额外付一次子进程）。
         // 只读列举：无参数 → 无参数注入面；format 值是编译期常量。
         // ⚠ compose 的 --format **只接受 table | json 两个字面量**（真机探活
         // v5.6.0：`--format '{{.Name}}\t…'` 直接被拒 "could not be parsed"），
@@ -659,6 +704,11 @@ impl ContainerProvider for LinuxContainers {
             CmdOpt { timeout: LIST_TIMEOUT, ..Default::default() },
         )
         .await?;
+        if out.code != Some(0) {
+            if let Some(reason) = self.compose_unavailable_reason().await {
+                return Err(PanelError::Unsupported(reason));
+            }
+        }
         LinuxContainers::check(&out, "docker compose ls")?;
         warn_truncated(&out, "docker compose ls");
         parse_compose_projects(&out.stdout)
@@ -683,12 +733,9 @@ impl ContainerProvider for LinuxContainers {
                 reason: "up 需要项目工作目录（compose 靠目录里的配置文件决定启动什么）".into(),
             });
         }
-        if let Some(dir) = working_dir {
+        if let Some(dir) = working_dir.map(str::trim).filter(|d| !d.is_empty()) {
             validate_compose_working_dir(dir)?;
-        }
-
-        if let Some(reason) = self.compose_unavailable_reason().await {
-            return Err(PanelError::Unsupported(reason));
+            self.ensure_trusted_compose_dir(dir).await?;
         }
 
         // argv 逐段构造，项目名/目录只作为**独立参数**，绝不做字符串拼接。
@@ -713,6 +760,13 @@ impl ContainerProvider for LinuxContainers {
             CmdOpt { timeout: ACT_TIMEOUT, ..Default::default() },
         )
         .await?;
+        if out.code != Some(0) {
+            // 失败才探测「compose 插件是否缺失」（→501 而非 502）——正常路径不额外付子进程；
+            // 与 `compose_unavailable_reason` 的文档承诺一致（修复此前无条件前置探测）。
+            if let Some(reason) = self.compose_unavailable_reason().await {
+                return Err(PanelError::Unsupported(reason));
+            }
+        }
         LinuxContainers::check(&out, "docker compose")?;
         Ok(())
     }
@@ -774,6 +828,15 @@ pub fn validate_compose_project(project: &str) -> Result<()> {
         return Err(PanelError::Validation {
             field: "project",
             reason: "项目名不得以 - 开头（会被 docker 当作选项解析）".into(),
+        });
+    }
+    // 纯点段（`.` / `..`）字符合法但作为路径段会被 `Path::join` 解析成当前/父目录：
+    // `PUT /containers/stacks/..` 会把 compose.yaml 写到 `<data_dir>/` 下，
+    // 覆盖面板数据目录文件（真实路径穿越）。必须单独拒绝。
+    if p == "." || p == ".." {
+        return Err(PanelError::Validation {
+            field: "project",
+            reason: "项目名不得为 . 或 ..（路径穿越）".into(),
         });
     }
     if !p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
@@ -1038,6 +1101,45 @@ pub(crate) fn sensitive_host_mount(spec: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// 解析软链接后的敏感挂载判定（`sensitive_host_mount` 的路径感知版）。
+///
+/// 纯字符串匹配可被 `/home/u/link -> /etc` 这类软链绕过（挂载 `link:/x` 即挂到宿主 /etc）。
+/// 这里在原判定未命中时，规范化宿主源路径的真实目标再判一次；路径不存在时解析
+/// 最近的已存在祖先并拼回剩余段（`link/sub -> /etc/sub` 同样拦）。
+pub(crate) fn sensitive_host_mount_resolved(spec: &str) -> Option<&'static str> {
+    if let Some(hit) = sensitive_host_mount(spec) {
+        return Some(hit);
+    }
+    let src = spec.split(':').next().unwrap_or("").trim();
+    if !src.starts_with('/') {
+        return None;
+    }
+    let resolved = resolve_host_path(Path::new(src))?;
+    let as_spec = format!("{}:/x", resolved.to_string_lossy());
+    sensitive_host_mount(&as_spec)
+}
+
+/// 规范化宿主路径：对最近存在的祖先 `canonicalize`（解软链），再拼回不存在的尾段。
+/// 返回 `None` 只在连根目录都解析不了时（不应发生）；保守起见调用方按"未命中"处理。
+fn resolve_host_path(p: &Path) -> Option<std::path::PathBuf> {
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = p.to_path_buf();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&cur) {
+            let mut out = real;
+            for seg in suffix.iter().rev() {
+                out.push(seg);
+            }
+            return Some(out);
+        }
+        let name = cur.file_name()?.to_os_string();
+        suffix.push(name);
+        if !cur.pop() {
+            return None;
+        }
+    }
 }
 
 /// 端口映射 `[ip:]host:container[/proto]`：端口须为数字（允许 `8000-8010` 范围），
@@ -1835,6 +1937,30 @@ mod tests {
         assert_eq!(sensitive_host_mount("/etc:/etc:ro"), Some("/etc"));
     }
 
+    /// 软链接不能成为绕过通道：`<tmp>/link -> /etc`，挂 `link:/x` 必须与直接挂 `/etc` 同拒；
+    /// 链接下的不存在子路径（`link/sub` → `/etc/sub`）同样拦。
+    #[test]
+    fn sensitive_host_mount_resolves_symlink_targets() {
+        use super::sensitive_host_mount_resolved;
+        let dir = std::env::temp_dir().join(format!(
+            "panel-symlink-test-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink("/etc", &link).unwrap();
+        let spec = format!("{}:/x:ro", link.display());
+        assert_eq!(sensitive_host_mount_resolved(&spec), Some("/etc"),
+            "指向 /etc 的软链接挂载必须被拦");
+        let sub = format!("{}/sub:/x", link.display());
+        assert_eq!(sensitive_host_mount_resolved(&sub), Some("/etc"),
+            "软链接下的不存在子路径解析后仍在 /etc 内，必须拦");
+        // 正常数据路径不误伤
+        let ok = dir.join("data");
+        std::fs::create_dir_all(&ok).unwrap();
+        assert!(sensitive_host_mount_resolved(&format!("{}:/data", ok.display())).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn port_mapping_is_safe_valid() {
         assert!(port_mapping_is_safe("8080:80"));
@@ -2189,6 +2315,17 @@ com.docker.compose.project=proj";
         assert!(validate_compose_project("-p").is_err());
         assert!(validate_compose_project("").is_err());
         assert!(validate_compose_project("   ").is_err());
+    }
+
+    /// 回归（复盘 P1）：纯点段 `.` / `..` 虽然字符合法，但作为路径段会路径穿越
+    /// （`PUT /containers/stacks/..` 会把 compose.yaml 写到 `<data_dir>/`）。
+    #[test]
+    fn compose_project_rejects_dot_segments() {
+        assert!(validate_compose_project(".").is_err(), "`.` 不得作为项目名");
+        assert!(validate_compose_project("..").is_err(), "`..` 不得作为项目名");
+        assert!(validate_compose_project(" .. ").is_err(), "带空白的 `..` 同样拒绝");
+        // 带点但非纯点段的名字仍合法（如 app.v2 已覆盖）
+        assert!(validate_compose_project("v1.2").is_ok());
     }
 
     /// 项目名白名单：shell 元字符与空白一律拒绝。

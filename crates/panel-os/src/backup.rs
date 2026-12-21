@@ -73,6 +73,54 @@ pub fn is_safe_entry(name: &str) -> bool {
     !name.split('/').any(|seg| seg == "..")
 }
 
+/// 扫描目录树中的符号链接：返回第一个**目标解析后落在 `root` 之外**的链接
+/// （不跟随链接本身，按 `symlink_metadata` 遍历）。
+///
+/// 为什么条目名校验不够：tar 的条目名可以完全合法（无 `..`、非绝对路径），
+/// 但条目是符号链接且目标指向 `/etc`——GNU tar 会原样创建这个链接。
+/// 这里做解压后的目标校验（纵深防御），越界链接由调用方删除并报错。
+pub fn find_escaping_symlink(root: &Path) -> Option<(std::path::PathBuf, String)> {
+    let real_root = std::fs::canonicalize(root).ok()?;
+    let mut stack = vec![real_root.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
+            if md.file_type().is_symlink() {
+                let Ok(target) = std::fs::read_link(&p) else { continue };
+                let joined = if target.is_absolute() {
+                    target.clone()
+                } else {
+                    p.parent().unwrap_or(&real_root).join(&target)
+                };
+                let norm = normalize_lexically(&joined);
+                if !norm.starts_with(&real_root) {
+                    let rel = p.strip_prefix(&real_root).unwrap_or(&p);
+                    return Some((p.clone(), format!("{} -> {}", rel.display(), target.display())));
+                }
+            } else if md.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    None
+}
+
+/// 纯词法规范化（不访问文件系统）：消解 `.`/`..`，保留绝对根。
+fn normalize_lexically(p: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => { out.pop(); }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// 解包 `archive` 到 `dest_parent`。
 ///
 /// 归档内保留顶层目录名（与 `tar_gz` 对称），故解压目标是**父目录**：
@@ -88,6 +136,14 @@ pub async fn untar_gz(archive: &Path, dest_parent: &Path) -> Result<()> {
     )
     .await?;
     if out.code == Some(0) {
+        // 条目名合法 ≠ 链接目标合法：软链可指向解压根之外。发现即删除该链接并报错。
+        if let Some((path, desc)) = find_escaping_symlink(dest_parent) {
+            let _ = std::fs::remove_file(&path);
+            return Err(PanelError::Validation {
+                field: "archive",
+                reason: format!("归档含指向目标目录之外的符号链接：{desc}"),
+            });
+        }
         Ok(())
     } else {
         Err(PanelError::Command { bin: "tar".into(), detail: panel_core::sanitize::stderr(&out.stderr) })
@@ -210,6 +266,19 @@ pub async fn decrypt_file(src: &Path, dst: &Path, key: &MasterKey) -> Result<()>
     let key = *key;
     tokio::task::spawn_blocking(move || -> Result<()> {
         use std::io::{Read, Write};
+        let tmp = dst.with_extension("dec.part");
+        // 与 encrypt_file 同一条守卫：源与目标/临时文件撞名 = 边读边写同一文件，
+        // 读到的永远是刚写进去的字节 ⇒ 循环不到 EOF、产物无限增长。原语层直接拒绝。
+        if src == dst || src == tmp {
+            return Err(PanelError::Validation {
+                field: "src",
+                reason: format!(
+                    "源与目标/临时文件是同一个路径（{}）：解密会边读边写同一个文件，\
+                     产物无限增长。请给源与目标不同的文件名",
+                    src.display()
+                ),
+            });
+        }
         let mut r = std::fs::File::open(&src)
             .map_err(|e| ioe(e, &format!("打开 {} 失败", src.display())))?;
         let mut magic = [0u8; 8];
@@ -224,7 +293,6 @@ pub async fn decrypt_file(src: &Path, dst: &Path, key: &MasterKey) -> Result<()>
                 reason: "不是面板加密产物（魔数不匹配）".into(),
             });
         }
-        let tmp = dst.with_extension("dec.part");
         // ⚠ 这里写的是**明文**（解密出来的备份/库），比密文更该收紧：
         //   0600 在创建时就生效，不会出现「明文已落盘但还是 0644」的瞬间。
         let mut w = crate::fs::create_private(&tmp, 0o600)?;
@@ -338,5 +406,43 @@ mod tests {
         assert!(!is_safe_entry("site/../shadow"));
         // 绝对路径
         assert!(!is_safe_entry("/etc/passwd"));
+    }
+
+    #[tokio::test]
+    async fn decrypt_refuses_same_src_and_dst() {
+        let dir = std::env::temp_dir().join(format!("panel-dec-same-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("same.enc");
+        std::fs::write(&f, b"whatever").unwrap();
+        let err = decrypt_file(&f, &f, &test_key()).await.unwrap_err();
+        assert!(format!("{err}").contains("同一个路径"), "必须明确拒绝并说明原因：{err}");
+        // 目标名为 same.enc 时 tmp = same.dec.part，与源同名同样要拒
+        let tmp_like = dir.join("same.dec.part");
+        std::fs::write(&tmp_like, b"whatever").unwrap();
+        let err = decrypt_file(&tmp_like, &dir.join("same.enc"), &test_key()).await.unwrap_err();
+        assert!(format!("{err}").contains("同一个路径"), "src==tmp 必须拒绝：{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 条目名合法但链接目标越界（`root/site/link -> /etc`）必须被识别。
+    #[test]
+    fn escaping_symlink_is_detected_and_inner_link_allowed() {
+        let dir = std::env::temp_dir().join(format!("panel-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let site = dir.join("site");
+        std::fs::create_dir_all(site.join("sub")).unwrap();
+        std::fs::write(site.join("index.html"), b"x").unwrap();
+        std::os::unix::fs::symlink("/etc", site.join("escape")).unwrap();
+        let hit = find_escaping_symlink(&dir).expect("指向 /etc 的软链必须被发现");
+        assert!(hit.1.contains("escape"));
+        // 根内的相对链接是合法的（站内链接不该误杀）
+        let dir2 = std::env::temp_dir().join(format!("panel-sym2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(dir2.join("site/sub")).unwrap();
+        std::fs::write(dir2.join("site/index.html"), b"x").unwrap();
+        std::os::unix::fs::symlink("../index.html", dir2.join("site/sub/inner")).unwrap();
+        assert!(find_escaping_symlink(&dir2).is_none(), "站内相对软链必须放行");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

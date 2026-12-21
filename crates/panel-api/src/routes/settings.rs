@@ -63,11 +63,16 @@ pub const NARRATIVE_NOTE: &str = "开启后，每次诊断会把以下内容发�
 pub const CHAT_CONTEXT_NOTE: &str = "开启后，自由对话（非快捷体检）也会把一份脱敏后的系统概要（CPU/内存/负载/磁盘最高占用/Top CPU 进程，不含 IP、密钥等敏感信息）随你的提问一起发给模型，使通用提问也能结合本机实况作答。默认关闭：自由对话只转发你的文字，不附带任何系统数据。";
 
 /// 部署级键：在 settings 表里只有死种子，实际生效值来自 config.toml/env。
-const DEPLOYMENT_KEYS: [&str; 12] = [
+///
+/// `session_idle_timeout` 是 `001_init.sql` 里的历史种子键名（与生效字段
+/// `session_idle` 不同名）；保留它只为让 PATCH 给出精确的「部署级」拒绝文案，
+/// 而非退化成「未知或预留键」。两者均不可 PATCH。
+const DEPLOYMENT_KEYS: [&str; 13] = [
     "read_only",
     "tier",
     "max_login_attempts",
     "session_idle",
+    "session_idle_timeout",
     "session_absolute",
     "audit_retention_days",
     "audit_max_rows",
@@ -77,6 +82,12 @@ const DEPLOYMENT_KEYS: [&str; 12] = [
     "db_backup_keep",
     "installation",
 ];
+
+/// 种子预留、尚未接线的键（展示在 reserved.values，PATCH 拒绝并提示「预留键」）。
+/// 保留清单让「种子键 ⊆ 已知白名单」的守卫能区分部署级与预留两类。
+/// 仅测试守卫引用；生产代码对预留键的拒绝走 RUNTIME_KEYS 反查，无需这份清单。
+#[cfg(test)]
+const RESERVED_KEYS: [&str; 2] = ["metrics_retention_1m_days", "metrics_retention_1h_days"];
 
 #[derive(Debug, Deserialize)]
 pub struct PatchReq {
@@ -196,7 +207,9 @@ pub async fn get(
     let runtime = LlmRuntime {
         endpoint: sval(K_LLM_ENDPOINT),
         model: sval(K_LLM_MODEL),
-        api_key_set: table.contains_key(K_LLM_API_KEY),
+        api_key_set: table
+            .get(K_LLM_API_KEY)
+            .is_some_and(|raw| plain_api_key(&state, raw).is_some()),
         narrative: narrative_on(&table),
         narrative_note: NARRATIVE_NOTE,
         chat_context: chat_context_on(&table),
@@ -205,30 +218,6 @@ pub async fn get(
 
     // deployment：只读展示实际生效值（不取自 settings 表）
     let layout = state.os.paths();
-    // systemctl 可能不存在/不可用（非 systemd、精简镜像）⇒ 用 Option 如实表达
-    // 「无法判定」，绝不能把「查不到」渲染成「已停止」。
-    //
-    // ⚠ 必须 spawn_blocking：`run_sync` 是 `std::process` + `wait()`，在 async
-    // handler 里直接调用会占死 tokio worker（systemd/D-Bus 卡顿时整个 API 无响应）。
-    // 两次查询合并进同一次阻塞任务，避免开两次线程。
-    let (service_active, service_enabled) = match tokio::task::spawn_blocking(|| {
-        let one = |verb: &str| -> Option<bool> {
-            crate::blocking::run_sync_in_blocking(panel_os::Bin::Systemctl, &[verb, "panel"])
-                .ok()
-                .and_then(|o| o.code)
-                .map(|c| c == 0)
-        };
-        (one("is-active"), one("is-enabled"))
-    })
-    .await
-    {
-        Ok(v) => v,
-        // JoinError 只在阻塞任务 panic 时出现：如实当「无法判定」，但必须留痕。
-        Err(e) => {
-            eprintln!("[WARN] 读取 panel 服务状态时阻塞任务失败: {e}");
-            (None, None)
-        }
-    };
     let deployment = json!({
         "read_only": state.read_only,
         "tier": tier_str(state.tier),
@@ -251,8 +240,6 @@ pub async fn get(
             "data_dir": layout.data_dir().display().to_string(),
             "log_dir": layout.log_dir().display().to_string(),
             "service_manager": "systemd",
-            "service_active": service_active,
-            "service_enabled": service_enabled,
             "can_restart": s.role == "owner",
             // Web 升级三道门：owner + [danger] disable_web_upgrade + systemd-run 可用。
             // 默认开启；不满足时给出**具体**原因，UI 显示说明而不是一个点了 501 的按钮。
@@ -844,9 +831,9 @@ mod tests {
     fn deployment_keys_cover_audit_retention_and_stay_disjoint_from_runtime() {
         for k in [
             "read_only", "tier", "max_login_attempts", "session_idle",
-            "session_absolute", "audit_retention_days", "audit_max_rows",
-            "localhost_only", "db_daily_backup", "db_synchronous",
-            "db_backup_keep", "installation",
+            "session_idle_timeout", "session_absolute", "audit_retention_days",
+            "audit_max_rows", "localhost_only", "db_daily_backup",
+            "db_synchronous", "db_backup_keep", "installation",
         ] {
             assert!(DEPLOYMENT_KEYS.contains(&k), "deployment 白名单缺 `{k}`");
         }
@@ -859,6 +846,31 @@ mod tests {
         for k in DEPLOYMENT_KEYS {
             assert!(seen.insert(k), "DEPLOYMENT_KEYS 重复项：{k}");
         }
+    }
+
+    /// 迁移种子的每一个键都必须已被白名单收编：否则 PATCH 历史种子键（如
+    /// `session_idle_timeout`）会落入「未知或预留键」，误导用户以为它可接线。
+    #[test]
+    fn seed_keys_are_covered_by_deployment_or_runtime_whitelist() {
+        let sql = include_str!("../../../../migrations/001_init.sql");
+        let start = sql
+            .find("INSERT INTO settings(key, value_json) VALUES")
+            .expect("迁移种子段缺失");
+        let tail = &sql[start..];
+        let end = tail.find(';').expect("种子段未结束");
+        let mut checked = 0;
+        for line in tail[..end].lines().skip(1) {
+            let Some(rest) = line.trim().strip_prefix("('") else { continue };
+            let Some((key, _)) = rest.split_once('\'') else { continue };
+            checked += 1;
+            assert!(
+                DEPLOYMENT_KEYS.contains(&key)
+                    || RUNTIME_KEYS.contains(&key)
+                    || RESERVED_KEYS.contains(&key),
+                "种子键 `{key}` 未纳入白名单（PATCH 会误报为未知键）",
+            );
+        }
+        assert!(checked >= 8, "应解析出至少 8 个种子键，实际 {checked}");
     }
 
     #[test]

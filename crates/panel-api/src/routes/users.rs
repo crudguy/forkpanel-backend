@@ -60,6 +60,67 @@ fn parse_roots(s: &str) -> Vec<String> {
     serde_json::from_str(s).unwrap_or_default()
 }
 
+/// 规范化并校验 `allowed_roots`（文件授权边界）。
+///
+/// 规则：必须绝对路径、不含 NUL 与 `..`、不得为 `/`（等于全盘）；
+/// 非全盘账号只能授出自己根内的路径——否则持有 `user.manage` 的受限账号
+/// 可以给别人开任意宿主目录，绕过自己的沙箱边界。
+fn normalize_allowed_roots(
+    granted: &[String],
+    caller_full_disk: bool,
+    caller_roots: &[String],
+) -> std::result::Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in granted {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err("允许根不能为空字符串".into());
+        }
+        if s.contains('\0') {
+            return Err("允许根不能包含 NUL 字符".into());
+        }
+        if s.len() > 4096 {
+            return Err("允许根过长".into());
+        }
+        if !s.starts_with('/') {
+            return Err(format!("允许根必须是绝对路径：{s}"));
+        }
+        let mut norm = std::path::PathBuf::new();
+        for c in std::path::Path::new(s).components() {
+            use std::path::Component;
+            match c {
+                Component::RootDir => norm.push("/"),
+                Component::CurDir => {}
+                Component::Normal(x) => norm.push(x),
+                Component::ParentDir => return Err(format!("允许根不能包含 ..：{s}")),
+                _ => return Err(format!("允许根非法：{s}")),
+            }
+        }
+        let norm_s = norm.to_string_lossy().to_string();
+        if norm_s == "/" || norm_s.is_empty() {
+            return Err("不允许把 / 设为允许根（等于全盘访问）".into());
+        }
+        if !caller_full_disk {
+            let inside = caller_roots.iter().any(|r| {
+                let rr = r.trim_end_matches('/');
+                !rr.is_empty() && (norm_s == rr || norm_s.starts_with(&format!("{rr}/")))
+            });
+            if !inside {
+                return Err(format!("不能授出自己可访问范围之外的路径：{norm_s}"));
+            }
+        }
+        if !out.contains(&norm_s) {
+            out.push(norm_s);
+        }
+    }
+    Ok(out)
+}
+
+/// 调用方是否全盘权限（与 files.rs::resolve_impl 同口径：owner + 空 roots）。
+fn caller_has_full_disk(s: &auth::Session) -> bool {
+    s.role == "owner" && s.allowed_roots.is_empty()
+}
+
 /// 该角色是否具备 `user.manage`。**异步**：自定义角色的权限在库里，
 /// 只查内置定义会把"自定义角色含 user.manage"误判成不含，从而阻止一次
 /// 合法的自我调整（是保守方向的误伤，但仍然是误伤）。
@@ -159,7 +220,9 @@ pub async fn create(
     ensure_role_assignable(&state, &req.role).await?;
     ensure_no_escalation(&state, &req.role, &s.permissions).await?;
     let role = req.role.clone();
-    let roots_json = serde_json::to_string(&req.allowed_roots).unwrap_or_else(|_| "[]".into());
+    let roots = normalize_allowed_roots(&req.allowed_roots, caller_has_full_disk(&s), &s.allowed_roots)
+        .map_err(|m| ApiError::bad_request("allowed_roots", m))?;
+    let roots_json = serde_json::to_string(&roots).unwrap_or_else(|_| "[]".into());
 
     // 2) argon2 哈希（贵，放 blocking 池）
     let tier = state.tier;
@@ -241,7 +304,14 @@ pub async fn patch(
 
     // 5) 组装变更（只读计算）
     let new_role = req.role.clone().unwrap_or(target_role.clone());
-    let new_roots = req.allowed_roots.as_ref().map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".into()));
+    let new_roots = match req.allowed_roots.as_ref() {
+        Some(v) => {
+            let roots = normalize_allowed_roots(v, caller_has_full_disk(&s), &s.allowed_roots)
+                .map_err(|m| ApiError::bad_request("allowed_roots", m))?;
+            Some(serde_json::to_string(&roots).unwrap_or_else(|_| "[]".into()))
+        }
+        None => None,
+    };
     let new_disabled = req.disabled.unwrap_or(target_disabled != 0);
     let new_pwd_hash = match req.password {
         Some(ref p) => {
@@ -391,5 +461,29 @@ mod tests {
         let bad = seg.replace("|| req.allowed_roots.is_some()", "");
         assert!(bad != seg, "负向对照未生效");
         assert!(!bad.contains("req.allowed_roots.is_some()"), "负向对照应不含 allowed_roots");
+    }
+
+    /// 授权边界：规范化（去尾斜杠/`.`）且拒绝相对路径、`..`、`/`；受限账号不能授出自己根外路径。
+    #[test]
+    fn allowed_roots_are_normalized_and_bounded() {
+        use super::normalize_allowed_roots as norm;
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let owner_ok = norm(&v(&["/var/www/", "/srv//data", "/a/./b"]), true, &[]).unwrap();
+        assert_eq!(owner_ok, vec!["/var/www", "/srv/data", "/a/b"]);
+        // 重复项去重
+        assert_eq!(norm(&v(&["/srv/data", "/srv/data/"]), true, &[]).unwrap(), vec!["/srv/data"]);
+
+        for bad in ["/", "", "relative/path", "/var/../etc", "/a/\0b"] {
+            let r = norm(&v(&[bad]), true, &[]);
+            assert!(r.is_err(), "{bad:?} 必须被拒绝");
+        }
+
+        // 受限账号（root=/var/www）：能授出 /var/www/site，不能授出 /etc 或 /var/www 本身以外的
+        let caller = v(&["/var/www"]);
+        assert_eq!(norm(&v(&["/var/www/site"]), false, &caller).unwrap(), vec!["/var/www/site"]);
+        assert!(norm(&v(&["/etc"]), false, &caller).is_err(), "不得授出自己根之外的目录");
+        assert!(norm(&v(&["/var/www2"]), false, &caller).is_err(), "前缀相似但不同目录不得放行");
+        // 非 owner 且自身 roots 为空（等于无文件权限）→ 不能授出任何根
+        assert!(norm(&v(&["/var/www"]), false, &[]).is_err());
     }
 }

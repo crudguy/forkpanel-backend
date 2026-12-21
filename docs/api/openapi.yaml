@@ -391,14 +391,29 @@ components:
         samples:
           type: array
           items: { $ref: '#/components/schemas/MetricSample' }
+    # 历史聚合点：运行时为 4 元组 [ts, cpu_pct, mem_used_kib, load1]
     HistoryPoint:
+      type: array
+      minItems: 4
+      maxItems: 4
+      prefixItems:
+        - { type: integer, description: "Unix 秒（按粒度对齐）" }
+        - { type: number, description: "CPU 使用率 %" }
+        - { type: integer, description: "已用内存 KiB" }
+        - { type: number, description: "1 分钟平均负载" }
+      items: false
+
+    MetricsHistory:
       type: object
+      required: [granularity, range, samples]
       properties:
-        ts: { type: integer }
-        cpu_pct: { type: number }
-        mem_used_kib: { type: integer }
-        net_in_bps: { type: integer }
-        net_out_bps: { type: integer }
+        granularity: { type: string, enum: [1m, 1h] }
+        range: { type: string, enum: [1h, 24h, 7d, 30d, 90d], description: "请求的回看窗口（缺省 24h）；实际生效值受保留期约束（1m ≤ 7d、1h ≤ 90d）" }
+        samples:
+          type: array
+          description: 按 ts 升序（首元素最早、末元素最新）
+          items: { $ref: '#/components/schemas/HistoryPoint' }
+        unavailable: { type: string, description: "nano 档位不落盘时的原因；此时 samples 为空" }
 
     # ───────────── 原始采样快照（/metrics/snapshot） ─────────────
     # 与 panel_os::SystemSnapshot 一一对应（未经聚合的完整一次采样）
@@ -831,6 +846,7 @@ components:
         unit:          { type: string, description: "systemd 单元名（panel-app-<name>.service），可拿去日志页看输出" }
         state:         { type: [string, "null"], description: "systemd 状态；探测失败为 null（不因此让整页失败）" }
         restarted:     { type: boolean, description: "仅 PATCH 响应：本次保存是否重启了运行中的实例（命令/目录/环境变量/运行用户有变化时）" }
+        port_warning:  { type: [string, "null"], description: "仅 create/patch 在端口变更时返回：端口已被系统进程监听的提示（不阻止保存，仅提示）" }
     AppRuntimeInfo:
       type: object
       properties:
@@ -1675,8 +1691,6 @@ components:
                 data_dir:         { type: string, description: '数据目录（PathLayout，受 [paths] 覆盖）' }
                 log_dir:          { type: string, description: '日志目录（PathLayout，受 [paths] 覆盖）' }
                 service_manager:  { type: string, enum: [systemd] }
-                service_active:   { type: [boolean, "null"], description: systemctl is-active；null = 无法判定（非 systemd / 命令缺失），不得渲染成「已停止」 }
-                service_enabled:  { type: [boolean, "null"], description: systemctl is-enabled；null 同上 }
                 can_restart:      { type: boolean, description: 当前会话是否可重启（仅 owner）；admin 可改设置但不能重启服务 }
                 can_upgrade:      { type: boolean, description: '是否允许 Web 触发升级（owner + [danger] allow_web_upgrade + systemd-run 可用）' }
                 upgrade_blocked_reason: { type: [string, "null"], description: 不可升级的具体原因；null = 可升级 }
@@ -2373,14 +2387,14 @@ paths:
       tags: [system]
       summary: 历史聚合（nano 档位不落盘 → 返回 empty）
       parameters:
-        - { name: range, in: query, schema: { type: string, enum: [1h, 24h, 7d], default: 24h } }
+        - { name: range, in: query, schema: { type: string, enum: [1h, 24h, 7d, 30d, 90d], default: 24h }, description: "回看窗口；受保留期约束（1m 最多 7d、1h 最多 90d）" }
         - { name: gran,  in: query, schema: { type: string, enum: [1m, 1h], default: 1m } }
       responses:
         '200':
           description: ok
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Envelope', properties: { data: { type: array, items: { $ref: '#/components/schemas/HistoryPoint' } } } }
+              schema: { $ref: '#/components/schemas/Envelope', properties: { data: { $ref: '#/components/schemas/MetricsHistory' } } }
 
   /api/v1/metrics/snapshot:
     get:
@@ -2584,7 +2598,7 @@ paths:
           description: ok
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Envelope', properties: { data: { type: object, properties: { packages: { type: array, items: { $ref: '#/components/schemas/Package' } }, catalog: { type: array, items: { $ref: '#/components/schemas/PackageCatalog' } } } } } }
+              schema: { $ref: '#/components/schemas/Envelope', properties: { data: { type: object, properties: { packages: { type: array, items: { $ref: '#/components/schemas/Package' } }, catalog: { type: array, items: { $ref: '#/components/schemas/PackageCatalog' } }, holds_error: { type: [string, "null"], description: 'hold 状态探测失败时的错误原文；非 null 时 packages[].held=false 是「未知」而非「未钉住」' } } } } }
   /api/v1/packages/install:
     post:
       operationId: post_packages_install

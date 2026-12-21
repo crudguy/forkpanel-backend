@@ -208,6 +208,7 @@ pub fn verify(conn: &Connection, key: &MasterKey) -> rusqlite::Result<VerifyOutc
     )?;
     let mut it = st.query([])?;
     let mut prev: Option<String> = None;
+    let mut prev_id: Option<i64> = None;
     let mut checked = 0usize;
     while let Some(r) = it.next()? {
         let row = AuditRow {
@@ -243,6 +244,7 @@ pub fn verify(conn: &Connection, key: &MasterKey) -> rusqlite::Result<VerifyOutc
             });
         }
         prev = Some(stored_hash);
+        prev_id = Some(row.id);
         checked += 1;
     }
 
@@ -250,8 +252,9 @@ pub fn verify(conn: &Connection, key: &MasterKey) -> rusqlite::Result<VerifyOutc
         return Ok(VerifyOutcome::NotChained);
     }
 
-    // ③ 链尾锚点：库内最后一条必须就是锚点指向的那条。
-    //    若尾部被整段删除，这里能发现（and 上面的 prev 检查也覆盖不了"删到只剩合法前缀"）。
+    // ③ 链尾锚点：库内最后一条必须同时对上「锚点 id」与「锚点 hash」。
+    //    若尾部被整段删除，这里能发现（上面的 prev 检查覆盖不了"删到只剩合法前缀"）；
+    //    只比 hash 会被"只改 hash 不改 id"绕过，故两条都要比。
     let anchor: Option<(i64, String)> = conn
         .query_row(
             "SELECT last_id, last_hash FROM audit_hash_anchor WHERE id = 1",
@@ -259,18 +262,24 @@ pub fn verify(conn: &Connection, key: &MasterKey) -> rusqlite::Result<VerifyOutc
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if let Some((aid, ahash)) = anchor {
-        match &prev {
-            // 锚点的 hash 必须真的出现在链尾位置（而不是"当前最后一条恰好 hash 相同"）
-            Some(last) if last == &ahash => {}
-            _ => {
+    match anchor {
+        Some((aid, ahash)) => {
+            if prev_id != Some(aid) || prev.as_deref() != Some(ahash.as_str()) {
+                let head_id = prev_id.unwrap_or(0);
                 return Ok(VerifyOutcome::Broken {
                     at_id: aid,
                     reason: format!(
-                        "链尾锚点指向 id={aid}，但库内最后一条链上记录不是它（尾部可能被截断）"
+                        "链尾锚点指向 id={aid}，但库内最后一条链上记录是 id={head_id}（尾部可能被截断）"
                     ),
-                })
+                });
             }
+        }
+        None => {
+            // 有链上记录却没有锚点：append 每次都会写锚点，缺失只能是被人为删除。
+            return Ok(VerifyOutcome::Broken {
+                at_id: prev_id.unwrap_or(0),
+                reason: "链尾锚点记录缺失（被删除），无法确认链尾（尾部可能被截断）".to_string(),
+            });
         }
     }
 
@@ -465,5 +474,18 @@ mod tests {
         let k = key();
         insert_n(&c, &k, 3);
         assert_eq!(verify(&c, &k).unwrap(), VerifyOutcome::Intact { checked: 3 });
+    }
+
+    /// 锚点记录被删：链上记录都在也不得判 Intact（append 每次都会写锚点，缺失=被删）。
+    #[test]
+    fn missing_anchor_is_detected() {
+        let c = db();
+        let k = key();
+        insert_n(&c, &k, 3);
+        c.execute("DELETE FROM audit_hash_anchor", []).unwrap();
+        assert!(
+            matches!(verify(&c, &k).unwrap(), VerifyOutcome::Broken { .. }),
+            "锚点缺失必须报 Broken，不能静默通过"
+        );
     }
 }

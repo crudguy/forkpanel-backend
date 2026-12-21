@@ -508,16 +508,24 @@ impl TaskRunner {
 
     /// 取消：只置状态位，不强杀子进程（强杀会留下半个副作用）。
     /// 真正的终止由任务体自己在下一个检查点感知 `is_canceled()` 后优雅退出。
-    pub async fn cancel(&self, id: i64) -> Result<()> {
-        let _ = self.writer.exec(move |conn| {
+    ///
+    /// 返回 `true` = 本次确实把任务从 queued/running 改成了 canceled；`false` =
+    /// 任务不存在或已结束（并发下「先查状态再更新」之间任务可能刚好结束）。
+    /// 调用方必须用返回值判定结果，不能再自己先查后更新。
+    pub async fn cancel(&self, id: i64) -> Result<bool> {
+        let ack = self.writer.exec(move |conn| {
             let n = conn.execute(
                 "UPDATE task_runs SET state='canceled', finished_at=?1 WHERE id=?2 AND state IN ('queued','running')",
                 rusqlite::params![now_unix(), id],
             ).map_err(|e| PanelError::Database(e.to_string()))?;
             Ok(panel_db::WriteAck { rows_changed: n })
         }).await?;
-        self.bus.publish(TaskEvent::CancelRequested { id });
-        Ok(())
+        let changed = ack.rows_changed > 0;
+        // 没改到行就不广播取消事件：不能对已结束的任务发 CancelRequested
+        if changed {
+            self.bus.publish(TaskEvent::CancelRequested { id });
+        }
+        Ok(changed)
     }
 }
 

@@ -569,7 +569,6 @@ pub(super) fn advanced_json_of(r: &RawSite) -> String {
         "rewrite_preset": r.rewrite_preset,
         "tls_min": r.tls_min,
         "tls_profile": r.tls_profile,
-        "rewrite_preset": r.rewrite_preset,
         "www": r.www_redirect,
         // 021：访问控制 / Basic Auth / 反代 / 日志同样影响渲染输出
         "ip_allow": r.ip_allow,

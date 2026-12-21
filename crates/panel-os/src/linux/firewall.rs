@@ -410,9 +410,18 @@ impl FirewallProvider for LinuxFirewall {
         let snap_rules: Vec<FirewallRule> = snap_rules.into_iter()
             .filter(|r| r.action == Action::Allow)
             .collect();
-        // 清掉当前面板自有规则，再按快照重建（同样按真实编号逆序删）
-        if let Ok(nums) = panel_rule_numbers(self).await {
-            for n in nums { let _ = delete_number(self, n).await; }
+        // 清掉当前面板自有规则，再按快照重建（同样按真实编号逆序删）。
+        // ⚠ 回滚的每一步都必须冒泡：此前 `let _ =` 吞掉失败，路由层会报「已回滚」，
+        //   实际防火墙停在半应用态（假回滚）。
+        let nums = panel_rule_numbers(self).await.map_err(|e| PanelError::Command {
+            bin: "ufw".into(),
+            detail: format!("回滚读取面板规则编号失败: {e}"),
+        })?;
+        for n in nums {
+            delete_number(self, n).await.map_err(|e| PanelError::Command {
+                bin: "ufw".into(),
+                detail: format!("回滚删除规则 #{n} 失败: {e}"),
+            })?;
         }
         for rule in &snap_rules {
             // 快照里的 id 必须原样还原：否则回滚后上层按旧 id 找不到规则，
@@ -430,7 +439,16 @@ impl FirewallProvider for LinuxFirewall {
             args.push("comment".into());
             args.push(comment);
             let sargs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-            let _ = self.ufw(&sargs, Duration::from_secs(20)).await;
+            let out = self.ufw(&sargs, Duration::from_secs(20)).await.map_err(|e| PanelError::Command {
+                bin: "ufw".into(),
+                detail: format!("回滚重放规则 {id} 失败: {e}"),
+            })?;
+            if out.code != Some(0) {
+                return Err(PanelError::Command {
+                    bin: "ufw".into(),
+                    detail: format!("回滚重放规则 {id} 失败: {}", panel_core::sanitize::stderr(&out.stderr)),
+                });
+            }
         }
         Ok(())
     }

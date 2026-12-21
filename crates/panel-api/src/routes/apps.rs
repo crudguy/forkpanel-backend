@@ -623,7 +623,7 @@ async fn check_port(
     port: u16,
     self_id: i64,
     self_name: &str,
-) -> ApiResult<()> {
+) -> ApiResult<Option<String>> {
     // ① 面板内的冲突：另一个 app 已经登记了同一端口
     if let Some(other) = find_port_owner(state, port, self_id).await {
         return Err(ApiError::bad_request(
@@ -633,9 +633,16 @@ async fn check_port(
             ),
         ));
     }
-    // ② 系统级监听：仅提示性质，不拒（自我占用是常态）
-    let _ = (self_name, panel_os::port_in_use(port));
-    Ok(())
+    // ② 系统级监听：仅提示性质，不拒（自我占用是常态），但必须把结果带给调用方——
+    //    此前 `let _ = port_in_use(port)` 把检测结果直接丢掉，端口冲突失败时用户看不到原因。
+    let warning = panel_os::port_in_use(port).map(|p| {
+        format!(
+            "端口 {port} 已被系统进程监听（{} {}）；可能是应用「{self_name}」自身或其它调试进程，若应用启动失败请先确认占用者",
+            if p.tcp { "TCP" } else { "UDP" },
+            p.addr
+        )
+    });
+    Ok(warning)
 }
 
 /// 查库内占用某端口的**其它**应用名（`self_id` 排除自己，便于编辑时复用）。
@@ -859,6 +866,36 @@ async fn remove_site(state: &Shared, session: &Session, app: &RawApp) {
     let _ = super::sites::delete(State(state.clone()), Auth(session.clone()), AxPath(row)).await;
 }
 
+/// 写库失败后的投影回滚：把单元与自动站点还原成库里仍然有效的 `cur`。
+///
+/// 仅 best-effort：回滚自身的失败只记录到 stderr，不覆盖原始写库错误——用户重试保存
+/// 时会再次整体重写投影，绝不能让「回滚也失败」吞掉真正的根因。
+async fn restore_projection(state: &Shared, session: &Session, cur: &RawApp) {
+    let Ok(unit) = unit_of(&cur.name) else {
+        return;
+    };
+    if cur.enabled != 0 {
+        match build_unit(cur) {
+            Ok(txt) => {
+                if let Err(e) = state.os.services().install_unit(&unit, &txt).await {
+                    eprintln!("[warn] app.patch 回滚单元 {unit} 失败: {e}");
+                }
+            }
+            Err(e) => eprintln!("[warn] app.patch 回滚渲染单元 {} 失败: {e:?}", cur.name),
+        }
+        if should_apply_site(true, &cur.domains) {
+            if let Err(e) = apply_site(state, session, cur).await {
+                eprintln!("[warn] app.patch 回滚站点 {} 失败: {e:?}", cur.name);
+            }
+        } else {
+            remove_site(state, session, cur).await;
+        }
+    } else {
+        remove_site(state, session, cur).await;
+        let _ = state.os.services().remove_unit(&unit).await;
+    }
+}
+
 /// 按名字查站点 id（自动建的站点与本表同名）。
 async fn find_site_by_name(state: &Shared, name: &str) -> Option<i64> {
     let name = name.to_string();
@@ -909,7 +946,7 @@ pub async fn create(
     check_exec_arch(&workdir, &exec)?;
     // 端口冲突要在写库**之前**查：库里已有同名应用会走另一条分支，
     // 但端口冲突与「是否已存在」无关，新建时同样要拦。
-    check_port(&state, port, 0, &name).await?;
+    let port_warning = check_port(&state, port, 0, &name).await?;
     let env = validate_env(&req.env)?;
     let enabled = req.enabled.unwrap_or(true);
     // 域名分两档语义：空 = 只跑进程（仅 127.0.0.1:<端口> 内网访问，不建站）；
@@ -939,22 +976,41 @@ pub async fn create(
     };
 
     if enabled {
+        let unit_name = unit_of(&name)?;
         let unit_text = build_unit(&row)?;
         // 顺序不可颠倒：先装单元再下发站点。反过来 nginx 会转发到还不存在的进程。
         state
             .os
             .services()
-            .install_unit(&unit_of(&name)?, &unit_text)
+            .install_unit(&unit_name, &unit_text)
             .await?;
         // 域名留空 = 只要进程、不要站点（内网 127.0.0.1:<端口> 访问）。
         if should_apply_site(enabled, &row.domains) {
-            apply_site(&state, &s, &row).await?;
+            if let Err(e) = apply_site(&state, &s, &row).await {
+                // 单元是本次装的，建站失败就得撤掉，否则留下「单元在、库无记录」的孤儿态
+                let _ = state.os.services().remove_unit(&unit_name).await;
+                return Err(e);
+            }
         }
+        // 写库失败同理：把本次已做的外部投影（站点 + 单元）一并回滚
+        match insert_row(&state, &row).await {
+            Ok(id) => row.id = id,
+            Err(e) => {
+                remove_site(&state, &s, &row).await;
+                let _ = state.os.services().remove_unit(&unit_name).await;
+                return Err(e);
+            }
+        }
+    } else {
+        row.id = insert_row(&state, &row).await?;
     }
-
-    row.id = insert_row(&state, &row).await?;
     audit(&state, &s, "app.create", &name, "ok").await;
-    Ok(ok(row_to_out(&row, resolve_state(&state, &row.name).await)))
+    let mut body = serde_json::to_value(row_to_out(&row, resolve_state(&state, &row.name).await))
+        .map_err(|e| ApiError::from(PanelError::Io(format!("serialize app: {e}"))))?;
+    if let Some(w) = port_warning {
+        body["port_warning"] = serde_json::json!(w);
+    }
+    Ok(ok(body))
 }
 
 pub async fn patch(
@@ -1005,8 +1061,9 @@ pub async fn patch(
     }
     // 端口冲突同理：**任何**字段变化都可能带着新端口进来（含 runtime 切换
     // 改写 default_port 的情况），故在合并后统一查，并排除自己。
+    let mut port_warning = None;
     if req.port.is_some() || req.runtime.is_some() {
-        check_port(&state, next.port as u16, id, &next.name).await?;
+        port_warning = check_port(&state, next.port as u16, id, &next.name).await?;
     }
 
     let new_enabled = req.enabled.unwrap_or(cur.enabled != 0);
@@ -1048,7 +1105,11 @@ pub async fn patch(
     // 环境变量 / 运行用户后必须能立刻生效。未运行的应用保持「只登记」语义，不因为保存
     // 就去启动它。
     let process_changed = process_config_changed(&cur, &next);
-    update_row(&state, id, &next).await?;
+    if let Err(e) = update_row(&state, id, &next).await {
+        // 写库失败：把本次已改的投影回滚到 cur，避免「库还是旧配置、单元/站点已是新配置」
+        restore_projection(&state, &s, &cur).await;
+        return Err(e);
+    }
     let mut restarted = false;
     if process_changed && new_enabled {
         let unit = unit_of(&next.name)?;
@@ -1065,6 +1126,9 @@ pub async fn patch(
     let mut body = serde_json::to_value(row_to_out(&next, resolve_state(&state, &next.name).await))
         .map_err(|e| ApiError::from(PanelError::Io(format!("serialize app: {e}"))))?;
     body["restarted"] = serde_json::json!(restarted);
+    if let Some(w) = port_warning {
+        body["port_warning"] = serde_json::json!(w);
+    }
     Ok(ok(body))
 }
 

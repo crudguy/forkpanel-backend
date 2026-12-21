@@ -123,37 +123,33 @@ pub async fn create(
 ) -> ApiResult<Json<Value>> {
     let (cmd, desc) = check_input(&req)?;
     let uid = s.user_id;
-    let count: i64 = state
-        .pool
-        .with(move |conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM user_quick_commands WHERE user_id = ?1",
-                [uid],
-                |r| r.get(0),
-            )
-            .map_err(|e| PanelError::Database(e.to_string()))
-        })
-        .await?;
-    if count >= MAX_ITEMS {
-        return Err(ApiError::bad_request(
-            "cmd",
-            format!("快捷命令最多 {MAX_ITEMS} 条，请先删除再添加"),
-        ));
-    }
-    // 同一条命令存两条，浮层里并排两行一模一样，用户点哪个都一样——写入前按
-    // 当前用户查重（前端也拦，这里是服务端兜底）。
-    let c = cmd.clone();
-    let taken = state
-        .pool
-        .with(move |conn| cmd_taken(conn, uid, &c, None))
-        .await?;
-    if taken {
-        return Err(ApiError::bad_request("cmd", "该命令已存在，请勿重复添加"));
-    }
     let now = now_unix();
+    // 条数检查、查重与插入必须在**同一条写事务**里完成：此前「读池 COUNT → 读池查重 →
+    // 写池 INSERT」三段之间并发两次创建可能双双通过上限检查，突破 MAX_ITEMS。
     state
         .db
         .exec(move |conn| {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM user_quick_commands WHERE user_id = ?1",
+                    [uid],
+                    |r| r.get(0),
+                )
+                .map_err(|e| PanelError::Database(e.to_string()))?;
+            if count >= MAX_ITEMS {
+                return Err(PanelError::Validation {
+                    field: "cmd",
+                    reason: format!("快捷命令最多 {MAX_ITEMS} 条，请先删除再添加"),
+                });
+            }
+            // 同一条命令存两条，浮层里并排两行一模一样，用户点哪个都一样——写入前按
+            // 当前用户查重（前端也拦，这里是服务端兜底）。
+            if cmd_taken(conn, uid, &cmd, None)? {
+                return Err(PanelError::Validation {
+                    field: "cmd",
+                    reason: "该命令已存在，请勿重复添加".into(),
+                });
+            }
             conn.execute(
                 "INSERT INTO user_quick_commands(user_id, cmd, description, created_at, updated_at) \
                  VALUES(?1, ?2, ?3, ?4, ?4)",

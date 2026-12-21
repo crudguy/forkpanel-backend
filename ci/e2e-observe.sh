@@ -103,8 +103,22 @@ chk "realtime 含 interval_ms + samples" "$(echo "$r" | python3 -c 'import sys,j
 d=json.load(sys.stdin)["data"]; print("ok" if isinstance(d.get("interval_ms"),int) and isinstance(d.get("samples"),list) else "bad")')" "ok"
 r=$(get "/metrics/history?gran=1m"); chk "history gran=1m code=0" "$(echo "$r" | jcode)" "0"
 chk "history granularity 回显 1m" "$(echo "$r" | jget granularity)" "1m"
+chk "history 缺省 range 回显 24h" "$(echo "$r" | jget range)" "24h"
 r=$(get "/metrics/history?gran=1h"); chk "history gran=1h granularity 回显" "$(echo "$r" | jget granularity)" "1h"
 chk "history gran 非法 → 10001" "$(get "/metrics/history?gran=bogus" | jcode)" "10001"
+chk "history range 非法 → 10001" "$(get "/metrics/history?gran=1m&range=bogus" | jcode)" "10001"
+r=$(get "/metrics/history?gran=1m&range=7d"); chk "history range=7d 回显" "$(echo "$r" | jget range)" "7d"
+chk "history samples 按 ts 升序" "$(echo "$r" | python3 -c 'import sys,json
+d=json.load(sys.stdin)["data"]; s=d.get("samples") or []
+print("ok" if all(s[i][0] <= s[i+1][0] for i in range(len(s)-1)) else "bad")')" "ok"
+# 相对判据：窗口越大样本数不得更少（1h ≤ 24h ≤ 7d），只比关系不钉绝对值
+n1=$(get "/metrics/history?gran=1m&range=1h" | python3 -c 'import sys,json
+print(len(json.load(sys.stdin)["data"].get("samples") or []))')
+n24=$(get "/metrics/history?gran=1m&range=24h" | python3 -c 'import sys,json
+print(len(json.load(sys.stdin)["data"].get("samples") or []))')
+n7=$(echo "$r" | python3 -c 'import sys,json
+print(len(json.load(sys.stdin)["data"].get("samples") or []))')
+chk "history 窗口天数越多样本数不减 (1h=$n1 <= 24h=$n24 <= 7d=$n7)" "$(( n1 <= n24 && n24 <= n7 ? 1 : 0 ))" "1"
 r=$(get /system/directories); chk "GET /system/directories code=0" "$(echo "$r" | jcode)" "0"
 chk "directories 含 frontend_embedded 布尔" "$(echo "$r" | python3 -c 'import sys,json
 d=json.load(sys.stdin)["data"]; print("ok" if isinstance(d.get("frontend_embedded"),bool) and isinstance(d.get("groups"),list) else "bad")')" "ok"

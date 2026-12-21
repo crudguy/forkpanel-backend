@@ -41,7 +41,7 @@ pub struct JobDto {
     pub max_overlap: u64,
     /// 完成/开始时回调的 Webhook URL（None = 不发）
     pub webhook_url: Option<String>,
-    /// 触发事件子集：start / success / failure
+    /// 触发事件子集：success / failure（仅真实投递的事件）
     pub webhook_events: Vec<String>,
     /// 下次执行时间预览（平台本地语义，可能为多个）
     pub next: Vec<i64>,
@@ -152,7 +152,7 @@ pub struct CreateReq {
     pub max_overlap: Option<u32>,
     /// Webhook URL（http/https）；空串等价于不设置
     pub webhook_url: Option<String>,
-    /// 触发事件子集：start / success / failure
+    /// 触发事件子集：success / failure（仅真实投递的事件）
     pub webhook_events: Option<Vec<String>>,
 }
 
@@ -207,6 +207,11 @@ pub(crate) fn validate_job_fields(
     if command.is_empty() || command.len() > 4096 {
         return Err(ApiError::bad_request("command", "长度需在 1~4096 之间"));
     }
+    // 命令是单行 crontab 的正文：含换行会注入第二条**无标记**的 crontab 行，
+    // 面板删除任务时只删带标记的块，注入行会长期驻留且不可见。
+    if command.chars().any(|c| c.is_control()) {
+        return Err(ApiError::bad_request("command", "命令不得包含换行或控制字符"));
+    }
     Ok(())
 }
 
@@ -240,9 +245,9 @@ pub async fn create(
     }
 
     // Webhook：空串视为未设置；非空必须 http(s) 且通过校验。
-    // 事件子集必须是 {start,success,failure} 的子集；省略则默认 success,failure。
+    // 事件子集必须是 {success,failure} 的子集；省略则默认 success,failure。
     let (webhook_url, webhook_events) =
-        resolve_webhook(req.webhook_url.clone(), req.webhook_events.clone(), None)?;
+        resolve_webhook(req.webhook_url.clone(), req.webhook_events.clone(), None, Vec::new())?;
 
     let job = panel_os::ScheduledJob {
         id: req.name.clone(),
@@ -281,6 +286,10 @@ pub async fn remove(
     State(state): State<Shared>, Auth(s): Auth, AxPath(id): AxPath<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::CRON_MANAGE)?;
+    // 与其余 handler 同一道能力门：无 crontab 时诚实 501，而非底层命令错误 5xx
+    if !state.capabilities.get(cap_keys::SCHEDULER_MANAGE).map(|c| c.supported).unwrap_or(false) {
+        return Err(ApiError::unsupported("scheduler.manage"));
+    }
     state.os.scheduler().remove(&id).await?;
     let name = id.clone();
     state.db.exec(move |conn| {
@@ -429,7 +438,7 @@ pub async fn patch_job(
             "仅支持 0（不限制）或 1（互斥锁防重入）；并发上限 >1 尚未实装"));
     }
     let (webhook_url, webhook_events) =
-        resolve_webhook(req.webhook_url.clone(), req.webhook_events.clone(), existing.1)?;
+        resolve_webhook(req.webhook_url.clone(), req.webhook_events.clone(), existing.1, existing.2)?;
 
     let job = panel_os::ScheduledJob {
         id: id.clone(),
@@ -773,22 +782,30 @@ async fn cron_meta_of(state: &Shared, id: &str) -> (u32, Option<String>, Vec<Str
 }
 
 /// 把逗号分隔的事件串展开为受控事件子集（过滤非法值，防御库里脏数据）。
+///
+/// 只保留真实会被投递的事件：`start` 曾在前后端被接受但执行层从不投递（假控制），
+/// 已从契约中移除；旧库里的 `start` 在这里被过滤。
 fn split_events(s: &str) -> Vec<String> {
     s.split(',')
         .map(|x| x.trim().to_string())
-        .filter(|x| !x.is_empty() && matches!(x.as_str(), "start" | "success" | "failure"))
+        .filter(|x| !x.is_empty() && matches!(x.as_str(), "success" | "failure"))
         .collect()
 }
 
 /// 解析 Webhook 配置：校验 URL（http/https）+ 事件子集，并与现有值合并。
 ///
-/// 语义：`url` 与 `events` 都为 None → 保留 `existing_url`（create 时即 None=未设置）；
-/// `url` 显式空串 → 清除；`events` 仅改时保留现有 `existing_url`；二者皆缺省事件 success,failure。
+/// 语义：`url` 与 `events` 都为 None → 保留 `existing_url` 与 `existing_events`
+/// （PATCH「缺省保留」契约；此前事件被写成空 Vec，一次只改 enabled 的 PATCH
+/// 就会把已配的事件订阅清空）；`url` 显式空串 → 清除；`events` 仅改时保留现有
+/// `existing_url`；url 非空且 events 缺省时默认 success,failure。
 fn resolve_webhook(
-    url: Option<String>, events: Option<Vec<String>>, existing_url: Option<String>,
+    url: Option<String>,
+    events: Option<Vec<String>>,
+    existing_url: Option<String>,
+    existing_events: Vec<String>,
 ) -> ApiResult<(Option<String>, Vec<String>)> {
     if url.is_none() && events.is_none() {
-        return Ok((existing_url, Vec::new()));
+        return Ok((existing_url, existing_events));
     }
     let url = match url {
         Some(s) if !s.is_empty() => {
@@ -802,9 +819,9 @@ fn resolve_webhook(
     let mut evs = match events {
         Some(v) => {
             for e in &v {
-                if !matches!(e.as_str(), "start" | "success" | "failure") {
+                if !matches!(e.as_str(), "success" | "failure") {
                     return Err(ApiError::bad_request("webhook_events",
-                        "仅允许 start / success / failure"));
+                        "仅允许 success / failure"));
                 }
             }
             v
@@ -1009,6 +1026,52 @@ mod tests {
             "日志落盘失败必须回写进任务输出，否则任务中心只显示「无输出」");
         assert!(prod.contains("channel_closed_logged.swap("),
             "输出通道关闭只报一次，避免每行都刷服务端日志");
+    }
+
+    /// 回归（复盘 P1）：PATCH 缺省 webhook 字段不得清空既有事件订阅。
+    #[test]
+    fn resolve_webhook_none_preserves_existing_events() {
+        let (url, evs) = resolve_webhook(
+            None,
+            None,
+            Some("http://127.0.0.1:9000/hook".into()),
+            vec!["success".into(), "failure".into()],
+        ).unwrap();
+        assert_eq!(url.as_deref(), Some("http://127.0.0.1:9000/hook"));
+        assert_eq!(evs, vec!["success", "failure"], "缺省字段不得清空事件订阅");
+    }
+
+    /// 事件子集只接受真实投递的 success / failure；`start` 是已移除的假控制。
+    #[test]
+    fn resolve_webhook_rejects_start_and_invalid_events() {
+        assert!(
+            resolve_webhook(
+                Some("http://127.0.0.1:9000/hook".into()),
+                Some(vec!["start".into()]),
+                None,
+                Vec::new(),
+            ).is_err(),
+            "start 已移除，必须拒绝"
+        );
+        assert!(resolve_webhook(
+            Some("http://127.0.0.1:9000/hook".into()),
+            Some(vec!["success".into(), "failure".into()]),
+            None,
+            Vec::new(),
+        ).is_ok());
+    }
+
+    /// 显式空 URL = 清除；事件随之落空。
+    #[test]
+    fn resolve_webhook_clears_on_explicit_empty_url() {
+        let (url, evs) = resolve_webhook(
+            Some(String::new()),
+            None,
+            Some("http://127.0.0.1:9000/hook".into()),
+            vec!["success".into()],
+        ).unwrap();
+        assert!(url.is_none());
+        assert!(evs.is_empty());
     }
 
 }

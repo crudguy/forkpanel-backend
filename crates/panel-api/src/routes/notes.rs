@@ -84,24 +84,21 @@ pub async fn create(
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::SYSTEM_MANAGE)?;
     let content = check_content(&req.content)?;
-    // 先读后写：条数校验走读池，零写锁占用
-    let count: i64 = state
-        .pool
-        .with(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM server_notes", [], |r| r.get(0))
-                .map_err(|e| PanelError::Database(e.to_string()))
-        })
-        .await?;
-    if count as usize >= MAX_NOTES {
-        return Err(ApiError::bad_request(
-            "content",
-            format!("便签最多 {MAX_NOTES} 条，请先删除再添加"),
-        ));
-    }
     let now = now_unix();
+    // 条数检查与插入合进同一条写事务：拆成「读池 COUNT → 写池 INSERT」时并发两次
+    // 创建可能双双通过上限检查，突破 MAX_NOTES。
     state
         .db
         .exec(move |conn| {
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM server_notes", [], |r| r.get(0))
+                .map_err(|e| PanelError::Database(e.to_string()))?;
+            if count as usize >= MAX_NOTES {
+                return Err(PanelError::Validation {
+                    field: "content",
+                    reason: format!("便签最多 {MAX_NOTES} 条，请先删除再添加"),
+                });
+            }
             conn.execute(
                 "INSERT INTO server_notes(content, created_at, updated_at) VALUES(?1, ?2, ?2)",
                 rusqlite::params![content, now],

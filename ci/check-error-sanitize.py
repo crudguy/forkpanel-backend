@@ -62,7 +62,12 @@ CRATES = ROOT / "crates"
 #   ConfigInvalid 构造点，detail 只含 rustls 内部错误（协议版本初始化），
 #   **不含外部命令 stderr/stdout**，无需接线 sanitize。扫描实得 99、sanitize
 #   调用仍 50、0 违例；只更新账本，不放宽违例检查。
-TOTAL_PIN = 99
+# 2026-12-19 模块复盘 P2：ufw restore_snapshot 回滚失败不再吞掉（firewall.rs +4 个
+#   Command 构造点：panel_rule_numbers/delete_number 已分别带错误上下文、重放 ufw
+#   非 0 退出走 sanitize::stderr（+1 调用）。前 3 处 detail 只嵌入底层 PanelError
+#   的 Display，底层 Command 构造已脱敏、无裸外部输出）。扫描实得 103、sanitize
+#   调用 51、0 违例；只更新账本，不放宽违例检查。
+TOTAL_PIN = 103
 # 2026-12-02 校正：实测 45 处（与上面新增构造点同一批接线），此前钉在 44 会让
 # 门禁恒红。
 # 2026-12-02 连通性自检：`test_connection` 把 ping 失败原因回显给前端前过
@@ -70,7 +75,8 @@ TOTAL_PIN = 99
 # 原样回显会带出主机名与连接串细节。
 # 2026-12-07：公网访问自动证书新增 3 处接线（external_output 1 + stderr 2）→ 49。
 # 2026-12-14：ufw 白名单迁移新增「default deny incoming」错误回显 → 50。
-SANITIZE_PIN = 50
+# 2026-12-19：ufw restore_snapshot 回滚重放规则非 0 退出回显接线 sanitize::stderr → 51。
+SANITIZE_PIN = 51
 
 HEAD = re.compile(r"(?:PanelError::)?(Command|ConfigInvalid)\s*\{")
 FIELD = re.compile(r"\bdetail\s*:")

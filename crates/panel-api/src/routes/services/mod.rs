@@ -125,23 +125,43 @@ fn init_name(i: panel_core::InitSystem) -> &'static str {
     }
 }
 
-/// 面板托管的服务白名单。
+/// 面板托管的核心系统服务：不在软件白名单里的主机基础单元（装了也不经「软件」页）。
 ///
-/// 为什么要有这个：让用户能 `stop sshd` 或 `stop systemd-journald` 是灾难。
+/// 为什么要有托管名单：让用户能 `stop sshd` 或 `stop systemd-journald` 是灾难。
 /// 未托管服务**可以查看**（排障需要），但操作需要二次确认（UI 层提示）。
+///
+/// 可安装软件的单元不在这里重复列——直接由 [`ALLOWED_PACKAGES`] 的 `units` 派生，
+/// 避免两份名单漂移（曾漏掉 `php8.4-fpm`、`valkey-server`、`haproxy` 等已装软件）。
+const MANAGED_CORE_UNITS: &[&str] = &[
+    "docker", "sshd", "ssh", "mysql", "mysqld", "redis", "httpd", "php-fpm",
+    "firewalld", "nftables", "cron", "crond",
+];
+
 fn is_managed(name: &str) -> bool {
-    const MANAGED: &[&str] = &[
-        "nginx", "caddy", "apache2", "httpd", "php-fpm", "php7.4-fpm", "php8.1-fpm",
-        "php8.2-fpm", "php8.3-fpm", "mysql", "mysqld", "mariadb", "postgresql",
-        "redis", "redis-server", "memcached", "docker", "sshd", "ssh",
-        "fail2ban", "ufw", "firewalld", "nftables", "cron", "crond",
-    ];
     // systemctl list-units 输出的单元名**带类型后缀**（redis-server.service），模板实例还形如
-    // postgresql@17-main.service。比对前必须剥掉后缀——否则与上面这份无后缀名单永远比不上，
+    // postgresql@17-main.service。比对前必须剥掉后缀——否则与无后缀名单永远比不上，
     // 结果是**所有服务都被标成"未托管"**（UI 上一片黄色徽标 + 停止要二次确认），
     // managed_only 过滤也形同虚设。这是"看着像在判定、实际恒为 false"的假逻辑。
     let base = name.strip_suffix(".service").unwrap_or(name);
-    MANAGED.iter().any(|m| base == *m || base.starts_with(&format!("{m}@")))
+    if MANAGED_CORE_UNITS.iter().any(|m| base == *m || base.starts_with(&format!("{m}@"))) {
+        return true;
+    }
+    // 版本化 php-fpm 单元（php7.4-fpm / php8.2-fpm …）：面板不钉具体版本，按形态识别。
+    if let Some(ver) = base.strip_prefix("php").and_then(|r| r.strip_suffix("-fpm")) {
+        if !ver.is_empty() && ver.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            return true;
+        }
+    }
+    // 软件白名单 units 是唯一事实源：装好的可安装软件，其单元都算面板托管。
+    ALLOWED_PACKAGES.iter().any(|p| {
+        p.units.iter().any(|u| {
+            let ub = u.strip_suffix(".service").unwrap_or(u);
+            match ub.strip_suffix('@') {
+                Some(prefix) => base.starts_with(&format!("{prefix}@")),
+                None => base == ub || base.starts_with(&format!("{ub}@")),
+            }
+        })
+    })
 }
 
 // ─────────────── 服务操作 ───────────────
@@ -308,13 +328,15 @@ pub async fn journal(
     let timed_out = read.timed_out;
 
     // 一次性收取：兜底超时 10s，超时也已收到的行照常返回（部分日志好过请求悬挂）。
+    // 兜底超时同样属于「只拿到部分行」——必须计入 timed_out，否则前端把截断当完整。
     let mut lines: Vec<String> = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+    let drain = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(l) = rx.recv().await {
             lines.push(l);
             if lines.len() >= 2000 { break; }
         }
     }).await;
+    let timed_out = timed_out || drain.is_err();
 
     Ok(ok(serde_json::json!({
         "name": name,
@@ -402,6 +424,28 @@ mod tests {
         for n in ["nginx", "php8.2-fpm", "mysql", "redis-server", "docker"] {
             assert!(is_managed(n), "{n} 应被识别为托管服务");
         }
+    }
+
+    /// 漂移守卫：软件白名单里的每个 unit 都必须被 `is_managed` 认出来。
+    /// 曾经两份名单各自手写，漏了 php8.4-fpm / valkey-server / haproxy 等已装软件。
+    #[test]
+    fn managed_units_cover_package_whitelist() {
+        assert!(!ALLOWED_PACKAGES.is_empty(), "白名单为空：测试前提不成立");
+        let mut checked = 0usize;
+        for p in ALLOWED_PACKAGES {
+            for u in p.units {
+                assert!(is_managed(u), "{u}（来自 {}）应被识别为托管服务", p.name);
+                checked += 1;
+            }
+        }
+        assert!(checked >= 15, "白名单 units 数量异常：{checked}");
+        // 模板单元与版本化 php-fpm 的真实形态
+        assert!(is_managed("wg-quick@wg0.service"), "模板实例应识别为托管");
+        assert!(is_managed("php8.2-fpm.service"), "版本化 php-fpm 应识别为托管");
+        // 不能为了覆盖而放宽成"什么都算托管"
+        assert!(!is_managed("some-random-app.service"));
+        assert!(!is_managed("systemd-journald.service"));
+        assert!(!is_managed("php-fpm-helper.service"));
     }
 
     /// 守卫：`journal` 必须把底层 `timed_out` 原样带进响应。

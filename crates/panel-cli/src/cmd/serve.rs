@@ -609,9 +609,9 @@ async fn register_internal_jobs(
                     panel_db::cleanup::prune_metrics(conn, panel_db::aggregator::Retention::default())?;
                     // 审计：默认 90 天 + 5 万行上限（实测 180 天 = 4.12MB）
                     panel_db::cleanup::prune_audit(conn, retention, max_rows)?;
-                    // 修剪后收敛哈希链锚点（035）：若修剪把链尾那条也扫掉，锚点会
-                    // 悬空、verify 会把正常清理误报成"尾部被截断"。紧跟在 prune
-                    // 之后、同一事务内，避免中间态被并发的校验读到。
+                    // 核对哈希链锚点（035）：正常修剪只删最旧行、锚点指向最新，理应一致；
+                    // 不一致（尾部被截断/锚点被改）时**拒绝重写锚点**并告警，保留证据，
+                    // 让 verify 如实报 Broken（不再把锚点无条件"合法化"）。
                     panel_db::cleanup::rebase_audit_anchor(conn)?;
                     panel_db::cleanup::prune_task_runs(conn, retention)?;
                     // 通知此前是唯一没有 prune 的业务表（只增不减：WAF 告警 /

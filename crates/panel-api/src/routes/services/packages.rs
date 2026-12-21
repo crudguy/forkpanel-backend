@@ -386,6 +386,7 @@ pub async fn install(
     // 不能只在 upgrade 路径守，否则换端点即可绕过警告。未装包 current=None → 不触发，
     // 首次安装零影响。
     require_major_upgrade_confirm(&state, &req).await?;
+    ensure_not_held(&state, &real_pkg_name(state.os.packages().manager(), &req.name)).await?;
 
     // 安装必须走任务队列：耗时不可预测 + 输出需流式返回
     // Debian 上 Redis 的真实包名是 redis-server —— 直接拿逻辑名去 apt install 会失败，
@@ -615,13 +616,14 @@ pub async fn packages_list(
         state.os.packages().service_units(&real_names),
     );
     // hold 全集一次性查 + 本地与已装包求交集——按名逐个查既慢又把「全量集」语义拆散，
-    // 理由见 PackageProvider::holds。失败降级为空集 + eprintln：hold 徽标是锦上添花，
-    // 不该让整页软件列表挂掉（与 packages_upgradable 探测失败同口径）。
-    let held_set: std::collections::HashSet<String> = match holds_res {
-        Ok(v) => v.into_iter().collect(),
+    // 理由见 PackageProvider::holds。探测失败不能让整页列表挂掉，但**也不能静默当成
+    // 「没有 hold」**：把错误随响应显式下发（holds_error），让调用方知道 held=false
+    // 是「未知」而非「确定未钉住」。
+    let (held_set, holds_error): (std::collections::HashSet<String>, Option<String>) = match holds_res {
+        Ok(v) => (v.into_iter().collect(), None),
         Err(e) => {
-            eprintln!("[panel] 查询 apt-mark hold 失败（hold 徽标将不显示）：{e}");
-            Default::default()
+            eprintln!("[panel] 查询 apt-mark hold 失败（hold 状态未知）：{e}");
+            (Default::default(), Some(e.to_string()))
         }
     };
     let units: std::collections::HashMap<String, Option<String>> = match units_res {
@@ -692,7 +694,12 @@ pub async fn packages_list(
             "units": d.units,
         }))
         .collect();
-    Ok(ok(serde_json::json!({ "packages": items, "catalog": catalog })))
+    Ok(ok(serde_json::json!({
+        "packages": items,
+        "catalog": catalog,
+        // 非 null = hold 状态探测失败，packages[].held=false 不可信（是未知而非未钉住）
+        "holds_error": holds_error,
+    })))
 }
 
 /// 查询某个白名单包在当前软件源里可供安装的版本（新→旧）。
@@ -936,6 +943,7 @@ pub async fn package_upgrade(
 
     // 跨主版本升级二次确认（与 install 共用同一守卫，单一事实源）。
     require_major_upgrade_confirm(&state, &req).await?;
+    ensure_not_held(&state, &real).await?;
 
     let pkg = real;
     let os = state.os.clone();
@@ -956,6 +964,26 @@ pub async fn package_upgrade(
     Ok(ok(serde_json::json!({ "task_id": id, "created": created })))
 }
 
+/// 升级/安装前的 hold 守卫：被 `apt-mark hold` 钉住的包不允许静默继续升级，
+/// 且 hold 状态**探测失败**时必须拒绝而不是当作「没有 hold」放行。
+async fn ensure_not_held(state: &Shared, real: &str) -> ApiResult<()> {
+    match state.os.packages().holds().await {
+        Ok(held) if held.iter().any(|n| n == real) => {
+            Err(ApiError::conflict("package_held").with_detail(serde_json::json!({
+                "kind": "package_held",
+                "package": real,
+                "note": "该软件已被 hold（钉住升级）；请先在软件卡片上取消钉住再操作，避免升级被包管理器静默忽略",
+            })))
+        }
+        Ok(_) => Ok(()),
+        Err(e) => Err(ApiError::new(
+            10999,
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("无法确认软件 {real} 的 hold 状态（为安全起见拒绝本次操作）：{e}"),
+        )),
+    }
+}
+
 /// 跨主版本升级二次确认守卫（install 与 upgrade 两路共用，单一事实源）。
 ///
 /// 已装包升到**跨主版本**候选（PostgreSQL 17→18、Node.js 20→24 等）时，未带
@@ -970,7 +998,15 @@ async fn require_major_upgrade_confirm(
     req: &InstallReq,
 ) -> ApiResult<()> {
     let real = real_pkg_name(state.os.packages().manager(), &req.name);
-    let up = state.os.packages().upgradable(&[real.as_str()]).await.unwrap_or_default();
+    let mut probe_failed = false;
+    let up = match state.os.packages().upgradable(&[real.as_str()]).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[panel] 跨主版本确认：查询可升级版本失败 {real}: {e}");
+            probe_failed = true;
+            Vec::new()
+        }
+    };
     let entry = up.iter().find(|u| u.name == real);
     // candidate：用户显式指定版本优先，否则取 upgradable 探测到的目标版本
     let candidate = req.version.clone()
@@ -979,12 +1015,43 @@ async fn require_major_upgrade_confirm(
     // 退回 apt-cache policy 的已装版本
     let current = match entry {
         Some(u) => Some(u.current.clone()),
-        None => state.os.packages().list_versions(&real).await.ok().and_then(|v| v.installed),
+        None => match state.os.packages().list_versions(&real).await {
+            Ok(v) => v.installed,
+            Err(e) => {
+                eprintln!("[panel] 跨主版本确认：查询已装版本失败 {real}: {e}");
+                probe_failed = true;
+                None
+            }
+        },
     };
     let major = match (&current, &candidate) {
         (Some(c), Some(n)) => version_major_jump(c, n),
         _ => false,
     };
+    if !req.confirm_major.unwrap_or(false) && !major && probe_failed {
+        // 探测失败绝不能降级为「无需确认」：若包已安装（连安装状态都探测不到时保守按已装
+        // 处理），无法证明它不会跨主版本，必须要求显式确认。
+        let installed = match state
+            .os
+            .packages()
+            .detect_installed(&[real.as_str()])
+            .await
+        {
+            Ok(v) => !v.is_empty(),
+            Err(e) => {
+                eprintln!("[panel] 跨主版本确认：查询安装状态失败 {real}: {e}");
+                true
+            }
+        };
+        if installed {
+            return Err(ApiError::conflict("major_upgrade").with_detail(serde_json::json!({
+                "kind": "major_upgrade_probe_failed",
+                "package": real,
+                "note": "无法完成版本探测，不能确认本次操作是否跨主版本；请先检查软件源是否可用，或显式确认（confirm_major=true）后继续并自行承担跨主版本升级风险。",
+            })));
+        }
+        return Ok(());
+    }
     if major && !req.confirm_major.unwrap_or(false) {
         return Err(ApiError::conflict("major_upgrade").with_detail(serde_json::json!({
             "kind": "major_upgrade",

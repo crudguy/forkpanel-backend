@@ -162,8 +162,39 @@ pub async fn realtime(
 /// 历史指标：查聚合表。**nano 档位不落盘**，需明确告知前端。
 #[derive(Debug, serde::Deserialize)]
 pub struct HistoryQ {
-    pub range: Option<String>,   // "1h" | "24h" | "7d"
+    pub range: Option<String>,   // "1h" | "24h" | "7d" | "30d" | "90d"，缺省 24h
     pub gran: Option<String>,    // "1m" | "1h"
+}
+
+/// `range` 参数允许的取值及对应回看秒数（缺省 24h，与 openapi 对齐）。
+fn history_range_secs(range: Option<&str>) -> Result<i64, &'static str> {
+    match range.unwrap_or("24h") {
+        "1h" => Ok(3_600),
+        "24h" => Ok(86_400),
+        "7d" => Ok(7 * 86_400),
+        "30d" => Ok(30 * 86_400),
+        "90d" => Ok(90 * 86_400),
+        _ => Err("must be one of 1h,24h,7d,30d,90d"),
+    }
+}
+
+/// 单一聚合表在保留期内的最大点数（用于 SQL LIMIT，防将来保留期调整后单次响应失控）。
+/// 取值与 `panel_db::aggregator::Retention::default()`（1m×7d / 1h×90d）对齐，+2 吸收边界。
+fn history_row_cap(gran: &str) -> i64 {
+    match gran {
+        "1m" => 7 * 1_440 + 2,
+        _ => 90 * 24 + 2,
+    }
+}
+
+/// 实际生效的回看秒数：受聚合表保留期约束（1m 最多 7 天、1h 最多 90 天），
+/// 再大的 range 也只能查到最后保留期内的数据。
+fn history_effective_secs(gran: &str, range_secs: i64) -> i64 {
+    let keep = match gran {
+        "1m" => 7 * 86_400,
+        _ => 90 * 86_400,
+    };
+    range_secs.min(keep)
 }
 
 pub async fn history(
@@ -176,26 +207,32 @@ pub async fn history(
     if !matches!(gran.as_str(), "1m" | "1h") {
         return Err(ApiError::bad_request("gran", "must be 1m or 1h"));
     }
-    // 表名来自枚举映射，**绝不接受用户输入拼接**（SQL 注入红线）
-    let table = match gran.as_str() { "1m" => "metrics_1m", _ => "metrics_1h" };
+    let range_key = q.range.as_deref().unwrap_or("24h");
+    let range_secs = history_range_secs(Some(range_key))
+        .map_err(|m| ApiError::bad_request("range", m))?;
     if !state.tier.persist_history() {
         return Ok(ok(serde_json::json!({
             "granularity": gran,
+            "range": range_key,
             "samples": [],
             "unavailable": "nano tier does not persist history to disk",
         })));
     }
+    let table = match gran.as_str() { "1m" => "metrics_1m", _ => "metrics_1h" };
+    let cutoff = crate::now_unix() - history_effective_secs(&gran, range_secs);
+    let cap = history_row_cap(&gran);
     let rows = state.pool.with(move |conn| {
-        // 表名是编译期常量映射的结果，此处用 match 生成两条常量 SQL，避免 format!
+        // 表名是编译期常量映射的结果，此处用 match 生成两条常量 SQL，避免 format!。
+        // ORDER BY ts ASC：返回时间正序（前端首元素=最早、末元素=最新；曾 DESC 导致时间轴左右颠倒）。
         let sql = match table {
             "metrics_1m" => "SELECT ts, cpu_pct, mem_used_kib, load1 FROM metrics_1m
-                             ORDER BY ts DESC LIMIT 1440",
+                             WHERE ts >= ?1 ORDER BY ts ASC LIMIT ?2",
             _ => "SELECT ts, cpu_pct, mem_used_kib, load1 FROM metrics_1h
-                  ORDER BY ts DESC LIMIT 720",
+                  WHERE ts >= ?1 ORDER BY ts ASC LIMIT ?2",
         };
         let mut st = conn.prepare(sql)
             .map_err(|e| panel_core::PanelError::Database(e.to_string()))?;
-        let it = st.query_map([], |r| {
+        let it = st.query_map(rusqlite::params![cutoff, cap], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?,
                 r.get::<_, i64>(2)?, r.get::<_, f64>(3)?))
         }).map_err(|e| panel_core::PanelError::Database(e.to_string()))?;
@@ -203,7 +240,11 @@ pub async fn history(
         for x in it { v.push(x.map_err(|e| panel_core::PanelError::Database(e.to_string()))?); }
         Ok(v)
     }).await?;
-    Ok(ok(serde_json::json!({ "granularity": gran, "samples": rows })))
+    Ok(ok(serde_json::json!({
+        "granularity": gran,
+        "range": range_key,
+        "samples": rows,
+    })))
 }
 
 /// 完整系统快照（专业监控页）：暴露 SystemSnapshot 的全部细节字段
@@ -770,5 +811,92 @@ mod tests {
         assert_eq!(display_binary_path("/usr/local/bin/panel"), "/usr/local/bin/panel");
         assert_eq!(display_binary_path("/tmp/panel (deleted)"), "/tmp/panel");
         assert_eq!(display_binary_path(""), "");
+    }
+
+    /// `range` 必须是真参数：映射到秒数、拒绝非法值、并按保留期收敛。
+    #[test]
+    fn history_range_maps_to_seconds_and_clamps_to_retention() {
+        assert_eq!(history_range_secs(None), Ok(86_400), "缺省 24h（与 openapi default 一致）");
+        assert_eq!(history_range_secs(Some("1h")), Ok(3_600));
+        assert_eq!(history_range_secs(Some("24h")), Ok(86_400));
+        assert_eq!(history_range_secs(Some("7d")), Ok(7 * 86_400));
+        assert_eq!(history_range_secs(Some("30d")), Ok(30 * 86_400));
+        assert_eq!(history_range_secs(Some("90d")), Ok(90 * 86_400));
+        assert!(history_range_secs(Some("bogus")).is_err(), "非法 range 必须拒绝");
+        assert!(history_range_secs(Some("")).is_err(), "空串必须拒绝，不能静默当缺省");
+
+        // 保留期约束：1m 表 7 天、1h 表 90 天（与 Retention::default() 对齐）。
+        assert_eq!(history_effective_secs("1m", 90 * 86_400), 7 * 86_400);
+        assert_eq!(history_effective_secs("1h", 7 * 86_400), 7 * 86_400);
+        assert_eq!(history_effective_secs("1h", 90 * 86_400), 90 * 86_400);
+        assert_eq!(history_row_cap("1m"), 7 * 1_440 + 2);
+        assert_eq!(history_row_cap("1h"), 90 * 24 + 2);
+    }
+
+    /// 行为级：range 真的过滤数据、按时间正序返回、非法值被拒绝。
+    #[tokio::test]
+    async fn history_honors_range_and_returns_ascending_points() {
+        use crate::auth::Session;
+        let st = std::sync::Arc::new(
+            crate::test_support::mock_app_state_with_tier(panel_core::Tier::Standard));
+        let now = crate::now_unix();
+        let (t2h, t30m, t20m, t2d, t10d) =
+            (now - 7_200, now - 1_800, now - 1_200, now - 2 * 86_400, now - 10 * 86_400);
+        let (h36, h10, h5d, h100d) =
+            (now - 36 * 3_600, now - 10 * 3_600, now - 5 * 86_400, now - 100 * 86_400);
+        st.db.exec(move |conn| {
+            for (ts, cpu) in [(t2h, 11.0), (t30m, 22.0), (t20m, 33.0), (t2d, 44.0), (t10d, 55.0)] {
+                conn.execute(
+                    "INSERT INTO metrics_1m (ts, cpu_pct, mem_used_kib, mem_total_kib, load1) \
+                     VALUES (?1, ?2, 1024, 2048, 0.5)",
+                    rusqlite::params![ts, cpu],
+                ).map_err(|e| panel_core::PanelError::Database(e.to_string()))?;
+            }
+            for (ts, cpu) in [(h36, 1.0), (h10, 2.0), (h5d, 3.0), (h100d, 4.0)] {
+                conn.execute(
+                    "INSERT INTO metrics_1h (ts, cpu_pct, mem_used_kib, mem_total_kib, load1) \
+                     VALUES (?1, ?2, 1024, 2048, 0.5)",
+                    rusqlite::params![ts, cpu],
+                ).map_err(|e| panel_core::PanelError::Database(e.to_string()))?;
+            }
+            Ok(panel_db::WriteAck { rows_changed: 9 })
+        }).await.expect("insert metrics");
+
+        let session = Session {
+            user_id: 1, username: "t".into(), role: "admin".into(),
+            permissions: vec![perm::SYSTEM_VIEW.to_string()],
+            allowed_roots: vec!["/".into()], ip: "127.0.0.1".into(),
+            created_at: 0, last_seen: 0, expires_at: i64::MAX,
+        };
+        let call = |range: Option<&str>, gran: &str| {
+            let st = st.clone();
+            let session = session.clone();
+            let range = range.map(|s| s.to_string());
+            let gran = gran.to_string();
+            async move { history(State(st), Auth(session), Query(HistoryQ { range, gran: Some(gran) })).await }
+        };
+        let cpu_of = |v: &serde_json::Value| -> Vec<f64> {
+            v["data"]["samples"].as_array().unwrap().iter()
+                .map(|p| p[1].as_f64().unwrap()).collect()
+        };
+
+        let r1 = call(Some("1h"), "1m").await.expect("1h").0;
+        assert_eq!(cpu_of(&r1), vec![22.0, 33.0], "1h 只应含最近两条，且按时间正序");
+        assert_eq!(r1["data"]["range"], "1h");
+
+        let r24 = call(None, "1m").await.expect("default").0;
+        assert_eq!(cpu_of(&r24), vec![11.0, 22.0, 33.0], "缺省 range=24h");
+        assert_eq!(r24["data"]["range"], "24h");
+
+        let r7 = call(Some("7d"), "1m").await.expect("7d").0;
+        assert_eq!(cpu_of(&r7), vec![44.0, 11.0, 22.0, 33.0], "7d 应含 2 天前的点、排除 10 天前");
+
+        let h24 = call(Some("24h"), "1h").await.expect("1h-gran 24h").0;
+        assert_eq!(cpu_of(&h24), vec![2.0]);
+        let h90 = call(Some("90d"), "1h").await.expect("90d").0;
+        assert_eq!(cpu_of(&h90), vec![3.0, 1.0, 2.0], "90d 应排除 100 天前的点，按时间正序");
+
+        let bad = call(Some("bogus"), "1m").await;
+        assert!(bad.is_err(), "非法 range 必须拒绝（此前登记了却从不读取）");
     }
 }

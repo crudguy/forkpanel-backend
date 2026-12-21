@@ -1155,14 +1155,19 @@ pub async fn cert_delete(
     AxPath(id): AxPath<i64>,
 ) -> ApiResult<StatusCode> {
     crate::auth::require(&s, perm::SSL_MANAGE)?;
-    // 先取域名，删除后才能定位要清理的磁盘文件
-    let domains_json = state
+    // 先取域名与绑定站点：删除后既清理磁盘文件，也要让仍绑定该证书的站点重新下发，
+    // 否则 Web 配置残留对已删证书的 TLS 引用（reload 报错或站点 HTTPS 异常）。
+    let found: Option<(String, Option<i64>)> = state
         .pool
         .with(move |conn| {
             let mut st = conn
-                .prepare("SELECT domains FROM ssl_certs WHERE id = ?1")
+                .prepare("SELECT domains, site_id FROM ssl_certs WHERE id = ?1")
                 .map_err(db_err)?;
-            let mut it = st.query_map([id], |r| r.get::<_, String>(0)).map_err(db_err)?;
+            let mut it = st
+                .query_map([id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+                })
+                .map_err(db_err)?;
             it.next().transpose().map_err(db_err)
         })
         .await?;
@@ -1180,15 +1185,61 @@ pub async fn cert_delete(
         return Err(ApiError::not_found("cert"));
     }
 
-    if let Some(js) = domains_json {
+    let mut site_id = None;
+    if let Some((js, bound_site)) = found {
         let ds: Vec<String> = serde_json::from_str(&js).unwrap_or_default();
         let (crt, key) = cert_paths_for(&state, &ds);
         let _ = std::fs::remove_file(&crt);
         let _ = std::fs::remove_file(&key);
+        site_id = bound_site;
+    }
+
+    if let Some(site_id) = site_id {
+        redeploy_site_after_cert_delete(&state, site_id).await;
     }
 
     audit(&state, &s, "cert.delete", &id.to_string(), "ok").await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// 证书删除后重下发绑定站点：摘掉配置里对已删证书的 TLS 引用。
+///
+/// 失败只告警不冒泡——证书行与磁盘文件已经删掉（删除本身已生效），这里只是让
+/// Web 配置追平；下一次站点保存/重下发会再次校正。
+async fn redeploy_site_after_cert_delete(state: &Shared, site_id: i64) {
+    let web_manage = state
+        .capabilities
+        .get(cap_keys::WEBSERVER_MANAGE)
+        .map(|c| c.supported)
+        .unwrap_or(false);
+    if !web_manage {
+        return;
+    }
+    let row = match fetch_one(state, site_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("[warn] cert.delete 重下发：读取站点 {site_id} 失败: {e:?}");
+            return;
+        }
+    };
+    // 停用站点没有配置文件；手动维护站点的磁盘配置是唯一事实源，不代用户改写
+    if row.enabled == 0 || row.manual_conf != 0 {
+        return;
+    }
+    let domains: Vec<String> = serde_json::from_str(&row.domains).unwrap_or_default();
+    match render_spec_for_row(state, &row, &domains, &row.root).await {
+        Ok((target, rendered)) => {
+            if let Err(e) = state.os.webserver().deploy(&target, &rendered).await {
+                eprintln!("[warn] cert.delete 重下发：部署站点 {site_id} 失败: {e}");
+            } else if let Err(e) = state.os.webserver().reload().await {
+                eprintln!("[warn] cert.delete 重下发：reload 失败: {e}");
+            } else {
+                touch_applied(state, site_id).await;
+            }
+        }
+        Err(e) => eprintln!("[warn] cert.delete 重下发：渲染站点 {site_id} 失败: {e}"),
+    }
 }
 
 

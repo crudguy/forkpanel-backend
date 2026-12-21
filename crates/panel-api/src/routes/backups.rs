@@ -367,6 +367,24 @@ pub struct CreateReq {
     pub remote: RemoteReq,
 }
 
+/// 校验备份计划的 cron 表达式：空/空白 = 仅手动（合法）；非空必须是平台可解析的
+/// 5 段表达式。
+///
+/// 为什么必须在落库前校验：`sweep_due` 用 `next_fire_times(...).ok()` 取下次触发，
+/// 非法表达式解析失败返回空 Vec，计划被从调度状态里静默摘除——页面显示「已启用」
+/// 但永不执行（配置假控制）。这里 400 当场拒绝，不留「看起来启用了」的坏数据。
+fn validate_cron_expr(state: &Shared, expr: Option<&str>) -> ApiResult<()> {
+    let Some(e) = expr.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    state
+        .os
+        .scheduler()
+        .validate_expression(e)
+        .map_err(|err| ApiError::bad_request("cron_expr", err.to_string()))?;
+    Ok(())
+}
+
 pub async fn create(
     State(state): State<Shared>,
     Auth(s): Auth,
@@ -377,6 +395,7 @@ pub async fn create(
     let keep = req.keep_count.unwrap_or(7).clamp(1, 365);
     let enabled = req.enabled.unwrap_or(true) as i32;
     let cron = req.cron_expr.clone();
+    validate_cron_expr(&state, cron.as_deref())?;
     // **默认加密**（G12）：省略 `encrypt` 时按 true 处理。产物一旦离机
     // （U 盘 / 对象存储 / 同事的机器），未加密就等于交出整站配置与审计明细；
     // 代价是「主密钥丢失 = 备份全废」，由 `docs/deployment.md` §4.1 的异地离线
@@ -453,6 +472,7 @@ pub async fn patch(
     let keep = req.keep_count.unwrap_or(cur.keep_count).clamp(1, 365);
     let enabled = req.enabled.unwrap_or(cur.enabled) as i32;
     let cron = req.cron_expr.clone().or(cur.cron_expr.clone());
+    validate_cron_expr(&state, cron.as_deref())?;
     let encrypt = req.encrypt.unwrap_or(cur.encrypt) as i32;
     // 与 create 同理：主密钥不可用时**立刻**拒绝，而不是等到下次执行才失败
     if encrypt != 0 {
@@ -542,6 +562,15 @@ async fn validate_target(
 
 // ─────────────── 执行（任务化） ───────────────
 
+/// 校验临时路径的唯一标记：仅用 pid 时，同进程并发校验两份备份（或同名产物）会撞
+/// 同一个解压/明文路径——后一任务删掉前一任务的目录，前一任务误判「归档解出来是空的」
+/// 并把有效产物删掉。加原子序号保证同进程内每次校验互不相同。
+fn verify_tmp_tag() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{n}", std::process::id())
+}
+
 /// 校验备份产物**真的可恢复**：解出来并实际读一遍，而非只看文件存在与大小。
 ///
 /// 三种产物各自的读法：
@@ -568,7 +597,7 @@ async fn verify_artifact(
         ))?;
         std::fs::create_dir_all(tmp_dir)
             .map_err(|e| PanelError::Internal(format!("create tmp: {e}")))?;
-        let p = tmp_dir.join(format!("verify-{}-{}", std::process::id(), fname.trim_end_matches(".enc")));
+        let p = tmp_dir.join(format!("verify-{}-{}", verify_tmp_tag(), fname.trim_end_matches(".enc")));
         panel_os::backup::decrypt_file(path, &p, k).await?;
         is_temp = true;
         p
@@ -605,7 +634,7 @@ async fn verify_artifact(
             .map_err(|e| PanelError::Internal(format!("校验线程异常: {e}")))??
         }
         "gz" => {
-            let out = tmp_dir.join(format!("verify-untar-{}", std::process::id()));
+            let out = tmp_dir.join(format!("verify-untar-{}", verify_tmp_tag()));
             // 递归删目录树耗时随条目数增长 ⇒ 与「必须重建」一起放 blocking 池。
             // **必须重建**：`untar_gz` 走 `tar -C <dir>`，目录不存在时 tar 直接
             // 报 "Cannot open: No such file or directory"。此前只删不建，导致
@@ -668,7 +697,7 @@ async fn verify_db_artifact(
             .map_err(|e| PanelError::Internal(format!("create tmp: {e}")))?;
         let p = tmp_dir.join(format!(
             "verify-db-{}-{}",
-            std::process::id(),
+            verify_tmp_tag(),
             fname.trim_end_matches(".enc")
         ));
         panel_os::backup::decrypt_file(path, &p, k).await?;
@@ -1366,20 +1395,23 @@ fn next_fire_at(state: &Shared, expr: &str) -> Option<i64> {
     state.os.scheduler().next_fire_times(expr, 1).ok()?.into_iter().next()
 }
 
-/// 纯逻辑：算出本轮哪些计划到期，并就地维护状态。
+/// 纯逻辑：算出本轮哪些计划到期、哪些表达式解析失败，并就地维护状态。
 ///
 /// 抽成纯函数是为了**能测**——`sweep_due` 里全是 DB 与任务队列，单测跑不动。
-/// 语义三条（都有单测钉住）：
+/// 语义四条（都有单测钉住）：
 /// 1. 首次见到 / 表达式刚改过 ⇒ 只登记下一个触发点，**不立即执行**；
 /// 2. 已登记且 `now >= next` ⇒ 到期（推进触发点由调用方负责，失败也要推进）；
-/// 3. 不再启用/已被删的计划 ⇒ 从状态里摘掉，避免无限增长。
+/// 3. 不再启用/已被删的计划 ⇒ 从状态里摘掉，避免无限增长；
+/// 4. 表达式解析不出来 ⇒ 从状态摘掉并**单独报告**（返回值第二项），
+///    调用方必须落成可见失败，不能静默吞掉。
 fn plan_sweep(
     known: &mut HashMap<i64, (String, i64)>,
     plans: &[(i64, String)],
     now: i64,
     next_of: &dyn Fn(&str) -> Option<i64>,
-) -> Vec<i64> {
+) -> (Vec<i64>, Vec<i64>) {
     let mut due = Vec::new();
+    let mut invalid = Vec::new();
     let mut seen = HashSet::new();
     for (id, expr) in plans {
         seen.insert(*id);
@@ -1389,12 +1421,15 @@ fn plan_sweep(
             }
             _ => match next_of(expr) {
                 Some(n) => { known.insert(*id, (expr.clone(), n)); }
-                None => { known.remove(id); }
+                None => {
+                    known.remove(id);
+                    invalid.push(*id);
+                }
             },
         }
     }
     known.retain(|k, _| seen.contains(k));
-    due
+    (due, invalid)
 }
 
 /// 每分钟由内部调度器调用：把到期的**启用**计划提交为备份任务。
@@ -1426,10 +1461,38 @@ pub async fn sweep_due(state: &Shared) -> Result<usize> {
         .await?;
 
     let now = crate::now_unix();
-    let due = {
+    let (due, invalid) = {
         let mut st = panel_core::sync::lock_recover(sweep_state());
         plan_sweep(&mut st, &plans, now, &|e| next_fire_at(state, e))
     };
+
+    // 表达式解析失败的启用计划：必须落成可见失败（last_result='fail'）并告警。
+    // 此前静默摘除 ⇒ 页面显示「已启用」却永不执行，直到要恢复时才发现没备份。
+    for id in invalid {
+        let res = state
+            .db
+            .exec(move |conn| {
+                let n = conn
+                    .execute(
+                        "UPDATE backup_jobs SET last_result = 'fail'
+                         WHERE id = ?1 AND COALESCE(last_result, '') <> 'fail'",
+                        rusqlite::params![id],
+                    )
+                    .map_err(|e| PanelError::Database(e.to_string()))?;
+                Ok(panel_db::WriteAck { rows_changed: n })
+            })
+            .await;
+        match res {
+            Ok(ack) if ack.rows_changed > 0 => {
+                eprintln!(
+                    "[WARN] 定时备份计划 #{id} 的 cron 表达式无法解析，已停用调度（页面显示启用但不会触发）"
+                );
+                audit_system(state, "backup.run", &id.to_string(), "invalid_cron").await;
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("[WARN] 定时备份计划 #{id} 非法表达式状态回写失败: {e}"),
+        }
+    }
 
     let mut submitted = 0usize;
     for id in due {
@@ -1982,6 +2045,8 @@ impl RestoreJob {
         let ts = crate::now_unix();
         let safety = self.safety_dir.join(format!("safety-plan{}-{}.tar.gz", self.id, ts));
         panel_os::backup::tar_gz(&self.root, &safety).await?;
+        // 快照只保留最近 N 份：此前只增不减，反复恢复会堆积整站副本挤占磁盘。
+        prune_safety_snapshots(&self.safety_dir, self.id, SAFETY_SNAPSHOT_KEEP);
 
         // ③ 解包覆盖（归档内含顶层目录名，故解压到父目录）
         progress.set(70, "解压覆盖").await;
@@ -2014,6 +2079,39 @@ impl RestoreJob {
 
 /// 按 `keep_count` 裁剪本计划的旧产物：保留**最新** keep 份，删除更旧的。
 ///
+/// 恢复前自动安全快照的保留份数（每计划最近 N 份）。
+const SAFETY_SNAPSHOT_KEEP: usize = 3;
+
+/// 裁剪 `safety-plan<id>-` 前缀的恢复安全快照，只保留最新 `keep` 份。
+///
+/// 与 [`prune_old_artifacts`] 分开：安全快照只存本地、远端没有副本，不需要返回被删
+/// 名单同步删除；此前它们不在任何裁剪白名单里，反复恢复会无限堆积整站副本。
+fn prune_safety_snapshots(dir: &std::path::Path, plan_id: i64, keep: usize) {
+    let keep = keep.max(1);
+    let prefix = format!("safety-plan{plan_id}-");
+    let mut names: Vec<String> = match std::fs::read_dir(dir) {
+        Ok(rd) => rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(&prefix))
+            .collect(),
+        Err(e) => {
+            eprintln!("[warn] 安全快照裁剪 read_dir 失败 {dir:?}: {e}（跳过本次裁剪）");
+            return;
+        }
+    };
+    if names.len() <= keep {
+        return;
+    }
+    names.sort();
+    let drop_n = names.len() - keep;
+    for n in names.into_iter().take(drop_n) {
+        if let Err(e) = std::fs::remove_file(dir.join(&n)) {
+            eprintln!("[panel] 清理旧安全快照失败 {}: {e}", dir.join(&n).display());
+        }
+    }
+}
+
 /// 只认 `plan<id>-` 前缀（不误伤其他计划与其他文件）；按文件名排序——
 /// 文件名形如 `plan1-1700000000.db`，时间戳为定长 unix 秒，字典序即时间序。
 ///
@@ -2127,7 +2225,7 @@ fn tar_env_blocks_utime(e: &PanelError) -> bool {
 
 #[cfg(test)]
 mod prune_tests {
-    use super::prune_old_artifacts;
+    use super::{prune_old_artifacts, prune_safety_snapshots};
     use std::fs;
 
     fn mk(dir: &std::path::Path, name: &str) {
@@ -2200,6 +2298,30 @@ mod prune_tests {
     fn missing_dir_is_not_an_error() {
         let d = std::env::temp_dir().join(format!("panel-prune4-nope-{}", std::process::id()));
         assert!(prune_old_artifacts(&d, 1, 3).is_empty(), "目录不存在应静默返回空");
+    }
+
+    #[test]
+    fn safety_snapshots_are_pruned_but_other_plans_and_artifacts_untouched() {
+        let d = std::env::temp_dir().join(format!("panel-safety-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        for i in 1..=5 {
+            mk(&d, &format!("safety-plan7-100000000{i}.tar.gz"));
+        }
+        mk(&d, "safety-plan8-1000000001.tar.gz"); // 别的计划
+        mk(&d, "plan7-1000000001.db"); // 普通产物不归它管
+        prune_safety_snapshots(&d, 7, 3);
+        assert_eq!(
+            ls(&d),
+            vec![
+                "plan7-1000000001.db".to_string(),
+                "safety-plan7-1000000003.tar.gz".to_string(),
+                "safety-plan7-1000000004.tar.gz".to_string(),
+                "safety-plan7-1000000005.tar.gz".to_string(),
+                "safety-plan8-1000000001.tar.gz".to_string(),
+            ],
+            "只保留 plan7 最新 3 份安全快照，别的不动",
+        );
+        fs::remove_dir_all(&d).unwrap();
     }
 }
 
@@ -2500,8 +2622,9 @@ mod sweep_tests {
     fn new_plan_is_registered_but_not_run_immediately() {
         let mut known = HashMap::new();
         let next = next_map(&[("0 3 * * *", 1000)]);
-        let due = plan_sweep(&mut known, &[(1, "0 3 * * *".into())], 500, &next);
+        let (due, invalid) = plan_sweep(&mut known, &[(1, "0 3 * * *".into())], 500, &next);
         assert!(due.is_empty(), "第一次见到只登记下一个触发点，不能立刻跑");
+        assert!(invalid.is_empty());
         assert_eq!(known.get(&1), Some(&("0 3 * * *".to_string(), 1000)));
     }
 
@@ -2510,9 +2633,9 @@ mod sweep_tests {
         let mut known = HashMap::new();
         known.insert(1, ("0 3 * * *".to_string(), 1000));
         let next = next_map(&[("0 3 * * *", 1000)]);
-        assert!(plan_sweep(&mut known, &[(1, "0 3 * * *".into())], 999, &next).is_empty());
+        assert!(plan_sweep(&mut known, &[(1, "0 3 * * *".into())], 999, &next).0.is_empty());
         assert_eq!(
-            plan_sweep(&mut known, &[(1, "0 3 * * *".into())], 1000, &next),
+            plan_sweep(&mut known, &[(1, "0 3 * * *".into())], 1000, &next).0,
             vec![1],
             "到点必须触发（此前 cron_expr 无人消费，永远不触发）"
         );
@@ -2523,7 +2646,7 @@ mod sweep_tests {
         let mut known = HashMap::new();
         known.insert(1, ("0 3 * * *".to_string(), 1000));
         let next = next_map(&[("*/5 * * * *", 2000)]);
-        let due = plan_sweep(&mut known, &[(1, "*/5 * * * *".into())], 1500, &next);
+        let (due, _) = plan_sweep(&mut known, &[(1, "*/5 * * * *".into())], 1500, &next);
         assert!(due.is_empty(), "改了表达式应重新登记，不能按旧触发点立刻跑");
         assert_eq!(known.get(&1), Some(&("*/5 * * * *".to_string(), 2000)));
     }
@@ -2540,12 +2663,14 @@ mod sweep_tests {
         assert!(!known.contains_key(&2), "禁用/删除的计划不能留在状态里白占内存");
     }
 
+    /// 解析失败的表达式不得静默吞掉：必须从状态摘掉，并被单独报告（invalid）。
     #[test]
-    fn unparsable_expression_never_fires_and_keeps_no_state() {
+    fn unparsable_expression_is_reported_not_silently_dropped() {
         let mut known = HashMap::new();
         let next = next_map(&[]);
-        let due = plan_sweep(&mut known, &[(1, "not a cron".into())], 9_999_999, &next);
+        let (due, invalid) = plan_sweep(&mut known, &[(1, "not a cron".into())], 9_999_999, &next);
         assert!(due.is_empty());
+        assert_eq!(invalid, vec![1], "解析失败必须单独报告给调用方落成可见失败");
         assert!(!known.contains_key(&1), "解析不了的表达式不该反复重试");
     }
 }

@@ -888,7 +888,7 @@ mod tests {
             (include_str!("routes/services/packages.rs"), ".get(cap_keys::PACKAGE_UPGRADE)", 3, "packages::*"),
             (include_str!("routes/firewall.rs"), ".get(cap_keys::FIREWALL_MANAGE)", 4, "firewall::*"),
             (include_str!("routes/firewall.rs"), ".get(cap_keys::FAIL2BAN)", 6, "firewall::*（原有 3 + params 读写各 1 + 日志页手动封禁 1）"),
-            (include_str!("routes/cron.rs"), ".get(cap_keys::SCHEDULER_MANAGE)", 7, "cron::* 每个 handler 一道"),
+            (include_str!("routes/cron.rs"), ".get(cap_keys::SCHEDULER_MANAGE)", 8, "cron::* 每个 handler 一道（含 remove）"),
             // list 只读、故意不设门（只读账号也要能选模板），故是 2 而不是 4。
             (include_str!("routes/cron_templates.rs"), ".get(cap_keys::SCHEDULER_MANAGE)", 2, "cron_templates::create / update"),
             (include_str!("routes/containers.rs"), ".get(cap_keys::CONTAINER_MANAGE)", 1, "ensure_supported helper 内一道"),
@@ -902,7 +902,9 @@ mod tests {
             (include_str!("routes/sites/conf.rs"), ".get(cap_keys::WEBSERVER_MANAGE)", 3, "conf::*"),
             (include_str!("routes/sites/conf.rs"), ".get(cap_keys::LOGS_READ)", 1, "sites::logs"),
             (include_str!("routes/logs.rs"), ".get(cap_keys::LOGS_READ)", 4, "logs::*（sources + read + download + stats 各一道）"),
-            (include_str!("routes/sites/ssl.rs"), ".get(cap_keys::WEBSERVER_MANAGE)", 2, "ssl::*"),
+            // 3 = ssl_apply / ssl_upload 两个端点门 + 证书删除后重下发站点前的能力确认
+            // （重下发是内部辅助，能力不支持时直接跳过而不是抛 501）。
+            (include_str!("routes/sites/ssl.rs"), ".get(cap_keys::WEBSERVER_MANAGE)", 3, "ssl::*"),
             (include_str!("routes/sites/ssl.rs"), ".get(cap_keys::SSL_ACME)", 5, "ssl_apply 的 http-01 与 dns-01 各一道（P2-10 起两条 ACME 路径独立校验）/ renew / sweep / 设置"),
             (include_str!("routes/sites/ssl.rs"), ".get(cap_keys::SSL_SELFSIGNED)", 2, "ssl_apply / cert_renew"),
             (include_str!("routes/backups.rs"), ".get(cap_keys::BACKUP_MANAGE)", 3, "backups::*"),
