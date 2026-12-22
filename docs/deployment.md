@@ -919,6 +919,31 @@ minimatch 9.0.9 → 11.0.1）。当前两端扫描均 0 漏洞。
 syslog 或 WORM 对象存储），由外部系统保管第二份证据；这属于部署侧加固，面板本身
 暂不内置转发器（避免引入新的网络出口与依赖）。
 
+### 5.2.7 备份与审计保留策略（`[db]` / `[audit]` 配置项）
+
+安装默认 `/etc/forkpanel/config.toml` 里以下三项决定「自动备份留几份」与「审计明细
+能查多久」。改完需 `sudo systemctl restart panel` 才生效（面板启动时读取，运行期不
+热加载）。
+
+| 配置项 | 默认 | 语义 | 超出行为 |
+|--------|------|------|---------|
+| `[db] backup_keep` | `7` | 每日自动备份（`daily_backup = true` 时）保留份数 | 超出即删最旧一份；`0` 或负数按 `1` 处理（不会把唯一一份删光） |
+| `[audit] retention_days` | `90` | 审计明细保留天数 | 超期行由定时任务裁剪；配合 HMAC 哈希链，裁剪是「删最旧」不破坏链尾校验 |
+| `[audit] max_rows` | `50000` | 审计表行数硬上限 | 超过即删最旧行直至回到上限之下；与 `retention_days` 谁先到谁生效 |
+
+**备份产物的实际落盘**：`<data_dir>/backups/` 下的 `panel-<ts>.db`（明文）或
+`panel-<ts>.db.enc`（加密），以及升级/恢复前的 `pre-restore-<ts>.db` 快照。保留策略
+只在**面板进程内**自动备份触发；手动 `panel backup` 产生的产物不受 `backup_keep` 约束
+（自己删）。详见 `coverage.md` §备份与恢复 的 `keep_count` 说明。
+
+**审计裁剪的边界**：裁剪由 `prune_audit` 走 `DELETE FROM audit_log` 删最旧行
+（先按 `ts < cutoff` 删超期，再按行数上限批量删最旧——`cleanup.rs:89`），裁剪**不**
+推进锚点。`rebase_audit_anchor` 只在链尾与锚点一致时不动、不一致时拒绝改写并告警
+（`cleanup.rs:134`），故 `/api/v1/audit/verify` 在正常裁剪后仍判 `ok`；但若有人
+手动删了 `audit_log` 尾部若干条，下一次定时清理**不会**把锚点合法化成新尾部，
+`verify()` 会如实报 `Broken`（保留证据）。被裁掉的明细无法再查，留档需求高时把
+`retention_days` 调大并配合 §5.2.6 的异地只追加转发。
+
 ### 5.3 停机恢复面板库（runbook，已真机演练）
 
 **适用范围**：`kind=panel` 的备份（面板自身数据库）。

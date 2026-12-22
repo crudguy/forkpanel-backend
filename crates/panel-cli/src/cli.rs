@@ -329,6 +329,7 @@ pub enum OpsAction {
         #[arg(long)] level: Option<String>,
     },
     /// 按时间窗 / 用户查审计明细（当前未实装，调用会明确报错退出）
+    #[command(hide = true)]
     Audit {
         /// 时间窗（如 1h / 30m / 7d；缺省最近 1h）
         #[arg(long, default_value = "1h")] since: String,
@@ -360,9 +361,14 @@ pub enum ProcAction {
 }
 
 /// `panel resource` 的子命令：资源管理（改某类资源的状态）。
+///
+/// ⚠ 未实装的子命令（Site 全部、Cert 全部、Task::Run、Firewall 全部）用 `hide`
+/// 从 `--help` 列表里撤掉，避免「看着有、点了必 10009」的假功能面——
+/// 它们仍在子命令树里（显式调用会响亮报错），但 help 不再引导用户去点。
 #[derive(Clone, Subcommand)]
 pub enum ResourceAction {
     /// 站点管理（list / up / down / reload；当前均未实装）
+    #[command(hide = true)]
     Site {
         #[command(subcommand)] action: SiteAction,
     },
@@ -371,14 +377,16 @@ pub enum ResourceAction {
         #[command(subcommand)] action: ServiceAction,
     },
     /// ACME 证书管理（list / renew；当前未实装）
+    #[command(hide = true)]
     Cert {
         #[command(subcommand)] action: CertAction,
     },
-    /// 计划任务管理（list / run；run 当前未实装）
+    /// 计划任务管理（list）
     Task {
         #[command(subcommand)] action: TaskAction,
     },
     /// 防火墙管理（list / add；当前未实装）
+    #[command(hide = true)]
     Firewall {
         #[command(subcommand)] action: FirewallAction,
     },
@@ -442,6 +450,7 @@ pub enum TaskAction {
     /// 计划任务清单（id / 表达式 / 命令 / 启停）
     List,
     /// 手动触发一次（当前未实装：无 trigger 能力）
+    #[command(hide = true)]
     Run {
         /// 计划任务 id
         id: String,

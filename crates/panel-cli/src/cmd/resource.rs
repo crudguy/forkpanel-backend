@@ -24,6 +24,11 @@
 //! - 已实装：`service list` / `service restart`、`task list`、`backup list`；
 //! - 未实装（调用返回 `PanelError::Unsupported`，并说明实装前置）：
 //!   `site list/up/down/reload`、`cert list/renew`、`task run`、`firewall list/add`。
+//!
+//! ⚠ 假功能面纪律（2026-12-22）：上述未实装命令在 clap 子命令树上用
+//! `hide = true` 撤出 `--help`（见 `cli.rs` 的 `ResourceAction`），避免「看着有、
+//! 点了必 10009」的假功能错觉；显式调用仍会响亮报 `Unsupported` 并给出实装
+//! 前置，与 Web 端能力矩阵「诚实置 no」口径一致。实装后逐条摘掉 `hide`。
 
 use std::sync::Arc;
 
