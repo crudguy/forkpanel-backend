@@ -17,6 +17,7 @@ fn waf_json(w: Option<&panel_os::WafSpec>) -> serde_json::Value {
             "rate_per_sec": w.rate_per_sec,
             "burst": w.burst,
             "conn_max": w.conn_max,
+            "conn_idle_timeout": w.conn_idle_timeout,
             "observe": w.observe,
             "uri_rate_rules": w.uri_rate_rules,
         }),
@@ -120,6 +121,9 @@ pub async fn dry_run(
         }
         if waf_after.as_ref().map(|w| !w.uri_rate_rules.is_empty()).unwrap_or(false) {
             warnings.push("Caddy 不支持按路径限速：真实下发时该项会被拒绝（请清空 uri_rate_rules）".into());
+        }
+        if waf_after.as_ref().map(|w| w.conn_idle_timeout.is_some()).unwrap_or(false) {
+            warnings.push("Caddy 不支持空闲连接超时：真实下发时该项会被拒绝（请清空 conn_idle_timeout）".into());
         }
     }
     if cur.is_none() {

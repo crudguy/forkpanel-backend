@@ -124,6 +124,10 @@ pub struct WafReq {
     /// 每 IP 并发连接数上限（P1-5）；`None` / 0 = 不限制
     #[serde(default)]
     pub conn_max: Option<u32>,
+    /// 空闲连接超时秒（第一波⑤，049 迁移）：`None` / 0 = 不覆盖（沿用 nginx 默认
+    /// 75s）；1~300 = 覆盖该站点 keepalive_timeout。省略 = 保留库中现值（PATCH 口径）。
+    #[serde(default)]
+    pub conn_idle_timeout: Option<u32>,
     /// 观察模式（P1-6a）：命中只记日志、不返回 403。
     ///
     /// 缺省（`None`）表示"保留当前值"而不是"关掉"——与 `enabled` 之外
@@ -154,6 +158,9 @@ pub(crate) const WAF_RATE_MAX: u32 = 1000;
 pub(crate) const WAF_BURST_MAX: u32 = 10_000;
 /// 并发连接数上限：与 rate 同理，每个 zone 固定 10m，上限须有界。
 pub(crate) const WAF_CONN_MAX: u32 = 10_000;
+/// 空闲连接超时上限（秒）：keepalive_timeout 无硬上限，但过长（>5 分钟）等于
+/// 关掉这道防御，故钉一个与"慢速/长连接防御"意图相符的上界。
+pub(crate) const WAF_CONN_IDLE_MAX: u32 = 300;
 
 /// 归一化 + 校验 WAF 配置。
 ///
@@ -210,6 +217,19 @@ pub(crate) fn build_waf(
         }
         Some(n) => Some(n),
     };
+    // 空闲连接超时（第一波⑤）：与 conn_max 正交，缺省也走 PATCH 口径（保留现值）。
+    // `Some(0)` 与 conn_max 一致地解释为"不覆盖"（回到 nginx 默认），不是"零秒断开"。
+    let conn_idle_timeout = match r.conn_idle_timeout {
+        None => cur.and_then(|c| c.conn_idle_timeout),
+        Some(0) => None,
+        Some(n) if n > WAF_CONN_IDLE_MAX => {
+            return Err(ApiError::bad_request(
+                "waf.conn_idle_timeout",
+                format!("空闲连接超时上限 {WAF_CONN_IDLE_MAX} 秒"),
+            ))
+        }
+        Some(n) => Some(n),
+    };
     // 观察模式：省略（None）＝沿用当前值。`enabled=true` 但没提 observe 时，
     // 不能把它默认成 false——那会让「改个限速数字」顺手把观察模式关掉，
     // 从"只记不拦"静默变成"直接拦"，属于最坏的一类意外副作用。
@@ -227,6 +247,7 @@ pub(crate) fn build_waf(
         rate_per_sec: rate,
         burst,
         conn_max,
+        conn_idle_timeout,
         observe,
         uri_rate_rules,
     }))
@@ -341,6 +362,17 @@ pub(crate) fn check_caddy_waf_compat(
             "当前 Web 服务器为 Caddy：标准版不支持并发连接数限制，此项不可用",
         )
         .with_detail(serde_json::json!({ "field": "waf.conn_max" })));
+    }
+    // 空闲连接超时（第一波⑤）：caddy 渲染器没有 server 级 keepalive_timeout 的
+    // 等价落点（其空闲连接参数在全局 servers 块，与站点级 WAF 语义不合）。配了
+    // 就是"填了但不生效"的静默失败，与 conn_max 同一口径硬拒绝。
+    if w.conn_idle_timeout.is_some() {
+        return Err(ApiError::new(
+            10009,
+            StatusCode::NOT_IMPLEMENTED,
+            "当前 Web 服务器为 Caddy：标准版不支持站点级空闲连接超时，此项不可用",
+        )
+        .with_detail(serde_json::json!({ "field": "waf.conn_idle_timeout" })));
     }
     if w.observe {
         return Err(ApiError::new(
@@ -742,10 +774,10 @@ pub async fn apply(
         .map(|r| r.enabled != 0 && r.manual_conf != 0)
         .unwrap_or(false)
         && !regen;
-    // 落库六元组 + uri_rate_rules JSON 在这里就算好：`waf` 随即被 move 进 SiteSpec。
+    // 落库七元组 + uri_rate_rules JSON 在这里就算好：`waf` 随即被 move 进 SiteSpec。
     // 关掉 WAF 时一并清空——留着旧数值会让"下次重新打开"意外带上几年前的参数，
     // 而用户早就不记得了。`observe` 是布尔开关，关掉时归 0（而非 NULL）。
-    let (waf_on, waf_profile, waf_rate, waf_burst, waf_conn_max, waf_observe, waf_uri_rate_rules_db) = match &waf {
+    let (waf_on, waf_profile, waf_rate, waf_burst, waf_conn_max, waf_observe, waf_uri_rate_rules_db, waf_conn_idle_timeout) = match &waf {
         Some(w) => (
             1i32,
             Some(w.profile.as_str().to_string()),
@@ -758,8 +790,9 @@ pub async fn apply(
             } else {
                 serde_json::to_string(&w.uri_rate_rules).ok()
             },
+            w.conn_idle_timeout.map(i64::from),
         ),
-        None => (0i32, None, None, None, None, 0i32, None),
+        None => (0i32, None, None, None, None, 0i32, None, None),
     };
 
     let (tls_cert, tls_key) = match &cur_row {
@@ -1034,6 +1067,7 @@ pub async fn apply(
         waf_conn_max,
         waf_observe != 0,
         waf_uri_rate_rules_db.as_deref(),
+        waf_conn_idle_timeout,
         &routes_json,
         custom_conf_db.as_deref(),
         &advanced_json,
@@ -1067,10 +1101,10 @@ pub async fn apply(
                                    ip_allow, ip_deny, auth_basic, auth_user, lb_policy,
                                    proxy_connect_timeout, proxy_send_timeout, proxy_read_timeout,
                                    log_access, log_error, log_error_level, waf_conn_max, waf_observe,
-                                   waf_uri_rate_rules)
+                                   waf_uri_rate_rules, waf_conn_idle_timeout)
                  VALUES(?1, ?2, ?3, ?4, 'nginx', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?20,
                         ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29,
-                        ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43)
+                        ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44)
                  ON CONFLICT(name) DO UPDATE SET
                     domains=excluded.domains, root=excluded.root, kind=excluded.kind, enabled=?5,
                     conf_path=?6, webserver='nginx',
@@ -1096,6 +1130,7 @@ pub async fn apply(
                     waf_conn_max=excluded.waf_conn_max,
                     waf_observe=excluded.waf_observe,
                     waf_uri_rate_rules=excluded.waf_uri_rate_rules,
+                    waf_conn_idle_timeout=excluded.waf_conn_idle_timeout,
                     manual_conf=COALESCE(?19, manual_conf)",
                 rusqlite::params![name, domains_json, root_str, kind_db, enabled_i32, conf_db, now,
                                   waf_on, waf_profile, waf_rate, waf_burst,
@@ -1105,7 +1140,7 @@ pub async fn apply(
                                   hsts_sub_db, hsts_preload_db, rewrite_preset_db, rewrite_custom_db,
                                   ip_allow_db, ip_deny_db, auth_basic_db, auth_user_db, lb_policy_db,
                                   pct_db, pst_db, prt_db, log_access_db, log_error_db, log_level_db,
-                                  waf_conn_max, waf_observe, waf_uri_rate_rules_db],
+                                  waf_conn_max, waf_observe, waf_uri_rate_rules_db, waf_conn_idle_timeout],
             )
             .map(|_| panel_db::WriteAck { rows_changed: 1 })
             .map_err(|e| PanelError::Database(e.to_string()))

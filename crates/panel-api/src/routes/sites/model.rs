@@ -84,6 +84,8 @@ pub(super) struct RawSite {
     pub(super) last_applied_at: Option<i64>,
     /// 按 URI 路径的细粒度限速规则（048）：JSON 数组 `[{"prefix":"/api","rate_per_sec":5,"burst":10}]`；NULL = 无
     pub(super) waf_uri_rate_rules: Option<String>,
+    /// 空闲连接超时秒数（049）：NULL/0 = 不覆盖（沿用 nginx 默认 75s）；1~300 = 站点级 keepalive_timeout
+    pub(super) waf_conn_idle_timeout: Option<i64>,
 }
 
 impl RawSite {
@@ -108,6 +110,9 @@ impl RawSite {
             rate_per_sec: self.waf_rate.and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0),
             burst: self.waf_burst.and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
             conn_max: self.waf_conn_max.and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0),
+            conn_idle_timeout: self.waf_conn_idle_timeout
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0),
             observe: self.waf_observe != 0,
             uri_rate_rules,
         })
@@ -142,6 +147,8 @@ pub struct SiteOut {
     pub waf_observe: bool,
     /// 按 URI 路径的细粒度限速规则（048）；空数组 = 未配置
     pub waf_uri_rate_rules: Vec<panel_os::UriRateRule>,
+    /// 空闲连接超时秒数（049）；null/0 = 不覆盖（沿用 nginx 默认 75s）
+    pub waf_conn_idle_timeout: Option<i64>,
     /// 反代后端列表（kind=proxy 时存在）
     pub upstreams: Option<Vec<String>>,
     /// php-fpm 目标（kind=php 时存在）
@@ -434,6 +441,8 @@ pub(super) fn deploy_fingerprint(
     waf_observe: bool,
     // 按 URI 路径的细粒度限速（048）：JSON 数组字符串，影响 render_waf_server 输出。
     waf_uri_rate_rules: Option<&str>,
+    // 空闲连接超时（049）：影响 render_waf_server 的 server 级 keepalive_timeout 输出。
+    waf_conn_idle_timeout: Option<i64>,
     routes_json: &str,
     custom_conf: Option<&str>,
     // 高级配置（020）打包成的 JSON：9 个字段合成一段，避免参数表继续膨胀；
@@ -459,6 +468,8 @@ pub(super) fn deploy_fingerprint(
     push(&mut s, if waf_observe { "1" } else { "0" });
     // 路径级限速（048）：JSON 数组，改动会触发「未同步」
     push(&mut s, waf_uri_rate_rules.unwrap_or(""));
+    // 空闲连接超时（049）：改动会触发「未同步」
+    push(&mut s, &waf_conn_idle_timeout.map(|c| c.to_string()).unwrap_or_default());
     push(&mut s, routes_json);
     // 自定义片段（019）参与渲染 → 必须进指纹：否则改了它「未同步」不会亮。
     push(&mut s, custom_conf.unwrap_or(""));
@@ -619,6 +630,7 @@ pub(super) fn fingerprint_of(r: &RawSite) -> String {
         r.waf_conn_max,
         r.waf_observe != 0,
         r.waf_uri_rate_rules.as_deref(),
+        r.waf_conn_idle_timeout,
         &r.routes_json,
         r.custom_conf.as_deref(),
         &advanced_json_of(r),
@@ -653,6 +665,7 @@ pub(super) fn to_out(r: &RawSite) -> SiteOut {
         waf_uri_rate_rules: r.waf_uri_rate_rules.as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default(),
+        waf_conn_idle_timeout: r.waf_conn_idle_timeout,
         upstreams: r.upstreams_json.as_deref().and_then(|s| serde_json::from_str(s).ok()),
         fpm: r.fpm.clone(),
         spa: r.spa != 0,
@@ -706,7 +719,7 @@ pub(super) const SITE_SELECT: &str = "s.id, s.name, s.domains, s.root, s.kind, s
        s.ip_allow, s.ip_deny, s.auth_basic, s.auth_user, s.lb_policy,
        s.proxy_connect_timeout, s.proxy_send_timeout, s.proxy_read_timeout,
        s.log_access, s.log_error, s.log_error_level, s.remark, s.last_applied_at,
-       s.waf_conn_max, s.waf_observe, s.waf_uri_rate_rules";
+       s.waf_conn_max, s.waf_observe, s.waf_uri_rate_rules, s.waf_conn_idle_timeout";
 // ⚠ 列序与下方 `r.get(N)` 一一对应。加列**一律追加到末尾**（routes_json = 18、
 //   manual_conf = 19、conf_snapshot = 20、custom_conf = 21、www_redirect = 22 …
 //   rewrite_custom = 29、last_ver_hash = 30、ip_allow = 31 … log_error_level = 42、
@@ -783,6 +796,7 @@ pub(super) async fn fetch_all(state: &Shared) -> Result<Vec<RawSite>> {
                     waf_conn_max: r.get(45)?,
                     waf_observe: r.get(46)?,
                     waf_uri_rate_rules: r.get(47)?,
+                    waf_conn_idle_timeout: r.get(48)?,
                     })
                 })
                 .map_err(db_err)?;
@@ -852,6 +866,7 @@ pub(super) async fn fetch_one(state: &Shared, id: i64) -> Result<Option<RawSite>
                     waf_conn_max: r.get(45)?,
                     waf_observe: r.get(46)?,
                     waf_uri_rate_rules: r.get(47)?,
+                    waf_conn_idle_timeout: r.get(48)?,
                 })
             })
             .map_err(db_err)?;
@@ -918,6 +933,7 @@ pub(super) async fn fetch_one_by_name(state: &Shared, name: &str) -> Result<Opti
                     waf_conn_max: r.get(45)?,
                     waf_observe: r.get(46)?,
                     waf_uri_rate_rules: r.get(47)?,
+                    waf_conn_idle_timeout: r.get(48)?,
                 })
             })
             .map_err(db_err)?;

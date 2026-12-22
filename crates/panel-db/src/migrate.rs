@@ -93,10 +93,13 @@ const MIGRATIONS: &[(u32, &str)] = &[
     // 048：站点 WAF 按 URI 路径的细粒度限速规则（第一波④）——JSON 数组列，
     // 渲染成 nginx location 级 limit_req（每条规则一个独立 zone）
     (48, include_str!("../../../migrations/048_site_waf_uri_rate_rules.sql")),
+    // 049：站点 WAF 空闲连接超时（第一波⑤）——渲染成 nginx server 级
+    // keepalive_timeout，防慢速/长连接占满 worker（与 rate/conn_max 正交）
+    (49, include_str!("../../../migrations/049_site_waf_conn_idle_timeout.sql")),
 ];
 
 /// 当前 schema 版本
-pub const LATEST: u32 = 48;
+pub const LATEST: u32 = 49;
 
 pub fn apply(conn: &mut Connection) -> Result<u32> {
     conn.execute_batch(

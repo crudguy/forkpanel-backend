@@ -133,6 +133,8 @@ fn normalize(req: &TplReq) -> Result<Norm, ApiError> {
             // 之后所有套用该模板的站点，故此处恒 false。
             observe: Some(false),
             uri_rate_rules: None,
+            // 模板只存"拦截强度"，空闲连接超时是站点级长连接策略，不随模板传播
+            conn_idle_timeout: None,
         }),
         None,
     )?

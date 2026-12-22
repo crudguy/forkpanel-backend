@@ -224,7 +224,7 @@ use super::*;
 
     fn spec_waf(profile: WafProfile, rate: Option<u32>, burst: u32) -> SiteSpec {
         let mut s = spec_static();
-        s.waf = Some(WafSpec { profile, rate_per_sec: rate, burst, conn_max: None, observe: false, uri_rate_rules: Vec::new() });
+        s.waf = Some(WafSpec { profile, rate_per_sec: rate, burst, conn_max: None, conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new() });
         s
     }
 
@@ -342,6 +342,34 @@ use super::*;
 
         let off = render_nginx(&spec_waf(WafProfile::Basic, None, 0));
         assert!(!off.contains("limit_conn"), "未配置连接数上限就不该出现 limit_conn：\n{off}");
+    }
+
+    /// 空闲连接超时（第一波⑤，049）：server 级 `keepalive_timeout <n>s` 覆盖 nginx
+    /// 默认 75s，与 limit_conn / limit_req 正交；未配置则整份配置不出现该指令。
+    /// 负向对照：删掉 `render_waf_server` 里的 keepalive_timeout 分支本测试即红。
+    #[test]
+    fn conn_idle_timeout_is_rendered_as_server_level_keepalive_timeout() {
+        let mut s = spec_waf(WafProfile::Basic, None, 0);
+        {
+            let w = s.waf.as_mut().unwrap();
+            w.conn_max = Some(32);
+            w.conn_idle_timeout = Some(20);
+        }
+        let out = render_nginx(&s);
+        let srv = out.find("server {").expect("应有 server 块");
+        let ka = out.find("keepalive_timeout 20s;").expect("应渲染 server 级 keepalive_timeout");
+        assert!(ka > srv, "keepalive_timeout 必须在 server 块内（http 级会跨站点互相覆盖）：\n{out}");
+        assert!(out.contains("limit_conn panel_example_com_conn 32;"), "与并发上限正交共存：\n{out}");
+        assert!(out.contains("limit_conn_zone $binary_remote_addr zone=panel_example_com_conn:10m;"),
+            "并发上限 zone 仍在：\n{out}");
+
+        // 未配置空闲超时 → 整份配置不出现 keepalive_timeout（不擅自覆盖 nginx 默认）
+        let off = render_nginx(&spec_waf(WafProfile::Basic, None, 0));
+        assert!(!off.contains("keepalive_timeout"), "未配置时不得出现 keepalive_timeout：\n{off}");
+
+        // Caddy 标准版不支持站点级空闲连接超时 → 不渲染
+        let caddy = render_caddy(&s);
+        assert!(!caddy.contains("keepalive_timeout"), "Caddy 不得渲染 keepalive_timeout：\n{caddy}");
     }
 
     /// 429 的 Retry-After 响应头（第一波①）：只在**真正**可能产生 429 的站点
@@ -616,6 +644,7 @@ use super::*;
             rate_per_sec: None,
             burst: 0,
             conn_max: None,
+            conn_idle_timeout: None,
             observe: false,
             uri_rate_rules: Vec::new(),
         });
@@ -803,7 +832,7 @@ use super::*;
                     // 权限失败，而这与配置内容无关。测试改用高位端口：WAF 片段与端口
                     // 无关，结论不受影响。
                     s.listen = vec![18080, 18443];
-                    s.waf = Some(WafSpec { profile, rate_per_sec: rate, burst: 20, conn_max: None, observe: false, uri_rate_rules: Vec::new() });
+                    s.waf = Some(WafSpec { profile, rate_per_sec: rate, burst: 20, conn_max: None, conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new() });
                     specs.push(s);
                 }
             }
@@ -1811,6 +1840,7 @@ use super::*;
             rate_per_sec: Some(10),
             burst: 20,
             conn_max: None,
+            conn_idle_timeout: None,
             observe: false,
             uri_rate_rules: Vec::new(),
         });
@@ -1953,7 +1983,7 @@ use super::*;
         s.error_log = Some(dir.join("error.log"));
         s.error_log_level = Some("warn".into());
         s.custom_conf = Some("header X-All-Seven yes".into());
-        s.waf = Some(WafSpec { profile: WafProfile::Basic, rate_per_sec: None, burst: 0, conn_max: None, observe: false, uri_rate_rules: Vec::new() });
+        s.waf = Some(WafSpec { profile: WafProfile::Basic, rate_per_sec: None, burst: 0, conn_max: None, conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new() });
         s.kind = SiteKind::Routed {
             routes: crate::SiteRoutes {
                 routes: vec![

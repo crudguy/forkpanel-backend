@@ -1,11 +1,11 @@
     use super::*;
 
     fn req(enabled: bool, profile: Option<&str>, rate: Option<u32>, burst: Option<u32>) -> WafReq {
-        WafReq { enabled, profile: profile.map(str::to_string), rate_per_sec: rate, burst, conn_max: None, observe: None, uri_rate_rules: None }
+        WafReq { enabled, profile: profile.map(str::to_string), rate_per_sec: rate, burst, conn_max: None, observe: None, uri_rate_rules: None, conn_idle_timeout: None }
     }
 
     fn spec(profile: panel_os::WafProfile, rate: Option<u32>, burst: u32) -> panel_os::WafSpec {
-        panel_os::WafSpec { profile, rate_per_sec: rate, burst, conn_max: None, observe: false, uri_rate_rules: Vec::new() }
+        panel_os::WafSpec { profile, rate_per_sec: rate, burst, conn_max: None, conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new() }
     }
 
     /// 缺省必须**保留**而不是关闭：否则任何不知道 `waf` 字段的调用方
@@ -39,7 +39,7 @@
     fn conn_max_is_independent_of_rate_and_bounded() {
         let with_conn = build_waf(
             Some(&WafReq {
-                enabled: true, profile: None, rate_per_sec: None, burst: None, conn_max: Some(20), observe: None, uri_rate_rules: None,
+                enabled: true, profile: None, rate_per_sec: None, burst: None, conn_max: Some(20), observe: None, uri_rate_rules: None, conn_idle_timeout: None,
             }),
             None,
         ).unwrap().unwrap();
@@ -48,7 +48,7 @@
 
         let zero = build_waf(
             Some(&WafReq {
-                enabled: true, profile: None, rate_per_sec: None, burst: None, conn_max: Some(0), observe: None, uri_rate_rules: None,
+                enabled: true, profile: None, rate_per_sec: None, burst: None, conn_max: Some(0), observe: None, uri_rate_rules: None, conn_idle_timeout: None,
             }),
             None,
         ).unwrap().unwrap();
@@ -57,7 +57,7 @@
         let bad = build_waf(
             Some(&WafReq {
                 enabled: true, profile: None, rate_per_sec: None, burst: None,
-                conn_max: Some(WAF_CONN_MAX + 1), observe: None, uri_rate_rules: None,
+                conn_max: Some(WAF_CONN_MAX + 1), observe: None, uri_rate_rules: None, conn_idle_timeout: None,
             }),
             None,
         );
@@ -91,7 +91,7 @@
     fn caddy_rejects_conn_max_and_observe_but_nginx_allows_them() {
         let base = || panel_os::WafSpec {
             profile: panel_os::WafProfile::Basic,
-            rate_per_sec: None, burst: 0, conn_max: None, observe: false, uri_rate_rules: Vec::new(),
+            rate_per_sec: None, burst: 0, conn_max: None, conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new(),
         };
         // nginx 下两项都合法
         let mut both = base();
@@ -111,4 +111,67 @@
         with_observe.observe = true;
         let e = check_caddy_waf_compat("caddy", Some(&with_observe)).unwrap_err();
         assert!(format!("{e:?}").contains("observe"), "拒绝原因须点名字段");
+    }
+
+    /// 空闲连接超时（第一波⑤，049）：与 rate/conn_max 正交，0 = 不覆盖，
+    /// 缺省保留现值，超上限 400——不能把任意大数渲染进 keepalive_timeout。
+    #[test]
+    fn conn_idle_timeout_zero_clears_none_keeps_and_max_bounded() {
+        let cur = || spec(panel_os::WafProfile::Basic, None, 0);
+        let mut cur_idle = cur();
+        cur_idle.conn_idle_timeout = Some(30);
+
+        // 缺省保留现值
+        let kept = build_waf(Some(&WafReq {
+            enabled: true, profile: None, rate_per_sec: None, burst: None,
+            conn_max: None, observe: None, uri_rate_rules: None, conn_idle_timeout: None,
+        }), Some(&cur_idle)).unwrap().unwrap();
+        assert_eq!(kept.conn_idle_timeout, Some(30));
+
+        // 0 = 不覆盖（清空站点级 keepalive_timeout，回落 nginx 默认 75s）
+        let cleared = build_waf(Some(&WafReq {
+            enabled: true, profile: None, rate_per_sec: None, burst: None,
+            conn_max: None, observe: None, uri_rate_rules: None, conn_idle_timeout: Some(0),
+        }), Some(&cur_idle)).unwrap().unwrap();
+        assert_eq!(cleared.conn_idle_timeout, None);
+
+        // 正常值与边界值
+        let set = build_waf(Some(&WafReq {
+            enabled: true, profile: None, rate_per_sec: None, burst: None,
+            conn_max: None, observe: None, uri_rate_rules: None, conn_idle_timeout: Some(15),
+        }), None).unwrap().unwrap();
+        assert_eq!(set.conn_idle_timeout, Some(15));
+        assert_eq!(set.rate_per_sec, None, "空闲超时与速率正交");
+        let edge = build_waf(Some(&WafReq {
+            enabled: true, profile: None, rate_per_sec: None, burst: None,
+            conn_max: None, observe: None, uri_rate_rules: None,
+            conn_idle_timeout: Some(WAF_CONN_IDLE_MAX),
+        }), None).unwrap().unwrap();
+        assert_eq!(edge.conn_idle_timeout, Some(WAF_CONN_IDLE_MAX));
+
+        // 超上限必须 400
+        let bad = build_waf(Some(&WafReq {
+            enabled: true, profile: None, rate_per_sec: None, burst: None,
+            conn_max: None, observe: None, uri_rate_rules: None,
+            conn_idle_timeout: Some(WAF_CONN_IDLE_MAX + 1),
+        }), None);
+        assert!(bad.is_err(), "超上限必须拒绝，不能下发");
+    }
+
+    /// Caddy 标准版无站点级 keepalive_timeout 语义：必须返回 501/10009 硬拒绝，
+    /// 不能靠前端置灰（API 直调与存量 nginx→caddy 切换都会绕过）。
+    #[test]
+    fn caddy_rejects_conn_idle_timeout_with_10009() {
+        let base = || panel_os::WafSpec {
+            profile: panel_os::WafProfile::Basic,
+            rate_per_sec: None, burst: 0, conn_max: None,
+            conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new(),
+        };
+        let mut with_idle = base();
+        with_idle.conn_idle_timeout = Some(20);
+        assert!(check_caddy_waf_compat("nginx", Some(&with_idle)).is_ok());
+        let e = check_caddy_waf_compat("caddy", Some(&with_idle)).unwrap_err();
+        let s = format!("{e:?}");
+        assert!(s.contains("conn_idle_timeout"), "拒绝原因须点名字段：{s}");
+        assert!(s.contains("10009"), "须返回 501/10009：{s}");
     }

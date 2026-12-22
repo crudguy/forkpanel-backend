@@ -1240,6 +1240,21 @@ pub(super) fn render_waf_server(server_names: &[String], w: &WafSpec) -> String 
     if let Some(n) = w.conn_max {
         o.push_str(&format!("    limit_conn {t}_conn {n};\n"));
     }
+    // 空闲连接超时（第一波⑤，049）：server 级 keepalive_timeout 覆盖 nginx 默认 75s。
+    //
+    // ⚠ 为什么放 server 级而不是 http 级：`keepalive_timeout` 在 http / server /
+    // location 三个上下文都合法，但 http 级是全机共享的一份——多站点合并在同一
+    // nginx 配置里时，A 站设 10s、B 站设 300s 会互相覆盖（后写生效或重复指令
+    // 被拒）。server 级天然跟着站点走，互不干扰，与 `limit_conn` / `limit_req`
+    // 的 server 级落点一致。
+    //
+    // ⚠ 语义边界：keepalive_timeout 只回收「已完成响应、处于 keep-alive 空闲」
+    // 的连接，**不**限制正在慢慢发请求头的 Slowloris（那是 client_header_timeout
+    // 的职责，由 nginx 默认配置兜底）。它防的是「建立后长期不用的长连接占着
+    // worker 配额」，与 limit_conn（同时多少连接）、limit_req（多快发请求）三者正交。
+    if let Some(n) = w.conn_idle_timeout {
+        o.push_str(&format!("    keepalive_timeout {n}s;\n"));
+    }
     // 429 响应附带 Retry-After: 1（与 http 级 `${t}_retry` map 配对；只要存在
     // 任何 429 来源就生成，见 render_waf_http）。`always` 必须——没有它 nginx
     // 对 429 状态码根本不发 add_header，功能形同虚设。

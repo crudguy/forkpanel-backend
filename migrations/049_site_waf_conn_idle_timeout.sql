@@ -1,0 +1,16 @@
+-- 049：站点 WAF 空闲连接超时（第一波⑤，慢速/长连接防御）。
+--
+-- 背景：整站 `conn_max` 只限制「同时存活多少连接」，但一个已经建立的连接
+-- 如果长期空闲（keep-alive 吊着不释放），照样占着 nginx worker 连接配额——
+-- 慢速/长连接攻击正是靠海量半开或空闲连接把 worker 打满，此时请求速率
+-- （rate_per_sec）看起来完全正常，限速拦不住。本迁移加一列存「空闲超时秒」，
+-- 渲染成 nginx server 级 `keepalive_timeout <n>s`：超过该时长没有新请求的
+-- 连接被 nginx 主动关闭，释放 worker 配额。
+--
+-- 语义：NULL / 0 = 不覆盖（沿用 nginx 默认 75s，不为未配置的站点悄悄改行为）；
+-- 正整数 1 ~ 300 = 覆盖该站点的 keepalive_timeout。与 conn_max 正交：
+-- 前者管「一个连接能空闲多久」，后者管「同时能有多少连接」。
+--
+-- 新增前向迁移而非改既有文件：历史迁移有校验和核对，改动已应用迁移会
+-- 触发漂移告警且对存量库不生效。存量/全新库执行 049 后 schema 一致。
+ALTER TABLE sites ADD COLUMN waf_conn_idle_timeout INTEGER;
