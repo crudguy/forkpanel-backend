@@ -31,8 +31,11 @@
 const DENY_EXACT: &[&str] = &[
     // 账号数据库：改坏=无人可登录（事故现场）
     "/etc/passwd", "/etc/group", "/etc/passwd-", "/etc/group-",
-    // 口令数据库与它们的备份
+    // 口令数据库与它们的备份（含 ~ / .old 后缀变体：pw/shadow 工具改名习惯）
     "/etc/shadow", "/etc/gshadow", "/etc/shadow-", "/etc/gshadow-",
+    "/etc/shadow~", "/etc/gshadow~", "/etc/shadow.old", "/etc/gshadow.old",
+    // 账号备份（passwd-/group- 已在上方；补 .old 与 ~ 变体，同族提权向量）
+    "/etc/passwd.old", "/etc/group.old", "/etc/passwd~", "/etc/group~",
     // sudo
     "/etc/sudoers",
     // 动态链接器预加载：写一行任意 .so = 任何进程启动即以该进程身份执行代码
@@ -93,6 +96,8 @@ const DENY_PREFIX: &[&str] = &[
     "/etc/profile.d/",
     // 资源限制与安全策略（可让 root 进程被内核杀掉 / 提权）
     "/etc/security/",
+    // polkit 规则：写一行 .rules = 给任意本地用户授 root 权限（等价 sudoers）
+    "/etc/polkit-1/",
     // 防火墙持久化目录：iptables-persistent 从 rules.v4/v6 重放；ufw 规则树
     "/etc/iptables/", "/etc/ufw/",
     // fail2ban 配置树：action.d 的命令模板与 jail 内联 action 都以 root 执行。
@@ -288,6 +293,27 @@ mod tests {
         // 反向：不应误伤
         assert!(!deny("/etc/fstab.d/foo"));    // 不是 fstab 本体（同 crontab.bak 口径）
         assert!(!deny("/usr/lib/systemdxx"));   // 不是 /usr/lib/systemd/
+    }
+
+    /// 三轮复盘补齐：polkit 规则（可给任意用户授 root 权限）+ 账号/口令文件的
+    /// ~ / .old 备份变体（pw/shadow 工具改名习惯，同族提权向量）。
+    #[test]
+    fn polkit_and_account_backup_variants_are_denied() {
+        for p in [
+            // polkit 整目录：.rules 写一行即授 root 权限
+            "/etc/polkit-1/rules.d/evil.rules",
+            "/etc/polkit-1/rules.d/50-authentication-1.rules",
+            "/etc/polkit-1/PolicyKit.conf",
+            // 账号/口令文件的 ~ / .old 备份变体
+            "/etc/gshadow~", "/etc/gshadow.old",
+            "/etc/shadow~", "/etc/shadow.old",
+            "/etc/passwd~", "/etc/passwd.old",
+            "/etc/group~", "/etc/group.old",
+        ] {
+            assert!(deny(p), "必须拒绝: {p}");
+        }
+        // 反向：日常文件不被新规则误伤
+        assert!(!deny("/etc/polkit-1-backup/anything"), "非 polkit 目录不受影响");
     }
 
     /// 面板库本体：路径可配 ⇒ 只能按运行时值判定，且**只认这一个文件**。

@@ -292,7 +292,9 @@ else
 fi
 if [ "$START_OK" != "true" ]; then
   RUN_STATE="failed"
-  echo "· ⚠ 服务已安装，但本次自动启动失败。看真实原因（常见：端口 $PORT 被占用 / 配置有误）：" >&2
+  echo "· ⚠ 服务已安装（二进制 / 配置 / 单元均已落盘），但本次自动启动失败。" >&2
+  echo "  常见原因与排查：" >&2
+  echo "      ${C_CMD}ss -ltnp | grep ':$PORT'${C_OFF}   # 看端口 $PORT 是否被其它进程占用（占用即先释放或改端口）" >&2
   echo "      ${C_CMD}sudo journalctl -u panel -n 50 --no-pager${C_OFF}" >&2
   echo "      ${C_CMD}sudo systemctl status panel --no-pager${C_OFF}" >&2
 elif wait_port_up "$PORT"; then

@@ -359,6 +359,34 @@ pub(crate) fn restore(
         let _ = std::fs::remove_file(&d);
     }
     println!("✅ 已恢复：{}", db.display());
+
+    // ⑧ 恢复后跑一次 integrity_check（与 verify 侧对称）：进程能起、能登录只证明
+    //    SQLite 可打开，**证明不了** WAL 半截 / 页损坏这类静默损坏。这里打开
+    //    刚替换的库直接验，结果打 stdout——用户拿到「已恢复 + 完整性 ok」才是
+    //    可放心的完整结论。验失败时库已落盘、不自动回滚（快照还在，可手动还原）。
+    let res = open_readonly_check(&db);
+    match res {
+        Ok(v) if v == "ok" => println!("✅ 完整性校验：integrity_check = ok"),
+        Ok(other) => {
+            eprintln!("⚠ 完整性校验异常：integrity_check = {other}");
+            eprintln!("  库已落盘但可能损坏；如需回滚：sudo cp {} {}", layout.backup_dir().join(format!("pre-restore-{ts}.db")).display(), db.display());
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("⚠ 完整性校验无法完成：{e}（库已落盘，可启动服务后 panel doctor 复检）");
+        }
+    }
     println!("现在可以启动服务（如 systemctl start panel）。");
     Ok(())
+}
+
+/// 打开刚恢复的库跑一次 `PRAGMA integrity_check`，只读。
+/// 用 `panel_db::open`（tier 取 Standard、synchronous 取 NORMAL——只验不写；
+/// WAL 模式对完整性校验无影响）；库损坏时 open 本身可能失败，按「无法完成」处理
+/// 而非炸掉整条命令。
+fn open_readonly_check(db: &std::path::Path) -> std::result::Result<String, String> {
+    use panel_core::Tier;
+    let conn = panel_db::open(db, Tier::Standard, "NORMAL")
+        .map_err(|e| format!("打开失败：{e}"))?;
+    panel_db::integrity_check(&conn).map_err(|e| format!("查询失败：{e}"))
 }
