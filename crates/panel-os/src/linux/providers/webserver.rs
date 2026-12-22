@@ -922,6 +922,25 @@ pub(super) fn waf_sqli(p: WafProfile) -> String { waf_rules(WAF_SQLI_BASIC, WAF_
 pub(super) fn waf_xss(p: WafProfile) -> String { waf_rules(WAF_XSS_BASIC, WAF_XSS_STRICT_EXTRA, p) }
 pub(super) fn waf_trav(p: WafProfile) -> String { waf_rules(WAF_TRAV_BASIC, WAF_TRAV_STRICT_EXTRA, p) }
 
+/// 站点生效的方法白名单（第一波⑦，050 迁移）。
+///
+/// - 显式配置了 `method_allow`（非空）→ 用它（基础档 / 严格档都生效）；
+/// - 未配置：严格档沿用默认 7 方法（保持历史行为，不改变既有站点语义），
+///   基础档不限制（返回空 Vec）。
+///
+/// 调用方据此决定是否生成 `map $request_method` / server 级 405 / 归因链节点；
+/// 空 Vec 与「不限制」一一对应，不存在"配了空列表把整站锁死"的中间态
+///（API 层已拒绝空列表以外的非法值，空列表本身在校验层前规范化成未配置）。
+pub(super) fn effective_method_allow(w: &WafSpec) -> Vec<&str> {
+    if !w.method_allow.is_empty() {
+        return w.method_allow.iter().map(String::as_str).collect();
+    }
+    if w.profile == WafProfile::Strict {
+        return crate::traits::WAF_METHODS.to_vec();
+    }
+    Vec::new()
+}
+
 /// WAF 变量 / zone 名：复用 upstream 的净化规则（同一站点稳定且唯一）。
 /// 多站点 zone 名撞车会让 nginx 拒绝加载**整份**配置，不只是这个站点。
 pub(super) fn waf_token(server_names: &[String]) -> String { upstream_name(server_names) }
@@ -969,12 +988,26 @@ pub(super) fn render_waf_http(
     o.push_str(&format!("map $request_uri ${t}_xss {{\n    default 0;\n    \"~*{}\" 1;\n}}\n", waf_xss(w.profile)));
     o.push_str(&format!("map $request_uri ${t}_trav {{\n    default 0;\n    \"~*{}\" 1;\n}}\n", waf_trav(w.profile)));
 
-    if strict {
+    // 方法白名单（第一波⑦）：显式配置（基础档也可配）或严格档默认都生成；
+    // 基础档未配置时不生成，保持历史行为（不限制方法）。
+    let method_allow = effective_method_allow(w);
+    if !method_allow.is_empty() {
         // 非白名单方法一律 405。`default 1` + 逐个放行，比列黑名单安全：
         // 将来 nginx 支持新方法时默认仍是拒绝。
-        o.push_str(&format!(
-            "map $request_method ${t}_method {{\n    default 1;\n    GET 0;\n    HEAD 0;\n    POST 0;\n    PUT 0;\n    DELETE 0;\n    PATCH 0;\n    OPTIONS 0;\n}}\n"
-        ));
+        //
+        // ⚠ 只按 `WAF_METHODS` 全集过滤渲染，不直接拼接站点配置里的字符串：
+        //   DB 被手工改过 / 存量脏数据里若混进带空白或 `;` 的"方法名"，直接
+        //   拼进配置就是注入面。渲染层按编译期全集过一遍是最后一道防线。
+        let mut m = format!("map $request_method ${t}_method {{\n    default 1;\n");
+        for name in crate::traits::WAF_METHODS {
+            if method_allow.contains(&name) {
+                m.push_str(&format!("    {name} 0;\n"));
+            }
+        }
+        m.push_str("}\n");
+        o.push_str(&m);
+    }
+    if strict {
         // 空 UA：不少扫描器连 UA 都不发。同时列 "" 与 "-"——nginx 在请求头缺失时
         // 把变量取值为 "-"（不是空串），两个都写上就不必依赖具体版本的细节。
         o.push_str(&format!(
@@ -1052,27 +1085,33 @@ pub(super) fn render_waf_http(
         // 基础档没有目录类规则：把主链原样带到 hit8，保持后续编号一致
         step(format!("map ${t}_hit7 ${t}_hit8 {{ default \"${{{t}_hit7}}\"; }}\n"));
     }
+    // 严格档的空 UA 规则。⚠ 输入是 0/1 规则变量（不是标签），故必须像敏感文件
+    // 那样先单独出一个「命中了吗」的 map 再并入——直接写 `"1" "waf_noua"` 永远
+    // 不命中，因为进入这一跳的已经是「标签或空串」，不会再有 "1"。
+    let extra = |from: &str, to: &str, tag: &str, src: &str| -> (String, String) {
+        (
+            format!("map {src} ${t}_x_{to} {{ default \"\"; \"1\" \"{tag}\"; }}\n"),
+            format!("map ${t}_{from} ${t}_{to} {{ default \"${{{t}_{from}}}\"; \"\" \"${{{t}_x_{to}}}\"; }}\n"),
+        )
+    };
     if strict {
-        // 严格档多两条：空 UA、非常见方法。⚠ 它们的输入是 0/1 规则变量
-        // （`${t}_noua` / `${t}_method`），不是标签，故必须像敏感文件那样先单独
-        // 出一个「命中了吗」的 map 再并入——直接写 `"1" "waf_noua"` 永远不命中，
-        // 因为进入这一跳的已经是「标签或空串」，不会再有 "1"。
-        let extra = |from: &str, to: &str, tag: &str, src: &str| -> (String, String) {
-            (
-                format!("map {src} ${t}_x_{to} {{ default \"\"; \"1\" \"{tag}\"; }}\n"),
-                format!("map ${t}_{from} ${t}_{to} {{ default \"${{{t}_{from}}}\"; \"\" \"${{{t}_x_{to}}}\"; }}\n"),
-            )
-        };
         let (a, b) = extra("hit8", "hit9", "waf_noua", &format!("${t}_noua"));
         step(a);
         step(b);
+    } else {
+        step(format!("map ${t}_hit8 ${t}_hit9 {{ default \"${{{t}_hit8}}\"; }}\n"));
+    }
+    // 方法白名单（第一波⑦）：基础档显式配置时也会生成 `${t}_method`，故这里
+    // 不能再看 strict，而看本次是否真的生成了该 map——否则基础档自定义白名单
+    // 拦了 405，日志归因却是空的。
+    if !method_allow.is_empty() {
         let (a, b) = extra("hit9", "hit10", "waf_method", &format!("${t}_method"));
         step(a);
         step(b);
-        step(format!("map ${t}_hit10 ${t}_wafhit {{ default \"${{{t}_hit10}}\"; }}\n"));
     } else {
-        step(format!("map ${t}_hit8 ${t}_wafhit {{ default \"${{{t}_hit8}}\"; }}\n"));
+        step(format!("map ${t}_hit9 ${t}_hit10 {{ default \"${{{t}_hit9}}\"; }}\n"));
     }
+    step(format!("map ${t}_hit10 ${t}_wafhit {{ default \"${{{t}_hit10}}\"; }}\n"));
     // ⚠ 最终变量名按站点派生，**不能**用全局的 `$fw_hit`：`map` 定义在 http 作用域，
     // 同机多站点各写一份同名 map，后加载的会静默覆盖前面的（`nginx -t` 不报错），
     // 于是 A 站请求被 B 站的规则链求值、两边日志归因全错。`${t}_fw_hit` 里的 t 由
@@ -1231,6 +1270,10 @@ pub(super) fn render_waf_server(server_names: &[String], w: &WafSpec) -> String 
         o.push_str(&format!("    if (${t}_trav)   {{ return 403; }}\n"));
         if strict {
             o.push_str(&format!("    if (${t}_noua)   {{ return 403; }}\n"));
+        }
+        // 方法白名单（第一波⑦）：基础档显式配置时同样生成 405 拦截；
+        // 判定与 http 级 map 同源（`effective_method_allow` 非空）。
+        if !effective_method_allow(w).is_empty() {
             o.push_str(&format!("    if (${t}_method) {{ return 405; }}\n"));
         }
     }
@@ -1836,7 +1879,8 @@ pub(super) fn caddy_cel_regex(pat: &str) -> String {
 ///
 /// 规则内容**复用 nginx 的同一套常量**（`waf_ua/sqli/xss/trav`）——单一事实源、
 /// 两边不漂移；只做 RE2/CEL 翻译（[`caddy_cel_regex`]）。语义对齐 nginx 版：
-/// UA/SQLi/XSS/Trav 命中即 403；严格档追加非白名单方法 405、空 UA 403。
+/// UA/SQLi/XSS/Trav 命中即 403；严格档追加空 UA 403；方法白名单（基础档显式配置
+/// 或严格档默认）追加非白名单方法 405。
 ///
 /// ⚠ **限速对 caddy 不实装**：标准 caddy 无 `rate_limit` 指令（属第三方
 /// caddy-ratelimit 模块），故 `WafSpec.rate_per_sec/burst` 在 caddy 上**有意忽略**，
@@ -1868,10 +1912,20 @@ pub(super) fn render_caddy_waf(server_names: &[String], w: &WafSpec) -> String {
     o.push_str(&format!("\trespond @{t}_waf_sqli 403\n"));
     o.push_str(&format!("\trespond @{t}_waf_xss 403\n"));
     o.push_str(&format!("\trespond @{t}_waf_trav 403\n"));
-    if strict {
+    // 方法白名单（第一波⑦）：显式配置（基础档也可配）或严格档默认都生成；
+    // 只渲染编译期全集里的方法名（与 nginx 侧同一条防注入底线）。
+    let method_allow = effective_method_allow(w);
+    let ordered: Vec<&str> = crate::traits::WAF_METHODS
+        .iter()
+        .copied()
+        .filter(|m| method_allow.contains(m))
+        .collect();
+    if !ordered.is_empty() {
         // 非白名单方法 → 405（`not method` 列白名单，默认拒绝——将来 caddy 支持新方法时默认仍拒）
-        o.push_str(&format!("\t@{t}_waf_method not method GET HEAD POST PUT DELETE PATCH OPTIONS\n"));
+        o.push_str(&format!("\t@{t}_waf_method not method {}\n", ordered.join(" ")));
         o.push_str(&format!("\trespond @{t}_waf_method 405\n"));
+    }
+    if strict {
         // 空 UA → 403（缺失头按空值匹配）
         o.push_str(&format!("\t@{t}_waf_noua header User-Agent \"\"\n"));
         o.push_str(&format!("\trespond @{t}_waf_noua 403\n"));

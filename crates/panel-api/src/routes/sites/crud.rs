@@ -136,6 +136,7 @@ pub async fn create(
                     waf_observe: false,
                     waf_uri_rate_rules: Vec::new(),
                     waf_conn_idle_timeout: None,
+                    waf_method_allow: Vec::new(),
                     upstreams: None,
                     fpm: None,
                     spa: false,
@@ -257,6 +258,11 @@ pub(super) async fn render_spec_for_row(
                 .filter(|n| *n > 0),
             observe: row.waf_observe != 0,
             uri_rate_rules,
+            method_allow: row
+                .waf_method_allow
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default(),
         })
     } else {
         None
@@ -620,6 +626,7 @@ pub async fn patch(
                 cur.waf_observe != 0,
                 cur.waf_uri_rate_rules.as_deref(),
                 cur.waf_conn_idle_timeout,
+                cur.waf_method_allow.as_deref(),
                 &cur.routes_json,
                 cur.custom_conf.as_deref(),
                 &advanced_json_of(&cur),

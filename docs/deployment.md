@@ -1082,7 +1082,7 @@ sudo panel uninstall
 
 ### 7.1 只有前向迁移，**没有 down migration**
 
-`panel-db/migrate.rs` 的 `MIGRATIONS` 是纯前向数组（当前 `LATEST = 49`；
+`panel-db/migrate.rs` 的 `MIGRATIONS` 是纯前向数组（当前 `LATEST = 50`；
 **以该常量为准**，新增迁移后须同步本处数字），`schema_migrations` 只记录已应用
 版本与校验和。下列破坏性变更使旧二进制无法在同一库上工作：
 

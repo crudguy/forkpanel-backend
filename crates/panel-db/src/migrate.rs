@@ -96,10 +96,13 @@ const MIGRATIONS: &[(u32, &str)] = &[
     // 049：站点 WAF 空闲连接超时（第一波⑤）——渲染成 nginx server 级
     // keepalive_timeout，防慢速/长连接占满 worker（与 rate/conn_max 正交）
     (49, include_str!("../../../migrations/049_site_waf_conn_idle_timeout.sql")),
+    // 050：方法白名单下放基础档（第一波⑦）——JSON 数组存允许方法，
+    // NULL = 按档位默认（严格档 7 方法 / 基础档不限制）
+    (50, include_str!("../../../migrations/050_site_waf_method_allow.sql")),
 ];
 
 /// 当前 schema 版本
-pub const LATEST: u32 = 49;
+pub const LATEST: u32 = 50;
 
 pub fn apply(conn: &mut Connection) -> Result<u32> {
     conn.execute_batch(

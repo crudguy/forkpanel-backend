@@ -138,6 +138,11 @@ pub struct WafReq {
     /// （与 `observe` 同语义的 PATCH 口径，**不是**"清空"）；显式传空数组 = 清空。
     #[serde(default)]
     pub uri_rate_rules: Option<Vec<UriRateRuleReq>>,
+    /// 方法白名单（第一波⑦，050 迁移）：省略 = 保留库中现值；显式空数组 = 清空
+    /// （回到档位默认：严格档 7 方法 / 基础档不限制）；非空 = 仅放行列表内方法，
+    /// 其余 405。方法名大小写不敏感（内部统一大写）、按固定顺序规范化。
+    #[serde(default)]
+    pub method_allow: Option<Vec<String>>,
 }
 
 /// 单条 URI 路径限速规则的请求体（第一波④）。
@@ -242,6 +247,13 @@ pub(crate) fn build_waf(
         Some(rules) => validate_uri_rate_rules(rules)?,
         None => cur.map(|c| c.uri_rate_rules.clone()).unwrap_or_default(),
     };
+    // 方法白名单（第一波⑦）：与 observe / uri_rate_rules 同一条 PATCH 口径——
+    // 省略 = 保留库中现值；显式空数组 = 清空（回到档位默认：严格档 7 方法 /
+    // 基础档不限制）。非空时基础档也能按自定义列表收紧方法。
+    let method_allow = match &r.method_allow {
+        Some(list) => normalize_method_allow(list)?,
+        None => cur.map(|c| c.method_allow.clone()).unwrap_or_default(),
+    };
     Ok(Some(panel_os::WafSpec {
         profile,
         rate_per_sec: rate,
@@ -250,7 +262,38 @@ pub(crate) fn build_waf(
         conn_idle_timeout,
         observe,
         uri_rate_rules,
+        method_allow,
     }))
+}
+
+/// 校验并规范化方法白名单（第一波⑦）。
+///
+/// **这是注入防护**：方法名会被直接拼进 nginx 的 `map $request_method` 与
+/// caddy 的 `not method ...`，且必须是合法 HTTP 方法 token。故只接受编译期
+/// 全集 `panel_os::WAF_METHODS` 内的值（大小写不敏感，统一转大写），其余一律
+/// 400。输出按全集固定顺序排序，保证「只换输入顺序」不产生假脏/指纹漂移。
+pub(crate) fn normalize_method_allow(raw: &[String]) -> ApiResult<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for m in raw {
+        let up = m.trim().to_ascii_uppercase();
+        if !panel_os::WAF_METHODS.contains(&up.as_str()) {
+            return Err(ApiError::bad_request(
+                "waf.method_allow",
+                format!(
+                    "不支持的方法「{}」（可选：{}）",
+                    m.trim(),
+                    panel_os::WAF_METHODS.join(" / ")
+                ),
+            ));
+        }
+        if !out.iter().any(|x| x == &up) {
+            out.push(up);
+        }
+    }
+    out.sort_by_key(|m| {
+        panel_os::WAF_METHODS.iter().position(|x| x == m).unwrap_or(usize::MAX)
+    });
+    Ok(out)
 }
 
 /// 校验并归一化 URI 路径级限速规则（第一波④）。
@@ -774,10 +817,20 @@ pub async fn apply(
         .map(|r| r.enabled != 0 && r.manual_conf != 0)
         .unwrap_or(false)
         && !regen;
-    // 落库七元组 + uri_rate_rules JSON 在这里就算好：`waf` 随即被 move 进 SiteSpec。
+    // 落库多字段 + JSON 列在这里就算好：`waf` 随即被 move 进 SiteSpec。
     // 关掉 WAF 时一并清空——留着旧数值会让"下次重新打开"意外带上几年前的参数，
     // 而用户早就不记得了。`observe` 是布尔开关，关掉时归 0（而非 NULL）。
-    let (waf_on, waf_profile, waf_rate, waf_burst, waf_conn_max, waf_observe, waf_uri_rate_rules_db, waf_conn_idle_timeout) = match &waf {
+    let (
+        waf_on,
+        waf_profile,
+        waf_rate,
+        waf_burst,
+        waf_conn_max,
+        waf_observe,
+        waf_uri_rate_rules_db,
+        waf_conn_idle_timeout,
+        waf_method_allow_db,
+    ) = match &waf {
         Some(w) => (
             1i32,
             Some(w.profile.as_str().to_string()),
@@ -791,8 +844,13 @@ pub async fn apply(
                 serde_json::to_string(&w.uri_rate_rules).ok()
             },
             w.conn_idle_timeout.map(i64::from),
+            if w.method_allow.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&w.method_allow).ok()
+            },
         ),
-        None => (0i32, None, None, None, None, 0i32, None, None),
+        None => (0i32, None, None, None, None, 0i32, None, None, None),
     };
 
     let (tls_cert, tls_key) = match &cur_row {
@@ -1068,6 +1126,7 @@ pub async fn apply(
         waf_observe != 0,
         waf_uri_rate_rules_db.as_deref(),
         waf_conn_idle_timeout,
+        waf_method_allow_db.as_deref(),
         &routes_json,
         custom_conf_db.as_deref(),
         &advanced_json,
@@ -1101,10 +1160,10 @@ pub async fn apply(
                                    ip_allow, ip_deny, auth_basic, auth_user, lb_policy,
                                    proxy_connect_timeout, proxy_send_timeout, proxy_read_timeout,
                                    log_access, log_error, log_error_level, waf_conn_max, waf_observe,
-                                   waf_uri_rate_rules, waf_conn_idle_timeout)
+                                   waf_uri_rate_rules, waf_conn_idle_timeout, waf_method_allow)
                  VALUES(?1, ?2, ?3, ?4, 'nginx', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?20,
                         ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29,
-                        ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44)
+                        ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45)
                  ON CONFLICT(name) DO UPDATE SET
                     domains=excluded.domains, root=excluded.root, kind=excluded.kind, enabled=?5,
                     conf_path=?6, webserver='nginx',
@@ -1131,6 +1190,7 @@ pub async fn apply(
                     waf_observe=excluded.waf_observe,
                     waf_uri_rate_rules=excluded.waf_uri_rate_rules,
                     waf_conn_idle_timeout=excluded.waf_conn_idle_timeout,
+                    waf_method_allow=excluded.waf_method_allow,
                     manual_conf=COALESCE(?19, manual_conf)",
                 rusqlite::params![name, domains_json, root_str, kind_db, enabled_i32, conf_db, now,
                                   waf_on, waf_profile, waf_rate, waf_burst,
@@ -1140,7 +1200,8 @@ pub async fn apply(
                                   hsts_sub_db, hsts_preload_db, rewrite_preset_db, rewrite_custom_db,
                                   ip_allow_db, ip_deny_db, auth_basic_db, auth_user_db, lb_policy_db,
                                   pct_db, pst_db, prt_db, log_access_db, log_error_db, log_level_db,
-                                  waf_conn_max, waf_observe, waf_uri_rate_rules_db, waf_conn_idle_timeout],
+                                  waf_conn_max, waf_observe, waf_uri_rate_rules_db, waf_conn_idle_timeout,
+                                  waf_method_allow_db],
             )
             .map(|_| panel_db::WriteAck { rows_changed: 1 })
             .map_err(|e| PanelError::Database(e.to_string()))

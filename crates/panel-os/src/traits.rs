@@ -1431,8 +1431,10 @@ pub struct SiteSpec {
 pub enum WafProfile {
     /// 基础：SQLi / XSS / 路径穿越 / 敏感文件探测 / 恶意 UA
     Basic,
-    /// 严格：基础 + 空 UA / 非白名单方法 / 更宽的注入与扫描器关键词。
+    /// 严格：基础 + 空 UA / 默认 7 方法白名单 / 更宽的注入与扫描器关键词。
     /// **误杀概率随之上抬**，故不设为默认——安全的默认值应该是"够用且不误伤"。
+    /// 方法白名单本身已下放基础档（`WafSpec.method_allow`，第一波⑦），严格档
+    /// 只是多一个默认开启的 7 方法白名单。
     Strict,
 }
 
@@ -1452,6 +1454,14 @@ impl WafProfile {
         }
     }
 }
+
+/// 方法白名单的可选方法全集（第一波⑦，050 迁移）。
+///
+/// 渲染层（nginx 的 `map $request_method`、caddy 的 `not method`）与 API 校验层
+/// 共用这一份：两处各写一份清单必然漂移；顺序同时是规范化排序口径。
+pub const WAF_METHODS: [&str; 7] = [
+    "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS",
+];
 
 /// 站点 WAF 配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1479,6 +1489,12 @@ pub struct WafSpec {
     /// 按 URI 路径的细粒度限速规则（第一波④，048 迁移）：空 `Vec` = 未配置。
     /// 渲染成 location 级 `limit_req`，与整站限速互不挤占 zone。
     pub uri_rate_rules: Vec<UriRateRule>,
+    /// 方法白名单（第一波⑦，050 迁移）：空 `Vec` = 未配置（按档位默认：严格档
+    /// 沿用 7 方法白名单，基础档不限制）；非空 = 仅放行列表内方法，其余 405。
+    /// 基础档也可配置——这正是「方法白名单下放基础档」的落点：用户想收紧方法
+    /// 时不必为了这一项切到误杀率更高的严格档。
+    /// 元素须是校验过的标准方法名（大写），由 API 层白名单挡注入。
+    pub method_allow: Vec<String>,
 }
 
 /// 单条 URI 路径限速规则（第一波④，048）。

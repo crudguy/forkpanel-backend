@@ -20,6 +20,7 @@ fn waf_json(w: Option<&panel_os::WafSpec>) -> serde_json::Value {
             "conn_idle_timeout": w.conn_idle_timeout,
             "observe": w.observe,
             "uri_rate_rules": w.uri_rate_rules,
+            "method_allow": w.method_allow,
         }),
     }
 }

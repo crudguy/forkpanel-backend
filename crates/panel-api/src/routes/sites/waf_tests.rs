@@ -1,11 +1,11 @@
     use super::*;
 
     fn req(enabled: bool, profile: Option<&str>, rate: Option<u32>, burst: Option<u32>) -> WafReq {
-        WafReq { enabled, profile: profile.map(str::to_string), rate_per_sec: rate, burst, conn_max: None, observe: None, uri_rate_rules: None, conn_idle_timeout: None }
+        WafReq { enabled, profile: profile.map(str::to_string), rate_per_sec: rate, burst, conn_max: None, observe: None, uri_rate_rules: None, method_allow: None, conn_idle_timeout: None }
     }
 
     fn spec(profile: panel_os::WafProfile, rate: Option<u32>, burst: u32) -> panel_os::WafSpec {
-        panel_os::WafSpec { profile, rate_per_sec: rate, burst, conn_max: None, conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new() }
+        panel_os::WafSpec { profile, rate_per_sec: rate, burst, conn_max: None, conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new(), method_allow: Vec::new() }
     }
 
     /// 缺省必须**保留**而不是关闭：否则任何不知道 `waf` 字段的调用方
@@ -39,7 +39,7 @@
     fn conn_max_is_independent_of_rate_and_bounded() {
         let with_conn = build_waf(
             Some(&WafReq {
-                enabled: true, profile: None, rate_per_sec: None, burst: None, conn_max: Some(20), observe: None, uri_rate_rules: None, conn_idle_timeout: None,
+                enabled: true, profile: None, rate_per_sec: None, burst: None, conn_max: Some(20), observe: None, uri_rate_rules: None, method_allow: None, conn_idle_timeout: None,
             }),
             None,
         ).unwrap().unwrap();
@@ -48,7 +48,7 @@
 
         let zero = build_waf(
             Some(&WafReq {
-                enabled: true, profile: None, rate_per_sec: None, burst: None, conn_max: Some(0), observe: None, uri_rate_rules: None, conn_idle_timeout: None,
+                enabled: true, profile: None, rate_per_sec: None, burst: None, conn_max: Some(0), observe: None, uri_rate_rules: None, method_allow: None, conn_idle_timeout: None,
             }),
             None,
         ).unwrap().unwrap();
@@ -57,7 +57,7 @@
         let bad = build_waf(
             Some(&WafReq {
                 enabled: true, profile: None, rate_per_sec: None, burst: None,
-                conn_max: Some(WAF_CONN_MAX + 1), observe: None, uri_rate_rules: None, conn_idle_timeout: None,
+                conn_max: Some(WAF_CONN_MAX + 1), observe: None, uri_rate_rules: None, method_allow: None, conn_idle_timeout: None,
             }),
             None,
         );
@@ -91,7 +91,7 @@
     fn caddy_rejects_conn_max_and_observe_but_nginx_allows_them() {
         let base = || panel_os::WafSpec {
             profile: panel_os::WafProfile::Basic,
-            rate_per_sec: None, burst: 0, conn_max: None, conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new(),
+            rate_per_sec: None, burst: 0, conn_max: None, conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new(), method_allow: Vec::new(),
         };
         // nginx 下两项都合法
         let mut both = base();
@@ -124,27 +124,27 @@
         // 缺省保留现值
         let kept = build_waf(Some(&WafReq {
             enabled: true, profile: None, rate_per_sec: None, burst: None,
-            conn_max: None, observe: None, uri_rate_rules: None, conn_idle_timeout: None,
+            conn_max: None, observe: None, uri_rate_rules: None, method_allow: None, conn_idle_timeout: None,
         }), Some(&cur_idle)).unwrap().unwrap();
         assert_eq!(kept.conn_idle_timeout, Some(30));
 
         // 0 = 不覆盖（清空站点级 keepalive_timeout，回落 nginx 默认 75s）
         let cleared = build_waf(Some(&WafReq {
             enabled: true, profile: None, rate_per_sec: None, burst: None,
-            conn_max: None, observe: None, uri_rate_rules: None, conn_idle_timeout: Some(0),
+            conn_max: None, observe: None, uri_rate_rules: None, method_allow: None, conn_idle_timeout: Some(0),
         }), Some(&cur_idle)).unwrap().unwrap();
         assert_eq!(cleared.conn_idle_timeout, None);
 
         // 正常值与边界值
         let set = build_waf(Some(&WafReq {
             enabled: true, profile: None, rate_per_sec: None, burst: None,
-            conn_max: None, observe: None, uri_rate_rules: None, conn_idle_timeout: Some(15),
+            conn_max: None, observe: None, uri_rate_rules: None, method_allow: None, conn_idle_timeout: Some(15),
         }), None).unwrap().unwrap();
         assert_eq!(set.conn_idle_timeout, Some(15));
         assert_eq!(set.rate_per_sec, None, "空闲超时与速率正交");
         let edge = build_waf(Some(&WafReq {
             enabled: true, profile: None, rate_per_sec: None, burst: None,
-            conn_max: None, observe: None, uri_rate_rules: None,
+            conn_max: None, observe: None, uri_rate_rules: None, method_allow: None,
             conn_idle_timeout: Some(WAF_CONN_IDLE_MAX),
         }), None).unwrap().unwrap();
         assert_eq!(edge.conn_idle_timeout, Some(WAF_CONN_IDLE_MAX));
@@ -152,7 +152,7 @@
         // 超上限必须 400
         let bad = build_waf(Some(&WafReq {
             enabled: true, profile: None, rate_per_sec: None, burst: None,
-            conn_max: None, observe: None, uri_rate_rules: None,
+            conn_max: None, observe: None, uri_rate_rules: None, method_allow: None,
             conn_idle_timeout: Some(WAF_CONN_IDLE_MAX + 1),
         }), None);
         assert!(bad.is_err(), "超上限必须拒绝，不能下发");
@@ -165,7 +165,7 @@
         let base = || panel_os::WafSpec {
             profile: panel_os::WafProfile::Basic,
             rate_per_sec: None, burst: 0, conn_max: None,
-            conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new(),
+            conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new(), method_allow: Vec::new(),
         };
         let mut with_idle = base();
         with_idle.conn_idle_timeout = Some(20);
@@ -174,4 +174,62 @@
         let s = format!("{e:?}");
         assert!(s.contains("conn_idle_timeout"), "拒绝原因须点名字段：{s}");
         assert!(s.contains("10009"), "须返回 501/10009：{s}");
+    }
+
+    /// 方法白名单规范化（第一波⑦，050）：大小写宽松（统一大写）、去重、按固定
+    /// 顺序排序（否则只换输入顺序就会产生假脏/指纹漂移）；非法方法必须 400——
+    /// 方法名会被直接拼进 nginx / caddy 配置，是注入面。
+    #[test]
+    fn method_allow_is_normalized_deduped_and_order_stable() {
+        let got = normalize_method_allow(&[
+            "post".into(), "GET".into(), " get ".into(), "OPTIONS".into(),
+        ]).unwrap();
+        assert_eq!(got, vec!["GET", "POST", "OPTIONS"], "去重 + 按 WAF_METHODS 固定顺序");
+        // 空数组 = 清空（回到档位默认），合法不是错误
+        assert!(normalize_method_allow(&[]).unwrap().is_empty());
+        // 非法方法名（尤其含注入字符）必须拒绝
+        for bad in ["TRACE", "PURGE", "GET; return 200", "", "G ET"] {
+            assert!(
+                normalize_method_allow(&[bad.into()]).is_err(),
+                "非法方法名「{bad}」必须 400"
+            );
+        }
+    }
+
+    /// build_waf 上的方法白名单 PATCH 语义：省略保留、显式空数组清空、
+    /// 非空覆盖；与档位正交（基础档也能配）。
+    #[test]
+    fn method_allow_patch_semantics_in_build_waf() {
+        let mut cur = spec(panel_os::WafProfile::Basic, None, 0);
+        cur.method_allow = vec!["GET".into(), "HEAD".into()];
+        let base = |method_allow: Option<Vec<String>>| WafReq {
+            enabled: true, profile: None, rate_per_sec: None, burst: None,
+            conn_max: None, observe: None, uri_rate_rules: None,
+            conn_idle_timeout: None, method_allow,
+        };
+        // 省略 = 保留现值
+        let kept = build_waf(Some(&base(None)), Some(&cur)).unwrap().unwrap();
+        assert_eq!(kept.method_allow, vec!["GET", "HEAD"]);
+        // 显式空数组 = 清空（回到档位默认：基础档不限制）
+        let cleared = build_waf(Some(&base(Some(vec![]))), Some(&cur)).unwrap().unwrap();
+        assert!(cleared.method_allow.is_empty());
+        // 非空覆盖 + 基础档可配
+        let set = build_waf(
+            Some(&base(Some(vec!["post".into(), "get".into()]))),
+            None,
+        ).unwrap().unwrap();
+        assert_eq!(set.method_allow, vec!["GET", "POST"]);
+        assert_eq!(set.profile, panel_os::WafProfile::Basic, "基础档同样可配方法白名单");
+        // 非法方法拒绝
+        assert!(build_waf(Some(&base(Some(vec!["TRACE".into()]))), None).is_err());
+    }
+
+    /// 方法白名单在 Caddy 上同样可用（`not method` 原生语义）——不属于
+    /// `check_caddy_waf_compat` 的拒绝项。
+    #[test]
+    fn caddy_accepts_method_allow() {
+        let mut w = spec(panel_os::WafProfile::Basic, None, 0);
+        w.method_allow = vec!["GET".into(), "POST".into()];
+        assert!(check_caddy_waf_compat("caddy", Some(&w)).is_ok());
+        assert!(check_caddy_waf_compat("nginx", Some(&w)).is_ok());
     }

@@ -224,7 +224,7 @@ use super::*;
 
     fn spec_waf(profile: WafProfile, rate: Option<u32>, burst: u32) -> SiteSpec {
         let mut s = spec_static();
-        s.waf = Some(WafSpec { profile, rate_per_sec: rate, burst, conn_max: None, conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new() });
+        s.waf = Some(WafSpec { profile, rate_per_sec: rate, burst, conn_max: None, conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new(), method_allow: Vec::new() });
         s
     }
 
@@ -647,6 +647,7 @@ use super::*;
             conn_idle_timeout: None,
             observe: false,
             uri_rate_rules: Vec::new(),
+            method_allow: Vec::new(),
         });
         b.access_log = Some(std::path::PathBuf::from("/var/log/forkpanel/b.access.log"));
         let (oa, ob) = (render_nginx(&a), render_nginx(&b));
@@ -687,6 +688,53 @@ use super::*;
         // 严格档专有：目录类规则（匹配面大、误杀风险更高，故不默认开）
         assert!(!basic.contains("logs?|backup"), "基础档不该有目录类拒绝（误杀风险高）：\n{basic}");
         assert!(strict.contains("logs?|backup"), "严格档应额外拦配置 / 日志 / 备份目录：\n{strict}");
+    }
+
+    /// 方法白名单下放基础档（第一波⑦，050）：
+    /// - 基础档未配置 → 不限制（保持历史行为，不破坏既有站点）；
+    /// - 基础档显式配置 → 渲染 map + server 级 405，且归因链带 waf_method；
+    /// - 严格档显式配置 → 覆盖默认 7 方法（可收紧到 GET/HEAD）；
+    /// - 脏数据里的非法方法名不会进配置（按编译期全集过滤）。
+    #[test]
+    fn method_allow_is_configurable_on_basic_and_overrides_strict_default() {
+        let has_ret = |out: &str, code: &str| -> bool {
+            out.lines().any(|l| {
+                let t = l.trim();
+                t.starts_with("if ($panel_example_com_method)") && t.ends_with(&format!("{{ return {code}; }}"))
+            })
+        };
+        // 基础档未配置：无方法限制（回归：不能因为本次改动默认打开）
+        let plain = render_nginx(&spec_waf(WafProfile::Basic, None, 0));
+        assert!(!plain.contains("panel_example_com_method"), "基础档未配置时不得出现方法白名单：\n{plain}");
+
+        // 基础档显式配置 GET/HEAD：map 只放行这两项，其余 405
+        let mut s = spec_waf(WafProfile::Basic, None, 0);
+        s.access_log = Some(std::path::PathBuf::from("/var/log/forkpanel/a.access.log"));
+        s.waf.as_mut().unwrap().method_allow = vec!["GET".into(), "HEAD".into()];
+        let out = render_nginx(&s);
+        let expect_map = "map $request_method $panel_example_com_method {\n    default 1;\n    GET 0;\n    HEAD 0;\n}\n";
+        let map = out.find("map $request_method $panel_example_com_method")
+            .expect("基础档配置方法白名单后应有方法 map");
+        assert!(out[map..].starts_with(expect_map), "map 必须 default 1 + 仅放行白名单方法：\n{out}");
+        assert!(has_ret(&out, "405"), "基础档方法白名单应拦非白名单方法 405：\n{out}");
+        assert!(out.contains("\"1\" \"waf_method\"; }"), "基础档方法拦截也要进归因链：\n{out}");
+
+        // 严格档显式配置覆盖默认：只剩 GET/HEAD，不再放行 POST
+        let mut st = spec_waf(WafProfile::Strict, None, 0);
+        st.waf.as_mut().unwrap().method_allow = vec!["GET".into(), "HEAD".into()];
+        let st_out = render_nginx(&st);
+        assert!(has_ret(&st_out, "405"), "严格档自定义白名单仍应 405：\n{st_out}");
+        let stmap = st_out.find("map $request_method $panel_example_com_method").expect("严格档方法 map");
+        assert!(st_out[stmap..].starts_with(expect_map),
+            "严格档自定义白名单必须覆盖默认 7 方法：\n{st_out}");
+        assert!(!st_out.contains("POST 0;"), "自定义白名单不应残留默认放行的 POST：\n{st_out}");
+
+        // 脏数据防线：不在编译期全集里的"方法名"绝不进配置
+        let mut dirty = spec_waf(WafProfile::Basic, None, 0);
+        dirty.waf.as_mut().unwrap().method_allow =
+            vec!["GET".into(), "GET; return 200".into()];
+        let d_out = render_nginx(&dirty);
+        assert!(!d_out.contains("return 200"), "非法方法名不得进配置（注入面）：\n{d_out}");
     }
 
     #[test]
@@ -832,7 +880,7 @@ use super::*;
                     // 权限失败，而这与配置内容无关。测试改用高位端口：WAF 片段与端口
                     // 无关，结论不受影响。
                     s.listen = vec![18080, 18443];
-                    s.waf = Some(WafSpec { profile, rate_per_sec: rate, burst: 20, conn_max: None, conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new() });
+                    s.waf = Some(WafSpec { profile, rate_per_sec: rate, burst: 20, conn_max: None, conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new(), method_allow: Vec::new() });
                     specs.push(s);
                 }
             }
@@ -1794,6 +1842,28 @@ use super::*;
         assert!(out.contains("nmap|zaproxy"), "严格档 UA 应含附加备选：{out}");
     }
 
+    /// 方法白名单下放基础档（第一波⑦）：Caddy 的 `not method` 原生支持自定义列表，
+    /// 基础档未配置不渲染（保持历史行为）；严格档显式配置覆盖默认 7 方法。
+    #[test]
+    fn caddy_method_allow_works_on_basic_and_overrides_strict_default() {
+        let plain = render_caddy(&spec_waf(WafProfile::Basic, None, 0));
+        assert!(!plain.contains("_waf_method"), "基础档未配置时不应有方法白名单：{plain}");
+
+        let mut s = spec_waf(WafProfile::Basic, None, 0);
+        s.waf.as_mut().unwrap().method_allow = vec!["GET".into(), "POST".into()];
+        let out = render_caddy(&s);
+        assert!(out.contains("@panel_example_com_waf_method not method GET POST\n"),
+            "按配置渲染 not method：{out}");
+        assert!(out.contains("respond @panel_example_com_waf_method 405"),
+            "非白名单方法 405：{out}");
+
+        let mut st = spec_waf(WafProfile::Strict, None, 0);
+        st.waf.as_mut().unwrap().method_allow = vec!["GET".into()];
+        let st_out = render_caddy(&st);
+        assert!(st_out.contains("not method GET\n"), "严格档自定义覆盖默认：{st_out}");
+        assert!(!st_out.contains("HEAD POST PUT"), "默认列表不得残留：{st_out}");
+    }
+
     #[test]
     fn caddy_waf_rate_limit_is_honestly_noted_not_silently_dropped() {
         let out = render_caddy(&spec_waf(WafProfile::Basic, Some(10), 20));
@@ -1843,6 +1913,7 @@ use super::*;
             conn_idle_timeout: None,
             observe: false,
             uri_rate_rules: Vec::new(),
+            method_allow: Vec::new(),
         });
         // 静态形态不触发 lb_policy（要反代）——另造一份反代 spec 单独验 7 类里的反代项
         let mut rp = s.clone();
@@ -1983,7 +2054,7 @@ use super::*;
         s.error_log = Some(dir.join("error.log"));
         s.error_log_level = Some("warn".into());
         s.custom_conf = Some("header X-All-Seven yes".into());
-        s.waf = Some(WafSpec { profile: WafProfile::Basic, rate_per_sec: None, burst: 0, conn_max: None, conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new() });
+        s.waf = Some(WafSpec { profile: WafProfile::Basic, rate_per_sec: None, burst: 0, conn_max: None, conn_idle_timeout: None, observe: false, uri_rate_rules: Vec::new(), method_allow: Vec::new() });
         s.kind = SiteKind::Routed {
             routes: crate::SiteRoutes {
                 routes: vec![

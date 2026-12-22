@@ -135,6 +135,8 @@ fn normalize(req: &TplReq) -> Result<Norm, ApiError> {
             uri_rate_rules: None,
             // 模板只存"拦截强度"，空闲连接超时是站点级长连接策略，不随模板传播
             conn_idle_timeout: None,
+            // 方法白名单是站点级策略（基础档也可配），不随模板传播
+            method_allow: None,
         }),
         None,
     )?
