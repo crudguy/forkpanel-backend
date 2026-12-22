@@ -130,6 +130,22 @@ pub struct WafReq {
     /// 其余字段的语义一致：这个接口是 PATCH 语义的，省略即不改。
     #[serde(default)]
     pub observe: Option<bool>,
+    /// 按 URI 路径的细粒度限速规则（第一波④，048 迁移）：省略 = 保留库中现值
+    /// （与 `observe` 同语义的 PATCH 口径，**不是**"清空"）；显式传空数组 = 清空。
+    #[serde(default)]
+    pub uri_rate_rules: Option<Vec<UriRateRuleReq>>,
+}
+
+/// 单条 URI 路径限速规则的请求体（第一波④）。
+#[derive(Debug, Deserialize)]
+pub struct UriRateRuleReq {
+    /// 前缀须以 `/` 开头（`/` 兜底最多一条）；只允许字母数字与 `/ - _ . ~`
+    pub prefix: String,
+    /// 该前缀下的每 IP 每秒请求数上限，1 ~ `WAF_RATE_MAX`
+    pub rate_per_sec: u32,
+    /// 突发桶容量，0 ~ `WAF_BURST_MAX`；缺省 0 = 无
+    #[serde(default)]
+    pub burst: u32,
 }
 
 /// 限速上限。上限存在的理由：`rate` 决定每 IP 的放行速率，`burst` 决定
@@ -198,7 +214,105 @@ pub(crate) fn build_waf(
     // 不能把它默认成 false——那会让「改个限速数字」顺手把观察模式关掉，
     // 从"只记不拦"静默变成"直接拦"，属于最坏的一类意外副作用。
     let observe = r.observe.unwrap_or_else(|| cur.map(|c| c.observe).unwrap_or(false));
-    Ok(Some(panel_os::WafSpec { profile, rate_per_sec: rate, burst, conn_max, observe }))
+    // URI 路径级限速（第一波④）：省略（None）＝沿用当前值；显式 `[]` = 清空。
+    // 与 observe 同一条 PATCH 口径——「改个限速数字」不该顺手把已配的路径规则
+    // 静默清掉。归一化后按 prefix 去重排序：同一前缀两条规则谁生效取决于
+    // 书写顺序（nginx 里先写的 location 先匹配），用户无法预期，故强制去重。
+    let uri_rate_rules = match &r.uri_rate_rules {
+        Some(rules) => validate_uri_rate_rules(rules)?,
+        None => cur.map(|c| c.uri_rate_rules.clone()).unwrap_or_default(),
+    };
+    Ok(Some(panel_os::WafSpec {
+        profile,
+        rate_per_sec: rate,
+        burst,
+        conn_max,
+        observe,
+        uri_rate_rules,
+    }))
+}
+
+/// 校验并归一化 URI 路径级限速规则（第一波④）。
+///
+/// **这是注入防护**：`prefix` 会被**直接拼进 nginx 配置文本**（location 前缀
+/// 与 zone 名），故字符白名单与 `validate_routes` 同一条防线；带 `;` `{}`
+/// 空白换行就是配置注入，可借机写出任意 nginx 指令。
+pub(crate) fn validate_uri_rate_rules(
+    rules: &[UriRateRuleReq],
+) -> ApiResult<Vec<panel_os::UriRateRule>> {
+    const MAX_RULES: usize = 64;
+    if rules.len() > MAX_RULES {
+        return Err(ApiError::bad_request(
+            "waf.uri_rate_rules",
+            format!("路径限速规则上限 {MAX_RULES} 条"),
+        ));
+    }
+    let mut out: Vec<panel_os::UriRateRule> = Vec::with_capacity(rules.len());
+    let mut seen: Vec<&str> = Vec::new();
+    for (i, r) in rules.iter().enumerate() {
+        let field = "waf.uri_rate_rules";
+        let raw = r.prefix.trim();
+        // ① 必须以 / 开头：与路由前缀同一条语义（`location` 前缀不带头即错配）
+        if !raw.starts_with('/') {
+            return Err(ApiError::bad_request(
+                field,
+                format!("第 {} 条路径「{}」必须以 / 开头", i + 1, r.prefix),
+            ));
+        }
+        if raw.len() > 128 {
+            return Err(ApiError::bad_request(field, "路径前缀过长（上限 128 字符）"));
+        }
+        // 归一化：`/api/` ≡ `/api`（尾斜杠去掉），`/` 兜底保持原样
+        let prefix = if raw.len() > 1 { raw.trim_end_matches('/') } else { "/" };
+        // ② 字符白名单：只放行 URL 路径里合法且无害的字符
+        if !prefix.chars().all(
+            |c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '~'),
+        ) {
+            return Err(ApiError::bad_request(
+                field,
+                format!(
+                    "第 {} 条路径「{prefix}」含非法字符（只允许字母数字与 / - _ . ~）",
+                    i + 1
+                ),
+            ));
+        }
+        // ③ 数值边界：与整站限速同上限（每个 zone 10m 是硬上限，多规则多 zone，
+        //    数值无界 = 配置无界 = nginx 内存无界）
+        if r.rate_per_sec == 0 || r.rate_per_sec > WAF_RATE_MAX {
+            return Err(ApiError::bad_request(
+                field,
+                format!(
+                    "第 {} 条（{prefix}）的 rate_per_sec 需在 1 ~ {WAF_RATE_MAX} 之间",
+                    i + 1
+                ),
+            ));
+        }
+        if r.burst > WAF_BURST_MAX {
+            return Err(ApiError::bad_request(
+                field,
+                format!("第 {} 条（{prefix}）的 burst 上限 {WAF_BURST_MAX}", i + 1),
+            ));
+        }
+        // ④ 去重：同一前缀两条规则无法同时生效（前缀匹配有重叠时谁先谁后
+        //    取决于书写顺序），拒绝比静默覆盖更安全
+        if seen.contains(&prefix) {
+            return Err(ApiError::bad_request(
+                field,
+                format!("路径「{prefix}」重复（同一前缀只能有一条规则）"),
+            ));
+        }
+        seen.push(prefix);
+        out.push(panel_os::UriRateRule {
+            prefix: prefix.to_string(),
+            rate_per_sec: r.rate_per_sec,
+            burst: r.burst,
+        });
+    }
+    // 归一化后按 prefix 排序：同一份配置无论前端/CLI 提交顺序如何，渲染结果
+    // 必须唯一（nginx 里 location 书写顺序不影响匹配，zone 名按 prefix 派生，
+    // 排序只为指纹可复现与 diff 稳定）
+    out.sort_by(|a, b| a.prefix.cmp(&b.prefix));
+    Ok(out)
 }
 
 /// Caddy 兼容性硬校验：这两项在 caddy 渲染器里**零消费者**，配了就是静默失败。
@@ -235,6 +349,18 @@ pub(crate) fn check_caddy_waf_compat(
             "当前 Web 服务器为 Caddy：观察模式不受支持（会变成直接拦截），请先关闭观察模式",
         )
         .with_detail(serde_json::json!({ "field": "waf.observe" })));
+    }
+    // 路径级限速依赖 nginx 的 `limit_req_zone` + location 级 `limit_req`：
+    // 标准 caddy 官方构建**不注册** `rate_limit` 指令（属第三方 caddy-ratelimit
+    // 模块，要求换自定义构建），location 级限速在 caddy 上无等价语法——配置了
+    // 就是"填了但不生效"的静默失败，必须在入口按同一口径硬拒绝。
+    if !w.uri_rate_rules.is_empty() {
+        return Err(ApiError::new(
+            10009,
+            StatusCode::NOT_IMPLEMENTED,
+            "当前 Web 服务器为 Caddy：标准版不支持按路径限速（无 location 级 limit_req 等价指令），请先清空路径限速规则",
+        )
+        .with_detail(serde_json::json!({ "field": "waf.uri_rate_rules" })));
     }
     Ok(())
 }
@@ -616,10 +742,10 @@ pub async fn apply(
         .map(|r| r.enabled != 0 && r.manual_conf != 0)
         .unwrap_or(false)
         && !regen;
-    // 落库六元组在这里就算好：`waf` 随即被 move 进 SiteSpec。
+    // 落库六元组 + uri_rate_rules JSON 在这里就算好：`waf` 随即被 move 进 SiteSpec。
     // 关掉 WAF 时一并清空——留着旧数值会让"下次重新打开"意外带上几年前的参数，
     // 而用户早就不记得了。`observe` 是布尔开关，关掉时归 0（而非 NULL）。
-    let (waf_on, waf_profile, waf_rate, waf_burst, waf_conn_max, waf_observe) = match &waf {
+    let (waf_on, waf_profile, waf_rate, waf_burst, waf_conn_max, waf_observe, waf_uri_rate_rules_db) = match &waf {
         Some(w) => (
             1i32,
             Some(w.profile.as_str().to_string()),
@@ -627,8 +753,13 @@ pub async fn apply(
             Some(i64::from(w.burst)),
             w.conn_max.map(i64::from),
             i32::from(w.observe),
+            if w.uri_rate_rules.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&w.uri_rate_rules).ok()
+            },
         ),
-        None => (0i32, None, None, None, None, 0i32),
+        None => (0i32, None, None, None, None, 0i32, None),
     };
 
     let (tls_cert, tls_key) = match &cur_row {
@@ -902,6 +1033,7 @@ pub async fn apply(
         waf_burst,
         waf_conn_max,
         waf_observe != 0,
+        waf_uri_rate_rules_db.as_deref(),
         &routes_json,
         custom_conf_db.as_deref(),
         &advanced_json,
@@ -934,10 +1066,11 @@ pub async fn apply(
                                    hsts_preload, rewrite_preset, rewrite_custom,
                                    ip_allow, ip_deny, auth_basic, auth_user, lb_policy,
                                    proxy_connect_timeout, proxy_send_timeout, proxy_read_timeout,
-                                   log_access, log_error, log_error_level, waf_conn_max, waf_observe)
+                                   log_access, log_error, log_error_level, waf_conn_max, waf_observe,
+                                   waf_uri_rate_rules)
                  VALUES(?1, ?2, ?3, ?4, 'nginx', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?20,
                         ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29,
-                        ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42)
+                        ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43)
                  ON CONFLICT(name) DO UPDATE SET
                     domains=excluded.domains, root=excluded.root, kind=excluded.kind, enabled=?5,
                     conf_path=?6, webserver='nginx',
@@ -962,6 +1095,7 @@ pub async fn apply(
                     log_error_level=excluded.log_error_level,
                     waf_conn_max=excluded.waf_conn_max,
                     waf_observe=excluded.waf_observe,
+                    waf_uri_rate_rules=excluded.waf_uri_rate_rules,
                     manual_conf=COALESCE(?19, manual_conf)",
                 rusqlite::params![name, domains_json, root_str, kind_db, enabled_i32, conf_db, now,
                                   waf_on, waf_profile, waf_rate, waf_burst,
@@ -971,7 +1105,7 @@ pub async fn apply(
                                   hsts_sub_db, hsts_preload_db, rewrite_preset_db, rewrite_custom_db,
                                   ip_allow_db, ip_deny_db, auth_basic_db, auth_user_db, lb_policy_db,
                                   pct_db, pst_db, prt_db, log_access_db, log_error_db, log_level_db,
-                                  waf_conn_max, waf_observe],
+                                  waf_conn_max, waf_observe, waf_uri_rate_rules_db],
             )
             .map(|_| panel_db::WriteAck { rows_changed: 1 })
             .map_err(|e| PanelError::Database(e.to_string()))

@@ -224,7 +224,7 @@ use super::*;
 
     fn spec_waf(profile: WafProfile, rate: Option<u32>, burst: u32) -> SiteSpec {
         let mut s = spec_static();
-        s.waf = Some(WafSpec { profile, rate_per_sec: rate, burst, conn_max: None, observe: false });
+        s.waf = Some(WafSpec { profile, rate_per_sec: rate, burst, conn_max: None, observe: false, uri_rate_rules: Vec::new() });
         s
     }
 
@@ -617,6 +617,7 @@ use super::*;
             burst: 0,
             conn_max: None,
             observe: false,
+            uri_rate_rules: Vec::new(),
         });
         b.access_log = Some(std::path::PathBuf::from("/var/log/forkpanel/b.access.log"));
         let (oa, ob) = (render_nginx(&a), render_nginx(&b));
@@ -802,7 +803,7 @@ use super::*;
                     // 权限失败，而这与配置内容无关。测试改用高位端口：WAF 片段与端口
                     // 无关，结论不受影响。
                     s.listen = vec![18080, 18443];
-                    s.waf = Some(WafSpec { profile, rate_per_sec: rate, burst: 20, conn_max: None, observe: false });
+                    s.waf = Some(WafSpec { profile, rate_per_sec: rate, burst: 20, conn_max: None, observe: false, uri_rate_rules: Vec::new() });
                     specs.push(s);
                 }
             }
@@ -1811,6 +1812,7 @@ use super::*;
             burst: 20,
             conn_max: None,
             observe: false,
+            uri_rate_rules: Vec::new(),
         });
         // 静态形态不触发 lb_policy（要反代）——另造一份反代 spec 单独验 7 类里的反代项
         let mut rp = s.clone();
@@ -1951,7 +1953,7 @@ use super::*;
         s.error_log = Some(dir.join("error.log"));
         s.error_log_level = Some("warn".into());
         s.custom_conf = Some("header X-All-Seven yes".into());
-        s.waf = Some(WafSpec { profile: WafProfile::Basic, rate_per_sec: None, burst: 0, conn_max: None, observe: false });
+        s.waf = Some(WafSpec { profile: WafProfile::Basic, rate_per_sec: None, burst: 0, conn_max: None, observe: false, uri_rate_rules: Vec::new() });
         s.kind = SiteKind::Routed {
             routes: crate::SiteRoutes {
                 routes: vec![

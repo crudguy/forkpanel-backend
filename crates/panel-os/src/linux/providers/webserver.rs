@@ -749,6 +749,14 @@ fn spa_hardening_locations(at_site_root: bool, asset_guard: bool) -> String {
 /// 全部用 `^~`（**不用正则**）：带 `^~` 的前缀一旦命中就**不再走正则**，
 /// 于是「用户写的 prefix」与「deny/WAF 里的正则 location」的优先级变得确定，
 /// 不再取决于配置里的书写顺序——这正是引入多路由时必须一并锁掉的东西。
+///
+/// **路径级限速（048）必须注入到每条路由的 location 内**（`spec.waf.uri_rate_rules`
+/// 非空时）：nginx 的 `limit_req` 是 server/location 级指令，写在 server 块里
+/// 的 `location` 之外的「独立 `location ^~`」在**多路由站点**会与路由表段产生
+/// 前缀重复（两条 `^~ /api` 撞车），且无法与路由各自的 proxy/static 行为
+/// 组合。故对每条已命中的路由 location **追加** `limit_req zone=…` 行——
+/// 前缀完全相等才注入（`r.prefix == rule.prefix`），避免 `/api` 规则误伤
+/// `/api/v2`（那是另一条路由自己的事）。
 pub(super) fn render_routed_server(routes: &SiteRoutes, spec: &SiteSpec) -> String {
     let mut o = String::new();
     // SPA 硬化只发一次，且必须放在「多路由」段标**之前**：它是 server 级配置、
@@ -764,6 +772,30 @@ pub(super) fn render_routed_server(routes: &SiteRoutes, spec: &SiteSpec) -> Stri
         o.push_str(&spa_hardening_locations(false, false));
     }
     o.push_str("\n    # ── 多路由（按前缀长度降序；`^~` 保证不被正则抢走）──\n");
+    // 路径级限速规则（048）：前缀 → (zone 名, burst 参数)。zone 名派生与
+    // render_waf_http / render_waf_server 共用 `uri_rate_zone_name`，保证三处一致。
+    let empty_rules: Vec<crate::traits::UriRateRule> = Vec::new();
+    let waf_rules: &[crate::traits::UriRateRule] =
+        spec.waf.as_ref().map(|w| w.uri_rate_rules.as_slice()).unwrap_or(&empty_rules);
+    let ur_map: Vec<(String, String, String)> = waf_rules
+        .iter()
+        .map(|r| {
+            let zone = uri_rate_zone_name(&waf_token(&spec.server_names), r.prefix.as_str());
+            let burst = if r.burst > 0 {
+                format!(" burst={}", r.burst)
+            } else {
+                String::new()
+            };
+            (r.prefix.clone(), zone, burst)
+        })
+        .collect();
+    let ur_inject = |o: &mut String, prefix: &str| {
+        for (rp, zone, burst) in &ur_map {
+            if rp.as_str() == prefix {
+                o.push_str(&format!("        limit_req zone={zone}{burst} nodelay;\n"));
+            }
+        }
+    };
     for r in routes.sorted() {
         o.push_str(&format!("\n    # {} → {:?}\n", r.prefix, r.kind));
         match &r.kind {
@@ -779,6 +811,8 @@ pub(super) fn render_routed_server(routes: &SiteRoutes, spec: &SiteSpec) -> Stri
                 } else {
                     o.push_str("        try_files $uri $uri/ =404;\n");
                 }
+                // 路径级限速（048）：前缀恰好匹配某条规则时追加 limit_req
+                ur_inject(&mut o, r.prefix.as_str());
                 o.push_str("    }\n");
             }
             RouteKind::Proxy { upstreams } => {
@@ -798,6 +832,8 @@ pub(super) fn render_routed_server(routes: &SiteRoutes, spec: &SiteSpec) -> Stri
                     "        proxy_set_header Connection {};\n",
                     route_ws_var(&spec.server_names, &r.prefix)
                 ));
+                // 路径级限速（048）：前缀恰好匹配某条规则时追加 limit_req
+                ur_inject(&mut o, r.prefix.as_str());
                 o.push_str("    }\n");
             }
             RouteKind::Php { fpm, front_controller } => {
@@ -814,6 +850,8 @@ pub(super) fn render_routed_server(routes: &SiteRoutes, spec: &SiteSpec) -> Stri
                 o.push_str(&format!(
                     "        fastcgi_param SCRIPT_NAME {front_controller};\n"
                 ));
+                // 路径级限速（048）：前缀恰好匹配某条规则时追加 limit_req
+                ur_inject(&mut o, r.prefix.as_str());
                 o.push_str("    }\n");
             }
         }
@@ -1064,16 +1102,27 @@ pub(super) fn render_waf_http(
         o.push_str("limit_conn_status 429;\n");
     }
     // ── 429 Retry-After（第一波①）──
-    // 只在**真正**可能产生 429 时生成（限速或并发上限至少开了一项）：
+    // 只在**真正**可能产生 429 时生成（限速 / 并发上限 / 路径级限速至少开了一项）：
     //   - 只有拦截规则（ua/sqli/xss/trav/method/noua）的站点从不返回 429，
     //     生成这条 map + add_header 就是给每个响应都多挂一个空值头的开销；
     //   - `always` 标志是**必须**的：nginx 的 add_header 默认只对 2xx/3xx/200/204/206/3xx
     //     发送，不带 always 时 429 响应恰恰**不携带**这个头——功能直接失效。
     //   - `default ""`（空串）：非 429 响应时该头为**空值**，nginx 对空值的 add_header
     //     一律不发送，行为与"没写这条"完全一致，零副作用。
-    if w.rate_per_sec.is_some() || w.conn_max.is_some() {
+    let has_429_source = w.rate_per_sec.is_some() || w.conn_max.is_some() || !w.uri_rate_rules.is_empty();
+    if has_429_source {
+        o.push_str(&format!("map $status ${t}_retry {{ default \"\"; 429 \"1\"; }}\n"));
+    }
+    // ── 按 URI 路径的细粒度限速（第一波④）──
+    // 每条规则一个独立 zone（与整站 `{t}_rl` 互不挤占额度）：zone 名带上 prefix
+    // 派生（`route_upstream_name` 同一条净化规则——站点净化名 + 前缀非字母数字
+    // → `_`），跨站点唯一——同机两个站点都配 `/api` 也不撞车。server 级对应的
+    // `location ^~` 在 render_waf_server 里生成（同一套 zone 名派生）。
+    for r in &w.uri_rate_rules {
+        let zone = uri_rate_zone_name(&t, &r.prefix);
         o.push_str(&format!(
-            "map $status ${t}_retry {{ default \"\"; 429 \"1\"; }}\n"
+            "limit_req_zone $binary_remote_addr zone={zone}:10m rate={}r/s;\n",
+            r.rate_per_sec
         ));
     }
     o.push('\n');
@@ -1191,14 +1240,64 @@ pub(super) fn render_waf_server(server_names: &[String], w: &WafSpec) -> String 
     if let Some(n) = w.conn_max {
         o.push_str(&format!("    limit_conn {t}_conn {n};\n"));
     }
-    // 429 响应附带 Retry-After: 1（与 http 级 `${t}_retry` map 配对；只在真正
-    // 有 429 来源时才生成，见 render_waf_http）。`always` 必须——没有它 nginx
+    // 429 响应附带 Retry-After: 1（与 http 级 `${t}_retry` map 配对；只要存在
+    // 任何 429 来源就生成，见 render_waf_http）。`always` 必须——没有它 nginx
     // 对 429 状态码根本不发 add_header，功能形同虚设。
-    if w.rate_per_sec.is_some() || w.conn_max.is_some() {
+    let has_429_source = w.rate_per_sec.is_some() || w.conn_max.is_some() || !w.uri_rate_rules.is_empty();
+    if has_429_source {
         o.push_str(&format!("    add_header Retry-After ${t}_retry always;\n"));
+    }
+    // ── 按 URI 路径的细粒度限速（第一波④，048）──
+    // 每条规则一个独立 zone（`limit_req_zone` 在 http 级，见 render_waf_http），
+    // 渲染成 location 级 `limit_req`——与整站 `limit_req` 互不挤占额度：
+    // 全局 50r/s + `/download` 10r/s 时，下载路径走自己的 10r/s，其余路径走全局。
+    //
+    // ⚠⚠ **必须用 `location ^~`（前缀匹配），不能用 `location ~`（正则）**：
+    // nginx 的 location 优先级是「`=` > 前缀 `^~` > 正则 > 普通前缀」，正则
+    // location 会**抢走** `^~` 本该命中的请求（正则一旦匹配就跳过前缀继续），
+    // 且正则里 `.` `/` 需要转义，多写一处少写一处都是静默漂移。前缀 `^~` 一旦
+    // 命中就永不再走正则——这是让「路径规则」与「正则 WAF/deny 规则」各走各的
+    // 唯一干净写法。
+    //
+    // zone 名按 prefix 净化派生（与 `route_upstream_name` 同一条净化规则）：
+    // 同一站点两条规则、或多站点同名 prefix，一旦 zone 名撞车 nginx 会拒绝加载
+    // 整份配置（duplicate zone）——带上站点名（`waf_token`）天然唯一。
+    if !w.uri_rate_rules.is_empty() {
+        o.push_str("    # ── 按路径限速（048：每条规则一个 zone，与整站限速互不挤占）──\n");
+    }
+    for r in &w.uri_rate_rules {
+        let zone = uri_rate_zone_name(&t, &r.prefix);
+        let burst_arg = if r.burst > 0 {
+            format!(" burst={}", r.burst)
+        } else {
+            String::new()
+        };
+        // prefix = "/"（兜底）时 `location ^~ /` 等价于 `location /`（兜底），
+        // 与站点已有的 `location / { … }` 不冲突：nginx 允许同一 server 内
+        // 多个 `location /`（最后一条生效）——但**必须**让面板渲染的那条
+        // 排在最后，否则用户自定义 location 会把它盖掉。render_nginx 的调用
+        // 顺序保证 WAF 片段在 location 之前（http 级）/ server 级在 location
+        // 之前插入，故兜底规则的 `location ^~ /` 放在 server 块尾部即可。
+        o.push_str(&format!(
+            "    location ^~ {} {{\n        limit_req zone={}{} nodelay;\n    }}\n",
+            r.prefix, zone, burst_arg
+        ));
     }
 
     o
+}
+
+/// 路径级限速 zone 名：`{waf_token}_ur_<净化后 prefix>`。
+///
+/// 净化规则与 `route_upstream_name` 一致（非字母数字 → `_`），带上站点净化名
+/// 保证跨站点唯一（同机两个站点都配 `/api` 也不撞车）。
+fn uri_rate_zone_name(t: &str, prefix: &str) -> String {
+    let mut out = String::from(t);
+    out.push_str("_ur");
+    for c in prefix.chars() {
+        if c.is_ascii_alphanumeric() { out.push(c); } else { out.push('_'); }
+    }
+    out
 }
 
 /// 敏感文件拒绝的**四条正则**（唯一事实源）。

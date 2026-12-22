@@ -239,6 +239,11 @@ pub(super) async fn render_spec_for_row(
 
     // WAF：从落库值重建（与 apply 的 build_waf 落库口径一致）
     let waf = if row.waf_enabled != 0 {
+        let uri_rate_rules: Vec<panel_os::UriRateRule> = row
+            .waf_uri_rate_rules
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
         Some(panel_os::WafSpec {
             profile: panel_os::WafProfile::parse(row.waf_profile.as_deref().unwrap_or("basic"))
                 .unwrap_or(panel_os::WafProfile::Basic),
@@ -246,6 +251,7 @@ pub(super) async fn render_spec_for_row(
             burst: row.waf_burst.map(|n| n as u32).unwrap_or(0),
             conn_max: row.waf_conn_max.and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0),
             observe: row.waf_observe != 0,
+            uri_rate_rules,
         })
     } else {
         None
@@ -607,6 +613,7 @@ pub async fn patch(
                 cur.waf_burst,
                 cur.waf_conn_max,
                 cur.waf_observe != 0,
+                cur.waf_uri_rate_rules.as_deref(),
                 &cur.routes_json,
                 cur.custom_conf.as_deref(),
                 &advanced_json_of(&cur),

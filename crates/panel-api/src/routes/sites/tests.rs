@@ -180,6 +180,7 @@
             log_error_level: "error".into(),
             remark: String::new(),
             last_applied_at: None,
+            waf_uri_rate_rules: None,
         }
     }
 
@@ -257,18 +258,18 @@
     #[test]
     fn fingerprint_is_separator_safe() {
         // 分隔符回归：没有 \u{1f} 时 ("a","bc") 与 ("ab","c") 会撞同一指纹 → 漏报
-        let a = deploy_fingerprint("a", "bc", "/r", "static", false, None, None, None, None, false, None, None, None, None, false, "[]", None, "");
-        let b = deploy_fingerprint("ab", "c", "/r", "static", false, None, None, None, None, false, None, None, None, None, false, "[]", None, "");
+        let a = deploy_fingerprint("a", "bc", "/r", "static", false, None, None, None, None, false, None, None, None, None, false, None, "[]", None, "");
+        let b = deploy_fingerprint("ab", "c", "/r", "static", false, None, None, None, None, false, None, None, None, None, false, None, "[]", None, "");
         assert_ne!(a, b, "字段边界必须由分隔符保护");
         // 自定义片段（019）参与指纹：只差它一处也必须产生不同指纹
         // ——否则改了 custom_conf「未同步」不会亮，等于坏了 017 的核心承诺。
-        let c = deploy_fingerprint("a", "bc", "/r", "static", false, None, None, None, None, false, None, None, None, None, false, "[]", Some("add_header X-A 1;"), "");
+        let c = deploy_fingerprint("a", "bc", "/r", "static", false, None, None, None, None, false, None, None, None, None, false, None, "[]", Some("add_header X-A 1;"), "");
         assert_ne!(a, c, "custom_conf 必须进入指纹");
-        let d = deploy_fingerprint("a", "bc", "/r", "static", false, None, None, None, None, false, None, None, None, None, false, "[]", Some("add_header X-A 2;"), "");
+        let d = deploy_fingerprint("a", "bc", "/r", "static", false, None, None, None, None, false, None, None, None, None, false, None, "[]", Some("add_header X-A 2;"), "");
         assert_ne!(c, d, "custom_conf 内容变化必须反映到指纹");
         // 高级配置（020）同理：www 跳转 / TLS 档位 / 伪静态都会改变渲染结果，
         // 漏进指纹 = 改了它们「未同步」不亮（与 custom_conf 同款静默分叉）。
-        let e = deploy_fingerprint("a", "bc", "/r", "static", false, None, None, None, None, false, None, None, None, None, false, "[]", None, r#"{"www":"to_www"}"#);
+        let e = deploy_fingerprint("a", "bc", "/r", "static", false, None, None, None, None, false, None, None, None, None, false, None, "[]", None, r#"{"www":"to_www"}"#);
         assert_ne!(a, e, "高级配置必须进入指纹");
     }
 
@@ -276,9 +277,9 @@
     fn fingerprint_includes_conn_limit() {
         // 连接数上限会改变渲染输出，必须进指纹：否则改了它「未同步」不亮。
         let base = deploy_fingerprint("a", "bc", "/r", "static", false, None, None, None, None,
-                                      false, None, None, None, None, false, "[]", None, "");
+                                      false, None, None, None, None, false, None, "[]", None, "");
         let with_conn = deploy_fingerprint("a", "bc", "/r", "static", false, None, None, None, None,
-                                           false, None, None, None, Some(32), false, "[]", None, "");
+                                           false, None, None, None, Some(32), false, None, "[]", None, "");
         assert_ne!(base, with_conn, "waf_conn_max 必须参与指纹");
     }
 
@@ -288,9 +289,9 @@
         // 漏进指纹的后果最坏：用户从「拦截」切到「观察」，配置其实没重发，
         // 而 UI 因为指纹一致而在报告「已同步」，等于谎报当前在拦。
         let base = deploy_fingerprint("a", "bc", "/r", "static", false, None, None, None, None,
-                                      true, Some("basic"), None, Some(0), None, false, "[]", None, "");
+                                      true, Some("basic"), None, Some(0), None, false, None, "[]", None, "");
         let observe = deploy_fingerprint("a", "bc", "/r", "static", false, None, None, None, None,
-                                          true, Some("basic"), None, Some(0), None, true, "[]", None, "");
+                                          true, Some("basic"), None, Some(0), None, true, None, "[]", None, "");
         assert_ne!(base, observe, "waf_observe 必须参与指纹");
     }
 
@@ -305,6 +306,7 @@
             burst: 0,
             conn_max: None,
             observe: true,
+            uri_rate_rules: Vec::new(),
         };
         let req = WafReq {
             enabled: true,
@@ -313,6 +315,7 @@
             burst: None,
             conn_max: None,
             observe: None,      // 没提
+            uri_rate_rules: None,
         };
         let out = build_waf(Some(&req), Some(&cur)).unwrap().unwrap();
         assert!(out.observe, "省略 observe 必须沿用当前值，不能默认关掉");
@@ -330,6 +333,7 @@
             burst: None,
             conn_max: None,
             observe: None,
+            uri_rate_rules: None,
         };
         let fresh = build_waf(Some(&req_new), None).unwrap().unwrap();
         assert!(!fresh.observe, "无历史值时默认应为拦截模式");
@@ -345,6 +349,7 @@
             burst: 20,
             conn_max: Some(8),
             observe: true,
+            uri_rate_rules: Vec::new(),
         };
         let req = WafReq {
             enabled: false,
@@ -353,6 +358,7 @@
             burst: None,
             conn_max: None,
             observe: None,
+            uri_rate_rules: None,
         };
         assert!(build_waf(Some(&req), Some(&cur)).unwrap().is_none());
     }

@@ -18,6 +18,7 @@ fn waf_json(w: Option<&panel_os::WafSpec>) -> serde_json::Value {
             "burst": w.burst,
             "conn_max": w.conn_max,
             "observe": w.observe,
+            "uri_rate_rules": w.uri_rate_rules,
         }),
     }
 }
@@ -116,6 +117,9 @@ pub async fn dry_run(
         }
         if waf_after.as_ref().map(|w| w.observe).unwrap_or(false) {
             warnings.push("Caddy 不支持观察模式（会变成直接拦截）：真实下发时该项会被拒绝（请关闭 observe）".into());
+        }
+        if waf_after.as_ref().map(|w| !w.uri_rate_rules.is_empty()).unwrap_or(false) {
+            warnings.push("Caddy 不支持按路径限速：真实下发时该项会被拒绝（请清空 uri_rate_rules）".into());
         }
     }
     if cur.is_none() {

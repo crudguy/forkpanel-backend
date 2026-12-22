@@ -1,0 +1,13 @@
+-- 048：站点 WAF 按 URI 路径的细粒度限速规则（第一波④）。
+--
+-- 背景：整站 `rate_per_sec` 只有一个全局速率——对 `/api` 想放 500r/s、
+-- 对 `/download` 想压到 10r/s 这类「按路径区分」的诉求无处安放。本迁移加
+-- 一列存 JSON 数组（`UriRateRule[]`：{ prefix, rate_per_sec, burst }），
+-- 渲染成 nginx location 级 `limit_req`（每条规则一个 zone，互不挤占额度）。
+--
+-- 语义：NULL / `[]` = 未配置。前缀匹配（`location ^~`）：`/api` 覆盖
+-- `/api` 与 `/api/…` 全部子路径。与整站限速正交（后者管全局，本列管局部）。
+--
+-- 新增前向迁移而非改既有文件：历史迁移有校验和核对，改动已应用迁移会
+-- 触发漂移告警且对存量库不生效。存量/全新库执行 048 后 schema 一致。
+ALTER TABLE sites ADD COLUMN waf_uri_rate_rules TEXT;

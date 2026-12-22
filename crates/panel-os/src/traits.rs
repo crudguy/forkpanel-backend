@@ -1471,6 +1471,28 @@ pub struct WafSpec {
     /// ⚠ 观察模式**不改变 IP ACL / 限速 / 敏感文件拒绝**——那三条是明确的授权
     /// 或资源边界，不存在"先观察"的余地（放行等于把 `.env` 敞开）。
     pub observe: bool,
+    /// 按 URI 路径的细粒度限速规则（第一波④，048 迁移）：空 `Vec` = 未配置。
+    /// 渲染成 location 级 `limit_req`，与整站限速互不挤占 zone。
+    pub uri_rate_rules: Vec<UriRateRule>,
+}
+
+/// 单条 URI 路径限速规则（第一波④，048）。
+///
+/// - `prefix`：以 `/` 开头、尾斜杠已去（`/` 兜底除外），只允许 URL 路径安全字符
+///   （字母数字 / `-` `_` `.` `~` 与 `/`）——该值**直接进 nginx 配置文本**，
+///   带 `;` `{}` 空白就是配置注入（与 `validate_routes` 同一条防线）；
+/// - `rate_per_sec`：1 ~ 1000（与整站限速同一上限常量）；
+/// - `burst`：0 ~ 10000（同上限常量），0 = 无突发桶。
+///
+/// **前缀匹配**语义（`location ^~`）：`/api` 覆盖 `/api` 与 `/api/…` 全部子路径。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UriRateRule {
+    /// URL 前缀，必须以 `/` 开头；`/` 兜底最多一条
+    pub prefix: String,
+    /// 该前缀下的每 IP 每秒请求数上限
+    pub rate_per_sec: u32,
+    /// 突发桶容量（0 = 无）
+    pub burst: u32,
 }
 
 /// 站点类型。

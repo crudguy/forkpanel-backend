@@ -82,6 +82,8 @@ pub(super) struct RawSite {
     /// 上次成功下发（deploy + reload）的 unix 秒（023）；NULL = 从未下发。
     /// 停用（撤下配置）不更新——「撤下」不是「下发」。
     pub(super) last_applied_at: Option<i64>,
+    /// 按 URI 路径的细粒度限速规则（048）：JSON 数组 `[{"prefix":"/api","rate_per_sec":5,"burst":10}]`；NULL = 无
+    pub(super) waf_uri_rate_rules: Option<String>,
 }
 
 impl RawSite {
@@ -90,6 +92,11 @@ impl RawSite {
         if self.waf_enabled == 0 {
             return None;
         }
+        let uri_rate_rules: Vec<panel_os::UriRateRule> = self
+            .waf_uri_rate_rules
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
         Some(panel_os::WafSpec {
             profile: self
                 .waf_profile
@@ -102,6 +109,7 @@ impl RawSite {
             burst: self.waf_burst.and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
             conn_max: self.waf_conn_max.and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0),
             observe: self.waf_observe != 0,
+            uri_rate_rules,
         })
     }
 }
@@ -422,6 +430,8 @@ pub(super) fn deploy_fingerprint(
     // 观察模式（P1-6a）：直接改变渲染出的 server 块（有无 `return 403`），
     // 漏进指纹 = 切了观察模式后「未同步」不亮、旧拦截配置被当成"已是最新"。
     waf_observe: bool,
+    // 按 URI 路径的细粒度限速（048）：JSON 数组字符串，影响 render_waf_server 输出。
+    waf_uri_rate_rules: Option<&str>,
     routes_json: &str,
     custom_conf: Option<&str>,
     // 高级配置（020）打包成的 JSON：9 个字段合成一段，避免参数表继续膨胀；
@@ -445,6 +455,8 @@ pub(super) fn deploy_fingerprint(
     push(&mut s, &waf_burst.map(|c| c.to_string()).unwrap_or_default());
     push(&mut s, &waf_conn_max.map(|c| c.to_string()).unwrap_or_default());
     push(&mut s, if waf_observe { "1" } else { "0" });
+    // 路径级限速（048）：JSON 数组，改动会触发「未同步」
+    push(&mut s, waf_uri_rate_rules.unwrap_or(""));
     push(&mut s, routes_json);
     // 自定义片段（019）参与渲染 → 必须进指纹：否则改了它「未同步」不会亮。
     push(&mut s, custom_conf.unwrap_or(""));
@@ -604,6 +616,7 @@ pub(super) fn fingerprint_of(r: &RawSite) -> String {
         r.waf_burst,
         r.waf_conn_max,
         r.waf_observe != 0,
+        r.waf_uri_rate_rules.as_deref(),
         &r.routes_json,
         r.custom_conf.as_deref(),
         &advanced_json_of(r),
@@ -688,7 +701,7 @@ pub(super) const SITE_SELECT: &str = "s.id, s.name, s.domains, s.root, s.kind, s
        s.ip_allow, s.ip_deny, s.auth_basic, s.auth_user, s.lb_policy,
        s.proxy_connect_timeout, s.proxy_send_timeout, s.proxy_read_timeout,
        s.log_access, s.log_error, s.log_error_level, s.remark, s.last_applied_at,
-       s.waf_conn_max, s.waf_observe";
+       s.waf_conn_max, s.waf_observe, s.waf_uri_rate_rules";
 // ⚠ 列序与下方 `r.get(N)` 一一对应。加列**一律追加到末尾**（routes_json = 18、
 //   manual_conf = 19、conf_snapshot = 20、custom_conf = 21、www_redirect = 22 …
 //   rewrite_custom = 29、last_ver_hash = 30、ip_allow = 31 … log_error_level = 42、
@@ -764,6 +777,7 @@ pub(super) async fn fetch_all(state: &Shared) -> Result<Vec<RawSite>> {
                     last_applied_at: r.get(44)?,
                     waf_conn_max: r.get(45)?,
                     waf_observe: r.get(46)?,
+                    waf_uri_rate_rules: r.get(47)?,
                     })
                 })
                 .map_err(db_err)?;
@@ -832,6 +846,7 @@ pub(super) async fn fetch_one(state: &Shared, id: i64) -> Result<Option<RawSite>
                     last_applied_at: r.get(44)?,
                     waf_conn_max: r.get(45)?,
                     waf_observe: r.get(46)?,
+                    waf_uri_rate_rules: r.get(47)?,
                 })
             })
             .map_err(db_err)?;
@@ -897,6 +912,7 @@ pub(super) async fn fetch_one_by_name(state: &Shared, name: &str) -> Result<Opti
                     last_applied_at: r.get(44)?,
                     waf_conn_max: r.get(45)?,
                     waf_observe: r.get(46)?,
+                    waf_uri_rate_rules: r.get(47)?,
                 })
             })
             .map_err(db_err)?;

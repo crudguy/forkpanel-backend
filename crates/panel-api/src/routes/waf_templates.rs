@@ -132,6 +132,7 @@ fn normalize(req: &TplReq) -> Result<Norm, ApiError> {
             // （先看日志再决定拦不拦），跟着模板走会把某次的调试状态复制到
             // 之后所有套用该模板的站点，故此处恒 false。
             observe: Some(false),
+            uri_rate_rules: None,
         }),
         None,
     )?

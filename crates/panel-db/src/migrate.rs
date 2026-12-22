@@ -90,10 +90,13 @@ const MIGRATIONS: &[(u32, &str)] = &[
     // actor+action+ts 与 actor+ts 查询的临时 B-TREE 排序。LIKE '%kw%' 前置通配
     // 无法用 B-TREE 索引，仍需全索引扫描，另案 FTS5 处理。
     (47, include_str!("../../../migrations/047_audit_composite_index.sql")),
+    // 048：站点 WAF 按 URI 路径的细粒度限速规则（第一波④）——JSON 数组列，
+    // 渲染成 nginx location 级 limit_req（每条规则一个独立 zone）
+    (48, include_str!("../../../migrations/048_site_waf_uri_rate_rules.sql")),
 ];
 
 /// 当前 schema 版本
-pub const LATEST: u32 = 47;
+pub const LATEST: u32 = 48;
 
 pub fn apply(conn: &mut Connection) -> Result<u32> {
     conn.execute_batch(
