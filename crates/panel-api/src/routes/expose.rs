@@ -264,7 +264,12 @@ pub async fn apply(
                 args.push(k.clone());
             }
         }
-        TlsChoice::Acme => unreachable!("acme 分支已在上方返回"),
+        TlsChoice::Acme => {
+            // 第 204 行 `if choice == TlsChoice::Acme { ... return }` 已在此前返回，
+            // 本分支在正常控制流下不可达。用空块代替 `unreachable!`：万一控制流
+            // 漂移（上游早返回被改）也只会生成缺 TLS 参数的命令，由 `certbot`
+            // 自身报错兜底，不致 panic=abort。
+        }
     }
     if req.no_firewall {
         args.push("--no-firewall".into());

@@ -111,7 +111,10 @@ pub async fn put(
     crate::auth::require(&s, perm::SETTINGS_MANAGE)?;
 
     let cards = parse_layout(&body).map_err(|e| ApiError::bad_request("cards", e))?;
-    let value = serde_json::to_string(&json!({ "cards": &cards })).expect("layout serialize");
+    // `serde_json::to_string` 对 `&str`/已序列化结构体恒成功，但用 `?` 把「序列化失败」
+    // 统一走 500 而非 panic（release 下 panic=abort）。
+    let value = serde_json::to_string(&json!({ "cards": &cards }))
+        .map_err(|e| ApiError::new(10999, axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let key = K_DASHBOARD_CARDS.to_string();
     state

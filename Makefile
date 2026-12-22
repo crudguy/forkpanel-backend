@@ -85,6 +85,10 @@ guards:
 	# release panic 策略必须与 CatchPanicLayer 兼容：panic="abort" 下兜底层整体失效，
 	# 而 panic_guard 的单测跑在 dev(unwind) 下恒绿 ⇒ 只能源码级守卫钉住（本轮 P0）。
 	bash ci/check-release-panic.sh
+	# 上一条只钉「策略」；这条钉「不产生」：routes/ 生产段禁止 .expect(/panic!/
+	# unreachable!/.unwrap()——panic=abort 下任何一处都会把 500 升级成进程退出。
+	# 测试段（内嵌 mod tests 与 *_tests.rs 整文件）豁免，判据与 check_lock_unwrap 同款。
+	python3 ci/check-routes-panic.py
 	# 首启注册窗口：注册凭一次性码（30 分钟、用后即焚），取码端点仅回环可取，
 	# nginx 只精确 deny /api/v1/auth/bootstrap-token（不能连带封注册端点）。
 	# 未初始化也可开放公网；安装默认 --public 并显示码。

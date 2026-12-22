@@ -272,13 +272,18 @@ fn merge_remote(
         return Err(ApiError::bad_request("remote_url", "启用远端存储必须填写地址"));
     };
 
-    // ⑤ 自检**拼好的对象 URL**（与执行路径同一份逻辑）：
-    //    避免"保存得进去、跑起来才失败"这种最难排查的不一致。
-    RemoteTarget {
-        kind: RemoteKind::parse(&kind).expect("上面已校验"),
-        url: url_v,
-        bucket: bucket.clone(),
-        prefix: prefix.clone(),
+        // ⑤ 自检**拼好的对象 URL**（与执行路径同一份逻辑）：
+        //    避免"保存得进去、跑起来才失败"这种最难排查的不一致。
+        //    kind 在上方已校验合法，此处再 parse 一次失败只可能是「校验后又被改」，
+        //    用 `ok_or` 把它变成 400 而非 panic。
+        let kind_enum = RemoteKind::parse(&kind).ok_or_else(|| {
+            ApiError::bad_request("kind", format!("unknown remote kind: {kind}"))
+        })?;
+        RemoteTarget {
+            kind: kind_enum,
+            url: url_v,
+            bucket: bucket.clone(),
+            prefix: prefix.clone(),
         region: region.clone(),
         user: user.clone(),
         // 这里只为过 URL / bucket 校验，凭据内容不参与
@@ -2198,7 +2203,10 @@ pub async fn test_remote(
         None => decrypt_secret(&state, cols.secret_enc.as_ref())?,
     };
     let target = RemoteTarget {
-        kind: RemoteKind::parse(&kind_s).expect("merge_remote 已校验 kind"),
+        // kind 在上方已校验合法（`RemoteKind::parse(kind_s).is_none()` 会先 reject）；
+        // 再 parse 一次失败只可能是「校验后又被改」，用 ok_or 变成 400 而非 panic。
+        kind: RemoteKind::parse(&kind_s)
+            .ok_or_else(|| ApiError::bad_request("kind", format!("unknown remote kind: {kind_s}")))?,
         url: cols.url.clone().unwrap_or_default(),
         bucket: cols.bucket.clone(),
         prefix: cols.prefix.clone(),

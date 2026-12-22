@@ -140,7 +140,8 @@ pub async fn put(
     crate::auth::require(&s, perm::SETTINGS_MANAGE)?;
 
     let checks = parse_checks(&body).map_err(|e| ApiError::bad_request("checks", e))?;
-    let value = serde_json::to_string(&json!({ "checks": &checks })).expect("readiness serialize");
+    let value = serde_json::to_string(&json!({ "checks": &checks }))
+        .map_err(|e| ApiError::new(10999, axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let key = K_READINESS.to_string();
     state

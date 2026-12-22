@@ -355,7 +355,8 @@ pub async fn patch_prefs(
     let new_ignores = match req.todo_ignores {
         Some(list) => {
             validate_ignores(&list, now).map_err(|e| ApiError::bad_request("todo_ignores", e))?;
-            Some(serde_json::to_string(&list).expect("todo_ignores serialize"))
+            Some(serde_json::to_string(&list)
+                .map_err(|e| ApiError::new(10999, axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?)
         }
         None => None,
     };

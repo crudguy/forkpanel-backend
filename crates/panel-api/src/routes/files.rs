@@ -841,13 +841,20 @@ pub async fn action(
                 // 软删除：批量操作里最容易被误触的一个，故默认走回收站
                 "trash" => { trash_one(&state, &p).await?; }
                 "chmod" => {
-                    let m = mode.expect("预解析已保证");
+                    // 第 817 行预解析：`op == "chmod"` 时 `mode` 必为 Some（否则已 400）。
+                    // 用 `ok_or` 把「漂移」变成逐项 Io 错误而非 panic。
+                    let m = mode.ok_or_else(|| {
+                        PanelError::Io("chmod 操作缺少预解析的 mode（上游校验被绕过）".into())
+                    })?;
                     state.os.storage().set_permissions(
                         &p, panel_os::PermissionOp::Posix { mode: m, owner: None, group: None },
                     ).await?;
                 }
                 op => {
-                    let dest = dest_dir.as_ref().expect("预解析已保证");
+                    // 第 803 行预解析：`op == "move"|"copy"` 时 `dest_dir` 必为 Some。
+                    let dest = dest_dir.as_ref().ok_or_else(|| {
+                        PanelError::Io("move/copy 操作缺少预解析的 dest（上游校验被绕过）".into())
+                    })?;
                     let name = raw.trim_end_matches('/').rsplit('/').next().unwrap_or(raw);
                     // 目标路径字符串重走 resolve（统一沙箱入口），不手工拼 SafePath
                     let base = dest.as_path().display().to_string();

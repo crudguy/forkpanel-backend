@@ -372,12 +372,19 @@ pub async fn patch(
     for (k, v) in ops {
         let json = match (k, v) {
             (K_LLM_API_KEY, Some(plain)) => {
-                let master = master.as_ref().expect("needs_key 已判定");
+                // `needs_key` 已判定 api_key 操作必须带密钥；缺失说明上游校验被绕过，
+                // 用 ok_or 变成 500 而非 panic。
+                let master = master.as_ref().ok_or_else(|| {
+                    ApiError::new(10999, axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "api_key 操作需要主密钥，但 needs_key 未判定")
+                })?;
                 let blob = master.encrypt(plain.as_bytes()).map_err(ApiError::from)?;
                 let hex: String = blob.iter().map(|b| format!("{b:02x}")).collect();
-                Some(serde_json::to_string(&format!("enc:{hex}")).expect("string json"))
+                Some(serde_json::to_string(&format!("enc:{hex}"))
+                    .map_err(|e| ApiError::new(10999, axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?)
             }
-            (_, Some(s)) => Some(serde_json::to_string(&s).expect("string json")),
+            (_, Some(s)) => Some(serde_json::to_string(&s)
+                .map_err(|e| ApiError::new(10999, axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?),
             (_, None) => None, // 清除
         };
         rows.push((k.to_string(), json));

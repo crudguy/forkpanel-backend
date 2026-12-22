@@ -8,7 +8,7 @@ use crate::{
 };
 use axum::{
     extract::{ConnectInfo, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -356,11 +356,20 @@ pub async fn login(
     // 就能把明文部署的会话 Cookie 套成 Secure，用户全站登不进去。
     let secure = crate::middleware::effective_https(&headers, Some(peer), state.tls_active());
     let sf = if secure { "; Secure" } else { "" };
-    h.append(header::SET_COOKIE,
-             format!("panel_sid={sid}; HttpOnly{sf}; SameSite=Strict; Path=/").parse().unwrap());
+    // 构造 SET_COOKIE 头：cookie 串是 `panel_sid=<sid>; ...` 的固定模板，`sid`/`csrf`
+    // 由服务端生成（hex/base64url，无引号/分号/换行），`.parse()` 失败只会来自模板拼错，
+    // 故用 `try_into()` 把「拼坏」变成 500 而非 panic——panic 在 release 下是 abort。
+    let sid_cookie = format!("panel_sid={sid}; HttpOnly{sf}; SameSite=Strict; Path=/");
+    let csrf_cookie = format!("panel_csrf={csrf}{sf}; SameSite=Strict; Path=/");
+    let sid_header: HeaderValue = sid_cookie.parse().map_err(|_| ApiError::new(
+        10999, StatusCode::INTERNAL_SERVER_ERROR,
+        "login: SET_COOKIE(sid) 头构造失败（sid 含非法字符，模板拼错）"))?;
+    let csrf_header: HeaderValue = csrf_cookie.parse().map_err(|_| ApiError::new(
+        10999, StatusCode::INTERNAL_SERVER_ERROR,
+        "login: SET_COOKIE(csrf) 头构造失败（csrf 含非法字符，模板拼错）"))?;
+    h.append(header::SET_COOKIE, sid_header);
     // CSRF token 必须**可读**（前端要放进请求头），故不加 HttpOnly
-    h.append(header::SET_COOKIE,
-             format!("panel_csrf={csrf}{sf}; SameSite=Strict; Path=/").parse().unwrap());
+    h.append(header::SET_COOKIE, csrf_header);
     Ok((h, StatusCode::NO_CONTENT))
 }
 
@@ -369,7 +378,7 @@ pub async fn logout(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Auth(s): Auth,
-) -> (HeaderMap, StatusCode) {
+) -> ApiResult<(HeaderMap, StatusCode)> {
     if let Some(sid) = crate::middleware::extract_cookie(&headers, "panel_sid") {
         state.sessions.remove(&sid);
     }
@@ -382,19 +391,19 @@ pub async fn logout(
     let secure = crate::middleware::effective_https(&headers, Some(peer), state.tls_active());
     let sf = if secure { "; Secure" } else { "" };
     let mut h = HeaderMap::new();
-    h.append(
-        header::SET_COOKIE,
-        format!("panel_sid=; Max-Age=0; HttpOnly{sf}; SameSite=Strict; Path=/")
-            .parse()
-            .unwrap(),
-    );
-    h.append(
-        header::SET_COOKIE,
-        format!("panel_csrf=; Max-Age=0{sf}; SameSite=Strict; Path=/")
-            .parse()
-            .unwrap(),
-    );
-    (h, StatusCode::NO_CONTENT)
+    // 同 login：cookie 串为固定模板（`sid` 已由服务端生成、无非法字符），parse 失败
+    // 只会来自模板拼错，用 `map_err` 把「拼坏」变成 500 而非 panic。
+    let sid_cookie = format!("panel_sid=; Max-Age=0; HttpOnly{sf}; SameSite=Strict; Path=/");
+    let csrf_cookie = format!("panel_csrf=; Max-Age=0{sf}; SameSite=Strict; Path=/");
+    let sid_header: HeaderValue = sid_cookie.parse().map_err(|_| ApiError::new(
+        10999, StatusCode::INTERNAL_SERVER_ERROR,
+        "logout: SET_COOKIE(sid) 头构造失败（模板拼错）"))?;
+    let csrf_header: HeaderValue = csrf_cookie.parse().map_err(|_| ApiError::new(
+        10999, StatusCode::INTERNAL_SERVER_ERROR,
+        "logout: SET_COOKIE(csrf) 头构造失败（模板拼错）"))?;
+    h.append(header::SET_COOKIE, sid_header);
+    h.append(header::SET_COOKIE, csrf_header);
+    Ok((h, StatusCode::NO_CONTENT))
 }
 
 pub async fn me(State(state): State<Shared>, Auth(s): Auth) -> Json<serde_json::Value> {

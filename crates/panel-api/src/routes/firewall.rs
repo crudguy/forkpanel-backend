@@ -172,7 +172,10 @@ pub fn parse_ports(s: &str) -> Option<panel_os::PortSpec> {
         }
     }
     if parts.is_empty() { None }
-    else if parts.len() == 1 { Some(parts.pop().unwrap()) }
+    else if parts.len() == 1 {
+        // `len() == 1` 保证取单值必有；`into_iter().next()` 比 `pop().unwrap()` 更直白
+        parts.into_iter().next()
+    }
     else { Some(panel_os::PortSpec::List(parts)) }
 }
 
@@ -739,9 +742,10 @@ pub async fn delete_rule(
         Some(panel_os::Action::Allow)
     );
     let mut panel_managed_allow = false;
-    if deleted_allow {
+    if let (true, Some(target_rule)) = (deleted_allow, target.as_ref()) {
+        // `deleted_allow == true` 已保证 target 是 Some 且 action 为 Allow，此处
+        // 用元组解构把「checked above」变成编译器可见的不变量。
         let (_, effective) = ssh_port_view(&state).await;
-        let target_rule = target.as_ref().expect("checked above");
         if rule_locks_out_ssh(target_rule, effective) {
             return Err(ApiError::bad_request(
                 "id",
