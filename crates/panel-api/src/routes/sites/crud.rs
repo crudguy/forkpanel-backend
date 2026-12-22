@@ -134,6 +134,7 @@ pub async fn create(
                     waf_burst: None,
                     waf_conn_max: None,
                     waf_observe: false,
+                    waf_uri_rate_rules: Vec::new(),
                     upstreams: None,
                     fpm: None,
                     spa: false,

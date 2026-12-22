@@ -140,6 +140,8 @@ pub struct SiteOut {
     pub waf_conn_max: Option<i64>,
     /// WAF 观察模式：true = 命中只记日志、不拦截
     pub waf_observe: bool,
+    /// 按 URI 路径的细粒度限速规则（048）；空数组 = 未配置
+    pub waf_uri_rate_rules: Vec<panel_os::UriRateRule>,
     /// 反代后端列表（kind=proxy 时存在）
     pub upstreams: Option<Vec<String>>,
     /// php-fpm 目标（kind=php 时存在）
@@ -648,6 +650,9 @@ pub(super) fn to_out(r: &RawSite) -> SiteOut {
         waf_burst: r.waf_burst,
         waf_conn_max: r.waf_conn_max,
         waf_observe: r.waf_observe != 0,
+        waf_uri_rate_rules: r.waf_uri_rate_rules.as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default(),
         upstreams: r.upstreams_json.as_deref().and_then(|s| serde_json::from_str(s).ok()),
         fpm: r.fpm.clone(),
         spa: r.spa != 0,
