@@ -85,3 +85,5 @@ mod kind_tests;
 mod tests;
 #[cfg(test)]
 mod last_applied_tests;
+#[cfg(test)]
+mod crud_tests;

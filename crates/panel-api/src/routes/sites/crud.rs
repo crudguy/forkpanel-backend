@@ -686,16 +686,7 @@ pub async fn delete(
         .await?;
 
     if let Some(ref c) = conf_path {
-        if !c.is_empty()
-            && state
-                .capabilities
-                .get(cap_keys::WEBSERVER_MANAGE)
-                .map(|x| x.supported)
-                .unwrap_or(false)
-        {
-            let p = std::path::PathBuf::from(c);
-            state.os.webserver().remove(&p).await.map_err(ApiError::from)?;
-        }
+        remove_conf_before_delete(&state, c).await.map_err(ApiError::from)?;
     }
 
     state
@@ -710,6 +701,46 @@ pub async fn delete(
 
     audit(&state, &s, "site.delete", &id.to_string(), "ok").await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// 删站前摘除其 Web 配置：**文件必须真的消失，才允许删库行**。
+///
+/// 三条路径都有意为之：
+/// - `webserver.manage` 可用：走 provider `remove`（删文件 + reload）。若它报错但
+///   **文件已不存在**（删完后 reload 失败，典型是「软件」页刚卸载 nginx / 停服，
+///   能力位还是启动期快照），视为配置已摘除、放行删库行，只记警告——否则该站点
+///   每次重试都卡在 reload，永远删不掉。
+/// - 能力位为 `no`（卸载 nginx 后重启过面板）：provider 会以 Unsupported 拒绝；
+///   直接删文件、无需 reload（没有进程在读它）。**漏掉这条就是「孤儿配置」**：
+///   只删 DB 行、`conf.d` 留下 `panel-*.conf`，日后重装 nginx 时主配置
+///   `include /etc/nginx/conf.d/*.conf;` 会把已删站点重新加载对外服务，面板里
+///   却查无此站、也没有入口再删它。
+/// - 文件删除失败（文件仍在）：上抛并中止删库行，避免「库里没了、配置还在」。
+async fn remove_conf_before_delete(state: &Shared, conf_path: &str) -> Result<()> {
+    let c = conf_path.trim();
+    if c.is_empty() {
+        return Ok(());
+    }
+    let p = std::path::PathBuf::from(c);
+    let web_ok = state
+        .capabilities
+        .get(cap_keys::WEBSERVER_MANAGE)
+        .map(|x| x.supported)
+        .unwrap_or(false);
+    if web_ok {
+        if let Err(e) = state.os.webserver().remove(&p).await {
+            if p.exists() {
+                return Err(e);
+            }
+            eprintln!("[warn] site.delete: 配置已移除但 reload 失败（视为已摘除）: {e}");
+        }
+        return Ok(());
+    }
+    match std::fs::remove_file(&p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(PanelError::Io(format!("remove {}: {e}", p.display()))),
+    }
 }
 
 
