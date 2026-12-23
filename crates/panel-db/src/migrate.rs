@@ -99,10 +99,13 @@ const MIGRATIONS: &[(u32, &str)] = &[
     // 050：方法白名单下放基础档（第一波⑦）——JSON 数组存允许方法，
     // NULL = 按档位默认（严格档 7 方法 / 基础档不限制）
     (50, include_str!("../../../migrations/050_site_waf_method_allow.sql")),
+    // 051：WAF 策略模板承载完整粒度——路径限速 / 空闲超时 / 方法白名单，
+    // 与 sites 对应列同语义，套用模板不再漏掉这些细项
+    (51, include_str!("../../../migrations/051_waf_template_full_detail.sql")),
 ];
 
 /// 当前 schema 版本
-pub const LATEST: u32 = 50;
+pub const LATEST: u32 = 51;
 
 pub fn apply(conn: &mut Connection) -> Result<u32> {
     conn.execute_batch(

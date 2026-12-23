@@ -650,6 +650,9 @@ components:
         conn_max:   { type: integer, description: 每 IP 并发连接数上限；0 / 缺省 = 不限（与限速正交） }
         ip_allow:   { type: array, items: { type: string }, description: IP 白名单（IPv4 或 IPv4/前缀）；非空即白名单模式（只放行名单内，其余拒绝），此时 ip_deny 被忽略 }
         ip_deny:    { type: array, items: { type: string }, description: IP 黑名单（IPv4 或 IPv4/前缀）；ip_allow 非空时被忽略 }
+        uri_rate_rules: { type: array, items: { $ref: '#/components/schemas/UriRateRule' }, description: 按 URI 路径的细粒度限速规则（051）；空数组 = 未配置。套用模板时整份下发给站点 }
+        conn_idle_timeout: { type: integer, description: 空闲连接超时秒数（051）；0 = 不覆盖（沿用 nginx 默认 75s），1~300 = 站点级 keepalive_timeout }
+        method_allow: { type: array, items: { type: string, enum: [GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS] }, description: 方法白名单（051）；空数组 = 按档位默认（严格档 7 方法 / 基础档不限制）；非空 = 仅放行列表内方法，其余 405 }
         created_at: { type: integer, description: 创建时间（unix 秒） }
         updated_at: { type: integer, description: 更新时间（unix 秒） }
 
@@ -2329,7 +2332,7 @@ paths:
       tags: [sites]
       summary: 新建 WAF 策略模板（026，写需 site.manage；重名 409、超量 400）
       security: [cookieAuth, csrfHeader]
-      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [name], properties: { name: { type: string, description: 模板名（唯一，trim 后非空，≤64 字） }, profile: { type: string, enum: [basic, strict], description: 防护档位，缺省 basic }, rate_per_sec: { type: integer, description: CC 限速；0 = 不限速 }, burst: { type: integer, description: 突发桶；0 = 由 rate×2 计算 }, ip_allow: { type: string, description: IP 白名单，逗号或空格分隔 }, ip_deny: { type: string, description: IP 黑名单，逗号或空格分隔 } } } } } }
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [name], properties: { name: { type: string, description: 模板名（唯一，trim 后非空，≤64 字） }, profile: { type: string, enum: [basic, strict], description: 防护档位，缺省 basic }, rate_per_sec: { type: integer, description: CC 限速；0 = 不限速 }, burst: { type: integer, description: 突发桶；0 = 由 rate×2 计算 }, conn_max: { type: integer, description: 每 IP 并发连接数上限；0 = 不限 }, uri_rate_rules: { type: array, items: { $ref: '#/components/schemas/UriRateRule' }, description: 按 URI 路径的细粒度限速规则；空数组 = 未配置 }, conn_idle_timeout: { type: integer, description: 空闲连接超时秒数；0 = 不覆盖 }, method_allow: { type: array, items: { type: string, enum: [GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS] }, description: 方法白名单；空数组 = 按档位默认 }, ip_allow: { type: string, description: IP 白名单，逗号或空格分隔 }, ip_deny: { type: string, description: IP 黑名单，逗号或空格分隔 } } } } } }
       responses: { '200': { description: ok }, '400': { description: 校验失败（空名/超长/未知档位/数值越界/burst 无限速/非法 IP） }, '409': { description: 模板名已存在或数量达上限 } }
   /api/v1/waf/templates/{id}:
     get:
@@ -2342,7 +2345,7 @@ paths:
       tags: [sites]
       summary: 更新 WAF 策略模板（026，写需 site.manage；可改名，重名 409）
       security: [cookieAuth, csrfHeader]
-      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [name], properties: { name: { type: string }, profile: { type: string, enum: [basic, strict] }, rate_per_sec: { type: integer }, burst: { type: integer }, ip_allow: { type: string }, ip_deny: { type: string } } } } } }
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [name], properties: { name: { type: string }, profile: { type: string, enum: [basic, strict] }, rate_per_sec: { type: integer }, burst: { type: integer }, conn_max: { type: integer }, uri_rate_rules: { type: array, items: { $ref: '#/components/schemas/UriRateRule' } }, conn_idle_timeout: { type: integer }, method_allow: { type: array, items: { type: string, enum: [GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS] } }, ip_allow: { type: string }, ip_deny: { type: string } } } } } }
       responses: { '200': { description: ok }, '400': { description: 校验失败 }, '404': { description: 模板不存在 }, '409': { description: 模板名已存在 } }
     delete:
       operationId: delete_waf_templates_id

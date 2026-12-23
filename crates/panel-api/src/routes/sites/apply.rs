@@ -145,8 +145,9 @@ pub struct WafReq {
     pub method_allow: Option<Vec<String>>,
 }
 
-/// 单条 URI 路径限速规则的请求体（第一波④）。
-#[derive(Debug, Deserialize)]
+/// 单条 URI 路径限速规则的请求体（第一波④）。`Clone` 供策略模板复用同一形状做
+/// 「模板 → WAF 配置」的归一（避免模板另定义一份规则结构后校验漂移）。
+#[derive(Debug, Clone, Deserialize)]
 pub struct UriRateRuleReq {
     /// 前缀须以 `/` 开头（`/` 兜底最多一条）；只允许字母数字与 `/ - _ . ~`
     pub prefix: String,
