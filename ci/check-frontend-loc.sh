@@ -40,7 +40,7 @@ if [ -z "$FE_SRC" ]; then
   exit 1
 fi
 
-# 当前实际最大值：.vue 1125（SiteFormDialog.vue）、.ts 493（api/endpoints.ts，types.ts 已豁免）
+# 当前实际最大值：.vue 1118（SiteFormDialog.vue / WafView.vue）、.ts 493（api/endpoints.ts，types.ts 已豁免）
 # 已完成：ExposeWizardView.behavior.test.ts 按 describe 拆成 behavior(281) + guards(167)，
 #         共享夹具 exposeWizardFixture.ts(104)；此前 495 行贴 TS_MAX=500 红线。
 #         ⚠ endpoints.ts 被后端 ci/check-api-method.py 硬编码单文件解析（MIN_ENDPOINTS=50），
@@ -53,8 +53,9 @@ fi
 #        SettingsView 960 → 628（useLlmSettings / useMaintenance / useRoles / useAlertRules）、
 #        SecurityView 851 → 676（useSshPort / useSshLogins / useMfa）、
 #        ServiceDetailView 703 → 547（useServiceLogs / useServiceConfig）。
-# 当前最大值仍是 SiteFormDialog.vue 1125，故 VUE_MAX 收到 1130（最大值 + 5 余量）。
-VUE_MAX=1130
+# 2026-12-23 再收紧：WafView 抽 useDraftLeaveGuard / useWafUriRules（1155 → 1118）、
+# SiteFormDialog 抽 useSiteSectionNav（1142 → 1118）。当前最大值 1118，VUE_MAX 收到 1123。
+VUE_MAX=1123
 TS_MAX=500
 
 # 豁免：契约生成物，行数随 openapi.yaml 增长，不代表手写复杂度。
