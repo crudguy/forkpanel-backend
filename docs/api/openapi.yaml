@@ -796,7 +796,7 @@ components:
         conf_stale:      { type: boolean, description: "**未同步**（仅 manual_conf=true 且站点启用时有意义）：表单的部署相关字段与「配置文件最后一次落盘时的指纹」不一致——即面板里看到的规格 ≠ 线上文件（表单改过、文件没跟上）。由「重新生成配置」（conf/restore 或 apply 带 regen_conf）清零" }
         custom_conf:     { type: [string, "null"], description: "自定义配置片段（owner 维护）：插在主 server 块尾部，随表单「保存并应用」重新渲染；null = 无。与「手动维护」互补——片段属托管态（随保存重渲染），整文件手动维护则不被覆盖" }
         www_redirect:    { type: string, enum: [off, to_www, to_bare], description: "www ↔ 非 www 跳转（020，**只对主域名 domains[0] 生效**，子域不参与）：off = 不处理；to_www = 裸域跳到 www.<主域名>；to_bare = www.<主域名> 跳回裸域。渲染为独立 server 块 + return 301（刻意不用 if）" }
-        tls_profile:     { type: string, enum: [compat, modern, strict], description: "加密套件档位（020）：compat = 兼容老客户端（含弱套件）、modern = 默认（TLSv1.2+ 主流套件）、strict = 仅 TLSv1.3 + 前向保密" }
+        tls_profile:     { type: string, enum: [compat, modern, strict], description: "加密套件档位（020）：compat = 兼容老客户端（含弱套件）、modern = 默认（主流 ECDHE 套件）、strict = 仅前向保密强套件（TLSv1.2 下收窄到 ECDHE+AEAD；协议版本由 tls_min 控制，TLSv1.3 套件由协议自行协商）" }
         tls_min:         { type: string, enum: [TLSv1, TLSv1.1, TLSv1.2, TLSv1.3], description: "TLS 版本下限（020），渲染时展开为「下限及以上」的 ssl_protocols 列表（如 TLSv1.2 → `TLSv1.2 TLSv1.3`）；默认 TLSv1.2" }
         hsts:            { type: boolean, description: "HSTS 开关（020）：开启后 HTTPS 响应带 Strict-Transport-Security。⚠ 浏览器在 max-age 期间强制 HTTPS、服务端**无法撤回**——故默认关闭，UI 开启需二次确认" }
         hsts_max_age:    { type: integer, description: "HSTS max-age（秒，0 ~ 63072000）。默认 300：先小步验证、确认无误再调大" }
