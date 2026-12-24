@@ -40,8 +40,8 @@ if [ -z "$FE_SRC" ]; then
   exit 1
 fi
 
-# 当前实际最大值：.vue 1122（SiteFormDialog.vue）、.ts 499（composables/useSiteForm.ts；
-# api/endpoints.ts 493，types.ts 已豁免）
+# 当前实际最大值：.vue 1118（views/WafView.vue）、.ts 493（composables/siteWaf.test.ts 与
+# api/endpoints.ts；types.ts 已豁免）
 # 已完成：ExposeWizardView.behavior.test.ts 按 describe 拆成 behavior(281) + guards(167)，
 #         共享夹具 exposeWizardFixture.ts(104)；此前 495 行贴 TS_MAX=500 红线。
 #         ⚠ endpoints.ts 被后端 ci/check-api-method.py 硬编码单文件解析（MIN_ENDPOINTS=50），
@@ -61,8 +61,12 @@ fi
 # siteWaf.validateIdleTimeout 并有单测）。
 # 2026-12-24 endpoints.ts 501 → 493：5 处 URLSearchParams 查询拼装抽到 api/query.ts
 # （含单测），端点条目与路径字面量仍留在 endpoints.ts，契约门禁解析不受影响。
-# 当前最大值 1122（SiteFormDialog），VUE_MAX 保持 1123（只差 1 行余量，下次动
-# SiteFormDialog 必须顺手拆）。
+# 2026-12-24 站点表单两块贴线文件：
+#   useSiteForm.ts 499 → 147（纯模型抽到 siteFormModel.ts 366，含单测；composable 只留
+#   响应式壳与模板预填）。
+#   SiteFormDialog.vue 1122 → 994（错误呈现抽 useSiteFormErrors、路由表抽
+#   SiteRoutesEditor、预演结果抽 SiteDryRunPanel；均含/沿用守卫与行为测试）。
+# 当前最大值 1118（WafView），VUE_MAX 保持 1123；下一个动到 WafView 时应顺手拆。
 VUE_MAX=1123
 TS_MAX=500
 
