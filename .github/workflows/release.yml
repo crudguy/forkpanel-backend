@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: 检出后端
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       # 前端是独立仓库（现已公开）。发布构建必须拷真实 dist，不能用 CI 那次
       # 占位的 index.html——没有前端就不能发版，故这一步失败即中止（不 continue-on-error）。
@@ -42,7 +42,7 @@ jobs:
         run: echo "sha=$(tr -d '[:space:]' < ci/frontend-pin.txt)" >> "$GITHUB_OUTPUT"
 
       - name: 检出前端仓（按 pin 配套版本）
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: crudguy/forkpanel-frontend
           path: forkpanel-frontend
@@ -53,7 +53,7 @@ jobs:
       # 显式写死，避免 action 默认拉 latest stable 触发「新 deprecation 把 -D warnings 打成错误」
       # 这类移动靶。本地 rustup 也吃 rust-toolchain.toml，故本地与 CI 工具链完全一致。
       - name: Rust 工具链 + musl 目标
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable（分支引用，工具链由 with.toolchain 指定）
         with:
           toolchain: "1.100.1"
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
@@ -62,12 +62,12 @@ jobs:
       # 与 Swatinem/rust-cache 并存：rust-cache 保 target 目录，sccache 保编译中间产物，
       # 两者命中率互补，尤其对 arm64/amd64 双 target 交替构建。
       - name: 安装 sccache
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: sccache
 
       - name: 缓存 sccache 编译中间产物
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/sccache-cache
           key: sccache-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
@@ -76,7 +76,7 @@ jobs:
 
       # 预编译二进制，比 cargo install 快得多
       - name: 安装 cargo-zigbuild（跨平台 musl 静态编译）
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-zigbuild
 
@@ -117,11 +117,11 @@ jobs:
           echo "zig $got 就绪：$RUNNER_TEMP/zig"
 
       - name: Node.js 26.15.0 LTS
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 26.15.0
       - name: pnpm 12.29.0
-        uses: pnpm/action-setup@v6
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 12.29.0
       - name: 构建前端
@@ -181,10 +181,18 @@ jobs:
       # 把 tag 版本写进 Cargo.toml，否则二进制自报的版本恒为源码里的旧值
       # （panel 的 /api/v1/version 取 env!("CARGO_PKG_VERSION")），
       # 导致 v0.2.0 的面板「关于」显示 0.1.0。改法只动工作区、不提交。
-      - name: 版本号对齐 tag
+      #
+      # ⚠ workspace 成员的 version 也记录在 Cargo.lock 里：`build-static.sh` 现在用
+      #   `cargo zigbuild --locked`，不同步锁文件会直接拒绝构建。`cargo update
+      #   --workspace` 只把成员 version 对齐到 manifest（不动第三方依赖），随后
+      #   再确认 `--locked` 可解析——避免「改了 manifest、锁文件还是旧的」被静默重解析。
+      - name: 版本号对齐 tag（Cargo.toml + Cargo.lock 成员版本）
         run: |
           sed -i -E "s/^version = \"[^\"]*\"/version = \"$VER\"/" Cargo.toml
           grep -n '^version' Cargo.toml | head -2
+          cargo update --workspace --offline
+          cargo tree --locked --offline -e normal > /dev/null
+          echo "锁文件已与 manifest 对齐（--locked 可解析）"
 
       - name: 写入 ed25519 签名私钥（来自 secret，绝不入库）
         run: |
@@ -243,7 +251,7 @@ jobs:
       # ⚠ 先传成 **draft**：此刻用户看不到这个 Release。见文件末尾的「自动回滚」。
       - name: 上传为草稿 Release（用户不可见）
         id: publish
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           draft: true
           tag_name: ${{ steps.meta.outputs.tag }}

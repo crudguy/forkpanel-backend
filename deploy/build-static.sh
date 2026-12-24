@@ -39,7 +39,11 @@ command -v openssl >/dev/null 2>&1 || { echo "缺少 openssl" >&2; exit 1; }
 pack() {
   local target="$1" arch="$2"
   echo "==> 构建 $target"
-  cargo zigbuild --release --target "$target"
+  # ⚠ `--locked`：发出去的二进制必须与 CI 审过的 Cargo.lock 是同一组版本。
+  #   不加时 manifest 与锁文件不一致，cargo 会**静默重解析**依赖，`cargo audit`
+  #   的结论也随之失真。release.yml 的版本对齐步骤会先同步 workspace 成员的
+  #   version（`cargo update --workspace`），否则改过 version 后这里会当场拒绝。
+  cargo zigbuild --locked --release --target "$target"
   local bin="target/$target/release/panel"
   [ -f "$bin" ] || { echo "构建失败：$bin" >&2; exit 1; }
   local tmp; tmp="$(mktemp -d)"

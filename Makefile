@@ -131,6 +131,10 @@ guards:
 	# 发布产物完整性：dist/ 里一出现 panel-linux-*.tar.gz 就必须双架构 + .sig +
 	# SHA256SUMS 逐行可验（一个都没有＝未构建，跳过；做了一半＝判红）。
 	bash ci/check_release_artifacts.sh
+	# G13：CI 供应链钉死——workflow 的 action 全部钉 commit SHA（带版本注释）、
+	# 发版构建 `cargo zigbuild --locked`、版本对齐同步 Cargo.lock（复盘 A3/A4）。
+	# release job 同时握有签名私钥与 contents: write，浮动 tag = 可被重指的执行面。
+	python3 ci/check_workflow_pins.py
 	# G12：密钥与备份的接线——encrypt 默认开启且后端/openapi×2/前端四处一致、
 	# 产物一律 0600、rekey 覆盖面与 schema 的 *_enc 列集合相等、恢复路径不得
 	# 自动生成主密钥（否则「丢密钥」被伪装成「产物损坏」）。
