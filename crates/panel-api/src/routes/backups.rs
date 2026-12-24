@@ -25,9 +25,9 @@
 //!    （远端清单 == 本地清单，因此不需要 LIST 能力，也不会悄悄堆垃圾）。
 
 use crate::{
-    auth::perm,
+    auth::{perm, Session},
     error::{ok, ApiError, ApiResult},
-    routes::{audit, audit_system, Auth, Shared},
+    routes::{audit, audit_strict, audit_system, Auth, Shared},
 };
 use axum::{
     body::Body,
@@ -1602,12 +1602,16 @@ fn is_plan_artifact_name(plan_id: i64, name: &str) -> bool {
 }
 
 /// `GET /api/v1/backups/{id}/artifacts/{name}`：下载某份计划产物。
+///
+/// **权限与删除同档（`backup.manage`）**：产物可能是明文整库副本，下载 = 把整机
+/// 数据搬离，只读账号（viewer）不该具备这个能力。审计由 `download_response`
+/// 在响应前写入，写不进去就拒绝下载（见 [`audit_strict`]）。
 pub async fn artifact_download(
     State(state): State<Shared>,
     Auth(s): Auth,
     AxPath((id, name)): AxPath<(i64, String)>,
 ) -> ApiResult<Response> {
-    crate::auth::require(&s, perm::BACKUP_VIEW)?;
+    crate::auth::require(&s, perm::BACKUP_MANAGE)?;
     // 第一道：名字白名单
     if !is_plan_artifact_name(id, &name) {
         return Err(ApiError::bad_request("name", "invalid artifact name"));
@@ -1622,9 +1626,10 @@ pub async fn artifact_download(
         .await
         .map_err(|_| ApiError::not_found("artifact"))?;
     if canon.parent() != Some(canon_dir.as_path()) {
-        return Err(ApiError::forbidden(perm::BACKUP_VIEW));
+        return Err(ApiError::forbidden(perm::BACKUP_MANAGE));
     }
-    download_response(&canon, &name).await
+    download_response(&state, &s, "backup.artifact.download", &format!("{id}:{name}"), &canon, &name)
+        .await
 }
 
 /// 恢复的二次确认词。前端 ConfirmDialog 必须让用户手输该词才能提交。
@@ -2773,12 +2778,16 @@ fn file_body(f: tokio::fs::File) -> impl futures_util::Stream<Item = std::io::Re
 }
 
 /// `GET /api/v1/backups/system/{name}`：下载其中一份。
+///
+/// 与 [`system_delete`] 同权（`backup.manage`）同沙箱（名字白名单 +
+/// canonicalize 父目录）：每日快照是**明文**整库副本，只读账号不应能拖走。
+/// 审计在 [`download_response`] 里、响应之前写入，失败即拒绝下载。
 pub async fn system_download(
     State(state): State<Shared>,
     Auth(s): Auth,
     AxPath(name): AxPath<String>,
 ) -> ApiResult<Response> {
-    crate::auth::require(&s, perm::BACKUP_VIEW)?;
+    crate::auth::require(&s, perm::BACKUP_MANAGE)?;
     // 第一道：名字白名单（只可能是 panel-<digits>.db）
     if !is_daily_db_name(&name) {
         return Err(ApiError::bad_request("name", "invalid backup name"));
@@ -2792,9 +2801,9 @@ pub async fn system_download(
         .await
         .map_err(|_| ApiError::not_found("backup"))?;
     if canon.parent() != Some(canon_dir.as_path()) {
-        return Err(ApiError::forbidden(perm::BACKUP_VIEW));
+        return Err(ApiError::forbidden(perm::BACKUP_MANAGE));
     }
-    download_response(&canon, &name).await
+    download_response(&state, &s, "backup.system.download", &name, &canon, &name).await
 }
 
 /// `DELETE /api/v1/backups/system/{name}`：删除某份系统自动备份。
@@ -2827,13 +2836,27 @@ pub async fn system_delete(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
-/// 把一个**已通过沙箱校验**的本地文件包成下载响应：流式 + 下载头。
+/// 把一个**已通过沙箱校验**的本地文件包成下载响应：**先写审计、再流式**。
 /// 系统快照与计划产物共用，避免两处各拼一遍头（漏一个 Content-Length 就会
-/// 变成不确定长度的 chunked，下载体验差且不好断点续传）。
-async fn download_response(path: &std::path::Path, name: &str) -> ApiResult<Response> {
+/// 变成不确定长度的 chunked，下载体验差且不好断点续传），也避免两处各漏一次审计。
+///
+/// 审计是**硬前置**（[`audit_strict`]）：写不进库就返回 500，不把整库交出去。
+/// 记录 target（产物名）+ `{name,size}` + `actor_ip`（由 audit_strict 取
+/// `Session::ip`）——「谁在什么时候拖走了哪份、多大」是事后唯一能查的线索。
+async fn download_response(
+    state: &Shared,
+    s: &Session,
+    action: &'static str,
+    target: &str,
+    path: &std::path::Path,
+    name: &str,
+) -> ApiResult<Response> {
     let md = tokio::fs::metadata(path)
         .await
         .map_err(|e| ApiError::from(PanelError::Internal(e.to_string())))?;
+    let detail = serde_json::json!({ "name": name, "size": md.len() }).to_string();
+    audit_strict(state, s, action, target, "ok", &detail).await?;
+
     let f = tokio::fs::File::open(path)
         .await
         .map_err(|e| ApiError::from(PanelError::Internal(e.to_string())))?;
@@ -3337,5 +3360,81 @@ mod scope_tests {
         assert!(!is_plan_artifact_name(7, "plan7-../x.tar.gz"), "不允许路径分隔符");
         assert!(!is_plan_artifact_name(7, "plan7-"));
         assert!(!is_plan_artifact_name(7, "panel-1.db"), "系统快照走另一个端点");
+    }
+}
+
+/// 源码级守卫：**下载整库必须留痕、且只给管理权**（复盘 A1）。
+///
+/// 这两个洞不会被行为测试挡住又不便造 AppState，故按项目纪律落到源码断言：
+/// ① 两条下载 handler 都 `require(BACKUP_MANAGE)`，不得退回 `BACKUP_VIEW`
+///    （viewer 的权限集里有 view，等于只读账号能把含 `users.pwd_hash` 的明文库拖走）；
+/// ② 审计必须排在响应之前：`download_response` 里 `audit_strict` 先于
+///    `Body::from_stream`，两条 handler 都只经它出流。
+///
+/// ⚠ 不能用 `split("#[cfg(test)]").next()` 取生产段：本文件**中段**就有测试模块
+/// （见 `system_endpoint_reports_effective_keep_and_switch` 的注释），那样切出来的
+/// 片段不含 `system_download`，断言会恒红。改为按函数签名 + 列 0 的 `}` 定界。
+#[cfg(test)]
+mod download_audit_guard {
+    /// 取某个函数在源码里的函数体（剔注释行），签名需带 `fn ` 前缀以区分调用点。
+    fn body_of(signature: &str) -> String {
+        let src = include_str!("backups.rs");
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("找不到函数签名：{signature}"));
+        let end = src[start..]
+            .find("\n}\n")
+            .map(|i| start + i)
+            .unwrap_or_else(|| panic!("{signature} 的函数体应有列 0 的结束花括号"));
+        src[start..end]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn download_handlers_require_manage_not_view() {
+        for sig in ["pub async fn artifact_download(", "pub async fn system_download("] {
+            let body = body_of(sig);
+            assert!(
+                body.contains("perm::BACKUP_MANAGE"),
+                "{sig} 必须以 backup.manage 鉴权：下载 = 把整库搬离，与删除同权"
+            );
+            assert!(
+                !body.contains("perm::BACKUP_VIEW"),
+                "{sig} 不得退回 backup.view：viewer 的权限集里有 view，等于只读账号可拖走明文整库"
+            );
+        }
+    }
+
+    #[test]
+    fn download_response_audits_before_streaming() {
+        let body = body_of("async fn download_response(");
+        let audit_at = body
+            .find("audit_strict(")
+            .expect("download_response 必须写审计（复盘 A1：拖走整库不能无痕）");
+        let stream_at = body
+            .find("Body::from_stream")
+            .expect("download_response 必须保持流式响应（不把整库读进内存）");
+        assert!(
+            audit_at < stream_at,
+            "审计必须在响应体开始流出之前：先记「谁拖走了哪份」，再给数据"
+        );
+        assert!(
+            body.contains("\"size\": md.len()"),
+            "审计 detail 必须带产物大小（复盘要求 id + 产物名 + 大小）"
+        );
+    }
+
+    #[test]
+    fn both_download_handlers_go_through_the_audited_helper() {
+        for sig in ["pub async fn artifact_download(", "pub async fn system_download("] {
+            let body = body_of(sig);
+            assert!(
+                body.contains("download_response("),
+                "{sig} 必须走 download_response：否则会绕过里面的硬前置审计"
+            );
+        }
     }
 }

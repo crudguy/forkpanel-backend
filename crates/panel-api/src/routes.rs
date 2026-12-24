@@ -45,7 +45,7 @@ pub mod terminal;
 
 use crate::webhook;
 
-use crate::{auth::Session, error::ApiError, AppState, Envelope};
+use crate::{auth::Session, error::{ApiError, ApiResult}, AppState, Envelope};
 use panel_core::cap_keys;
 use axum::{
     extract::{FromRequestParts, Request},
@@ -609,8 +609,40 @@ pub async fn audit(state: &AppState, s: &Session, action: &'static str,
                    target: &str, result: &'static str) {
     // 来源 IP 取自登录那一刻（Session::ip）。此前硬编码空串，导致审计列表
     // 的「来源 IP」列永远是"—"，面板被爆破时无法追溯操作来源。
-    let ip = if s.ip.is_empty() { "unknown" } else { &s.ip };
-    audit_actor(state, &s.username, ip, action, target, result, "{}").await;
+    audit_actor(state, &s.username, session_ip(s), action, target, result, "{}").await;
+}
+
+/// 与 [`audit`] 相同，但**审计写失败即返回错误**，由调用方拒绝继续。
+///
+/// 只用于「拖走整机数据」这类**必须留痕**的动作（备份产物下载）：普通写操作的
+/// 审计失败只打 stderr（操作已生效，硬失败反而让用户白丢一次操作），而下载
+/// 在审计未落库时直接放行，等于把「谁把整库拖走了」这条唯一线索丢掉。宁可在
+/// 库不可写时拒绝下载（此时备份下载本来也无从追溯）。
+pub async fn audit_strict(
+    state: &AppState,
+    s: &Session,
+    action: &'static str,
+    target: &str,
+    result: &'static str,
+    detail_json: &str,
+) -> ApiResult<()> {
+    match write_audit(state, &s.username, session_ip(s), action, target, result, detail_json).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // 原始错误只进 stderr：给客户端的文案固定，避免把库内部细节带回响应。
+            eprintln!("[WARN] 审计写入失败，已拒绝动作 action={action} error={e}");
+            Err(ApiError::new(
+                50002,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "审计日志写入失败，已拒绝该操作（该动作必须留痕）",
+            ))
+        }
+    }
+}
+
+/// `Session::ip` 为空时统一记 `unknown`（审计列的「来源 IP」不允许空白）。
+fn session_ip(s: &Session) -> &str {
+    if s.ip.is_empty() { "unknown" } else { &s.ip }
 }
 
 /// 带显式 actor / IP / detail 的审计写入——**用于登录失败这类"没有 Session"的路径**。
@@ -623,6 +655,19 @@ pub async fn audit(state: &AppState, s: &Session, action: &'static str,
 /// 写入前按 schema 约束截到 ≤2KB，且只截在 UTF-8 字符边界上。
 pub async fn audit_actor(state: &AppState, actor: &str, ip: &str, action: &'static str,
                          target: &str, result: &'static str, detail_json: &str) {
+    if let Err(e) = write_audit(state, actor, ip, action, target, result, detail_json).await {
+        // 审计写失败必须留痕：静默丢弃会让"操作已生效但无记录"，事后无法发现。
+        // 用 eprintln! 而非 tracing：panel-api 未引入日志设施（依赖预算纪律：零新依赖）。
+        // stderr 在 systemd 部署下进 journald（journalctl -u panel），非 systemd 部署
+        // 打到启动终端；**不会**重定向进 /var/log/forkpanel 下的文件。
+        eprintln!("[WARN] 审计日志写入失败（操作已生效但无留痕） action={action} error={e}");
+    }
+}
+
+/// 审计写入的唯一实现。`audit_actor` 吞错并打 stderr；[`audit_strict`] 把错误交给调用方。
+async fn write_audit(state: &AppState, actor: &str, ip: &str, action: &'static str,
+                     target: &str, result: &'static str, detail_json: &str)
+                     -> Result<(), panel_core::PanelError> {
     let actor = actor.to_string();
     let ip = ip.to_string();
     let target = target.to_string();
@@ -639,11 +684,7 @@ pub async fn audit_actor(state: &AppState, actor: &str, ip: &str, action: &'stat
     // 代价是那段时间的记录 `hash` 为 NULL，校验端点会如实把它们算作未上链。
     let key = state.master_key;
     let ts = crate::now_unix();
-    // 审计写失败必须留痕：静默丢弃会让"操作已生效但无记录"，事后无法发现。
-    // 用 eprintln! 而非 tracing：panel-api 未引入日志设施（依赖预算纪律：零新依赖）。
-    // stderr 在 systemd 部署下进 journald（journalctl -u panel），非 systemd 部署
-    // 打到启动终端；**不会**重定向进 /var/log/forkpanel 下的文件。
-    if let Err(e) = state.db.exec(move |conn| {
+    state.db.exec(move |conn| {
         match key {
             Some(k) => {
                 // 链式写入：读链尾、插入、推进锚点必须在同一事务里（见 audit_chain::append）。
@@ -669,9 +710,7 @@ pub async fn audit_actor(state: &AppState, actor: &str, ip: &str, action: &'stat
             }
         }
         Ok(panel_db::WriteAck { rows_changed: 1 })
-    }).await {
-        eprintln!("[WARN] 审计日志写入失败（操作已生效但无留痕） action={action} error={e}");
-    }
+    }).await.map(|_| ())
 }
 
 /// 系统发起的操作（调度器 / 内部周期任务）留痕。
