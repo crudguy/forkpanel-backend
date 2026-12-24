@@ -402,6 +402,33 @@ pub async fn list(
     Ok(ok(out))
 }
 
+/// 日志页「应用日志」的来源清单：`(应用名, systemd 单元名)`。
+///
+/// 只返回**已托管**（enabled=1）的应用：停用应用的单元已被移除，列出来只会得到
+/// 一个永远为空的日志源，让人误以为日志丢了。查 DB 而不是扫 systemd 单元——
+/// 后者只看得到已加载的单元，停用/未启动的应用会从日志页里静默消失。
+///
+/// DB 读取失败时返回空清单：日志页应继续展示系统/站点日志，不因应用清单读不到而整页失败。
+pub async fn log_source_units(state: &Shared) -> Vec<(String, String)> {
+    state
+        .pool
+        .with(|conn| {
+            let mut st = conn
+                .prepare("SELECT name FROM apps WHERE enabled = 1 ORDER BY name")
+                .map_err(db_err)?;
+            let it = st.query_map([], |r| r.get::<_, String>(0)).map_err(db_err)?;
+            it.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
+        })
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|name| {
+            let unit = app_unit_name(&name);
+            (name, unit)
+        })
+        .collect()
+}
+
 /// 单个应用详情。
 pub async fn get(
     State(state): State<Shared>,

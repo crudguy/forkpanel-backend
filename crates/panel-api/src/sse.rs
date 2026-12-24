@@ -325,12 +325,10 @@ pub async fn log_stream(
         return ApiError::unsupported("logs.read").into_response();
     }
     let want = q.source.clone().unwrap_or_else(|| "system".into());
-    let srcs = match state.os.logs().sources().await {
-        Ok(v) => v,
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-    let Some(src) = srcs.into_iter().find(|s| s.id == want) else {
-        return ApiError::not_found("log source").into_response();
+    // 与一次性读同一条解析路径：provider 枚举的源 + 面板应用单元（不在 sources() 里）
+    let src = match crate::routes::logs::resolve_source(&state, &want).await {
+        Ok(s) => s,
+        Err(_) => return ApiError::not_found("log source").into_response(),
     };
     follow_source(state.clone(), src, q.filter, q.level, q.limit.unwrap_or(200), q.since).await
 }
@@ -413,6 +411,17 @@ mod tests {
     fn backlog_is_small() {
         // 低配机器上缓冲区必须小：64 条 × 事件大小，避免慢客户端拖垮内存
         assert!(BACKLOG <= 128);
+    }
+
+    /// 日志跟随与一次性读必须共用源解析：应用单元不在 `sources()` 里，
+    /// 若在此另写一份 `sources().find(..)`，跟随应用日志就会 404。
+    #[test]
+    fn log_follow_uses_shared_source_resolver() {
+        let prod = panel_testutil::production_source(include_str!("sse.rs"));
+        assert_eq!(prod.matches("logs::resolve_source(&state, &want)").count(), 1,
+            "log_stream 必须走 routes::logs::resolve_source（恰好一处）");
+        assert!(!prod.contains("logs().sources().await"),
+            "不得在 sse 另写一份日志源解析，否则应用日志跟随会与一次性读不一致");
     }
 
     /// ⭐ 分类判据（#6）：`classify_task_recv` 必须把 `Lagged(n)` 判为继续接收、

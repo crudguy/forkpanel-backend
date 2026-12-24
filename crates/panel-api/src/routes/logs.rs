@@ -50,20 +50,34 @@ pub async fn sources(
         return Err(ApiError::unsupported("logs.read"));
     }
     let srcs = state.os.logs().sources().await?;
-    let dtos: Vec<_> = srcs.into_iter().map(|x| serde_json::json!({
+    let mut dtos: Vec<_> = srcs.into_iter().map(|x| serde_json::json!({
         "id": x.id,
         "label": x.label,
-        "kind": match x.kind {
-            panel_os::LogSourceKind::Panel => "panel",
-            panel_os::LogSourceKind::System => "system",
-            panel_os::LogSourceKind::Service => "service",
-            panel_os::LogSourceKind::SiteAccess => "site_access",
-            panel_os::LogSourceKind::SiteError => "site_error",
-            panel_os::LogSourceKind::CustomFile => "file",
-        },
+        "kind": kind_name(x.kind),
     })).collect();
+    // 应用日志：DB 里的托管应用 → 各自的 systemd 单元（`panel-app-<name>.service`）。
+    // provider 只枚举 OS 层（系统/面板单元、站点日志文件），看不到面板应用清单；
+    // 这里补上后，应用日志与内置源走同一条 read/follow/stats/download 通路。
+    for (name, unit) in crate::routes::apps::log_source_units(&state).await {
+        dtos.push(serde_json::json!({
+            "id": unit,
+            "label": format!("应用 {name} · 日志"),
+            "kind": kind_name(panel_os::LogSourceKind::Service),
+        }));
+    }
     Ok(ok(serde_json::json!({ "backend": log_backend_name(state.os.logs().backend()),
                               "sources": dtos })))
+}
+
+fn kind_name(kind: panel_os::LogSourceKind) -> &'static str {
+    match kind {
+        panel_os::LogSourceKind::Panel => "panel",
+        panel_os::LogSourceKind::System => "system",
+        panel_os::LogSourceKind::Service => "service",
+        panel_os::LogSourceKind::SiteAccess => "site_access",
+        panel_os::LogSourceKind::SiteError => "site_error",
+        panel_os::LogSourceKind::CustomFile => "file",
+    }
 }
 
 fn log_backend_name(b: panel_core::LogBackend) -> &'static str {
@@ -84,7 +98,7 @@ pub async fn read(
         return Err(ApiError::unsupported("logs.read"));
     }
 
-    let src = find_source(&state, &id).await?;
+    let src = resolve_source(&state, &id).await?;
     if let (Some(s), Some(u)) = (q.since, q.until) {
         if s > u {
             return Err(ApiError::bad_request("until", "截止时间戳不得早于起始时间戳"));
@@ -123,10 +137,34 @@ fn truncate_line(s: &str) -> String {
     if s.len() > MAX { format!("{}…(已截断)", &s[..MAX]) } else { s.to_string() }
 }
 
-async fn find_source(state: &Shared, id: &str) -> Result<panel_os::LogSource> {
+/// 解析日志源 id：先查 provider 枚举出的源，再兜底面板应用单元。
+///
+/// 应用单元不在 `LogProvider::sources()` 里（那是 OS 层的静态枚举，看不到 DB 里的
+/// 应用清单），但它的日志就是该单元的 journal。这里把**通过单元名校验的**
+/// `panel-app-<name>.service` 当作 Service 源，让 read/follow/download/stats 与
+/// SSE 跟随共用同一条通路，而不是在前端另起一套应用日志读取。
+pub(crate) async fn resolve_source(state: &Shared, id: &str) -> Result<panel_os::LogSource> {
     let srcs = state.os.logs().sources().await?;
-    srcs.into_iter().find(|s| s.id == id)
-        .ok_or_else(|| panel_core::PanelError::NotFound(format!("log source {id}")))
+    if let Some(src) = srcs.into_iter().find(|s| s.id == id) {
+        return Ok(src);
+    }
+    app_log_source(id).ok_or_else(|| panel_core::PanelError::NotFound(format!("log source {id}")))
+}
+
+/// `panel-app-<name>.service` → 日志源；非应用单元 / 非法单元名一律 None。
+///
+/// 只接受这一前缀：日志页不得凭 id 读任意 systemd 单元（那是「服务详情」的职责）。
+fn app_log_source(id: &str) -> Option<panel_os::LogSource> {
+    let name = id.strip_prefix("panel-app-")?.strip_suffix(".service")?;
+    if name.is_empty() {
+        return None;
+    }
+    let unit = panel_core::unit_name(id).ok()?;
+    Some(panel_os::LogSource {
+        id: unit.as_str().to_string(),
+        label: format!("应用 {name} · 日志"),
+        kind: panel_os::LogSourceKind::Service,
+    })
 }
 
 // ─────────────── 文档式日志端点 ───────────────
@@ -155,7 +193,7 @@ pub async fn download(
     if !state.capabilities.get(cap_keys::LOGS_READ).map(|c| c.supported).unwrap_or(false) {
         return Err(ApiError::unsupported("logs.read"));
     }
-    let src = find_source(&state, &id).await?;
+    let src = resolve_source(&state, &id).await?;
     let lines = q.lines.unwrap_or(2000).min(DOWNLOAD_MAX_LINES);
     let grep = match q.grep {
         Some(g) if g.len() > 256 =>
@@ -229,7 +267,7 @@ pub async fn stats(
     if !state.capabilities.get(cap_keys::LOGS_READ).map(|c| c.supported).unwrap_or(false) {
         return Err(ApiError::unsupported("logs.read"));
     }
-    let src = find_source(&state, &id).await?;
+    let src = resolve_source(&state, &id).await?;
     // 统计默认扫满硬上限：样本越大分布越可信，但仍受 MAX_LINES 保护
     let lines = q.lines.unwrap_or(MAX_LINES).min(MAX_LINES);
     let grep = match q.grep {
@@ -504,4 +542,66 @@ mod tests {
             "download/stats 契约未声明 until，必须显式留空（恰好两处）");
     }
 
+    // ── 应用日志纳入统一日志页（应用单元 → Service 源）──
+
+    /// 只接受面板应用单元；任意系统单元（如 `nginx.service`）不得从日志页按 id 读取。
+    #[test]
+    fn app_source_only_accepts_panel_app_units() {
+        let src = app_log_source("panel-app-blog.service").expect("应用单元应被接受");
+        assert_eq!(src.kind, panel_os::LogSourceKind::Service);
+        assert_eq!(src.id, "panel-app-blog.service");
+        assert!(src.label.contains("blog"), "标签要带应用名：{}", src.label);
+
+        assert!(app_log_source("nginx.service").is_none(), "非应用单元不得作为日志源");
+        assert!(app_log_source("panel-app-.service").is_none(), "空应用名不得通过");
+        assert!(app_log_source("panel-app-a/../b.service").is_none(), "路径穿越不得通过");
+        assert!(app_log_source("panel-app-blog").is_none(), "缺 .service 后缀不得通过");
+    }
+
+    fn sess(permissions: &[&str]) -> crate::auth::Session {
+        crate::auth::Session {
+            user_id: 1, username: "tester".into(), role: "admin".into(),
+            permissions: permissions.iter().map(|s| s.to_string()).collect(),
+            allowed_roots: vec![], ip: "unknown".into(),
+            created_at: 0, last_seen: 0, expires_at: 0,
+        }
+    }
+
+    /// 行为闭环：DB 里的托管应用必须出现在 sources，且能按该 id 读取（含流式解析路径
+    /// 共用的 resolve_source）。只测纯函数挡不住「sources 没接 DB」这类静默空清单。
+    #[tokio::test]
+    async fn managed_apps_are_listed_and_readable_as_log_sources() {
+        use axum::extract::State;
+
+        let mut st = crate::test_support::mock_app_state();
+        st.capabilities.insert(
+            cap_keys::LOGS_READ.into(), panel_core::Capability::yes("journald"));
+        let state = std::sync::Arc::new(st);
+        state.db.exec(|conn| {
+            conn.execute(
+                "INSERT INTO apps(name, runtime, workdir, exec_start, port, created_at) \
+                 VALUES ('blog', 'node', '/srv/blog', 'node server.js', 3000, 1)",
+                [],
+            ).map_err(|e| panel_core::PanelError::Database(e.to_string()))?;
+            Ok(panel_db::WriteAck { rows_changed: 1 })
+        }).await.expect("预置应用行");
+
+        let Json(v) = sources(State(state.clone()), Auth(sess(&[perm::LOG_VIEW])))
+            .await.expect("sources 应成功");
+        let list = v["data"]["sources"].as_array().expect("sources 必须是数组");
+        assert!(
+            list.iter().any(|s| s["id"] == "panel-app-blog.service" && s["kind"] == "service"),
+            "托管应用必须作为 service 源出现在日志页：{list:?}"
+        );
+
+        // read 走 resolve_source：应用 id 不在 provider 的 sources() 里，必须由兜底解析接住
+        let Json(read) = read(
+            State(state),
+            Auth(sess(&[perm::LOG_VIEW])),
+            AxPath("panel-app-blog.service".into()),
+            Query(ReadQ { lines: Some(3), grep: None, level: None, since: None, until: None }),
+        ).await.expect("应用日志必须可读（否则日志页选中应用源会 404）");
+        let lines = read["data"]["lines"].as_array().expect("lines 必须是数组");
+        assert!(!lines.is_empty(), "应用日志读取应返回行：{read:?}");
+    }
 }
