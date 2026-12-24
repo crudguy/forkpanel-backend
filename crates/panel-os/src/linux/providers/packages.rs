@@ -443,16 +443,16 @@ impl PackageProvider for LinuxPackages {
                 };
                 let args = ["install", "-y", "-o", "Dpkg::Options::=--force-confold",
                             "-o", APT_LOCK_TIMEOUT, target.as_str()];
-                let mut o = crate::cmd::run(Bin::Apt, &args, mk(on_line.clone())).await?;
+                let mut o = crate::cmd::run_package_write(Bin::Apt, &args, mk(on_line.clone())).await?;
                 let stale = o.code != Some(0) && (
                     o.stderr.contains("Unable to locate package")
                         || o.stdout.contains("Unable to locate package"));
                 if stale {
                     // 软件源列表过期：刷新后重试一次（只重试一次，防止雪崩）
                     on_line("[panel] apt 软件源列表可能过期，执行 apt-get update 后重试");
-                    crate::cmd::run_checked(Bin::Apt, &["-o", APT_LOCK_TIMEOUT, "update"],
+                    crate::cmd::run_package_write_checked(Bin::Apt, &["-o", APT_LOCK_TIMEOUT, "update"],
                         CmdOpt { timeout: Duration::from_secs(300), on_line: Some(on_line.clone()), ..Default::default() }).await?;
-                    o = crate::cmd::run(Bin::Apt, &args, mk(on_line)).await?;
+                    o = crate::cmd::run_package_write(Bin::Apt, &args, mk(on_line)).await?;
                 }
                 if o.code != Some(0) {
                     // 指定版本但仓库里没有该版本时，apt 报 'Version x for y was not found'，
@@ -604,7 +604,7 @@ impl PackageProvider for LinuxPackages {
         if m != "apt" { return Err(PanelError::Unsupported("package.hold")); }
         // 子命令编译期二选一；包名由调用方白名单校验后作为单个 argv 传入。
         let sub = if held { "hold" } else { "unhold" };
-        crate::cmd::run_checked(
+        crate::cmd::run_package_write_checked(
             Bin::AptMark, &[sub, name],
             CmdOpt { timeout: Duration::from_secs(30), ..Default::default() },
         ).await?;
@@ -722,7 +722,7 @@ pub(super) fn policy_block_header(line: &str) -> Option<String> {
 
 /// 安装类长命令统一出口：流式回调 + 30 分钟超时（对齐任务队列上限）。
 pub(super) async fn pkg_run_streamed(bin: Bin, args: &[&str], on_line: std::sync::Arc<dyn Fn(&str) + Send + Sync>) -> Result<()> {
-    let o = crate::cmd::run(bin, args, CmdOpt {
+    let o = crate::cmd::run_package_write(bin, args, CmdOpt {
         timeout: Duration::from_secs(1800), on_line: Some(on_line), ..Default::default()
     }).await?;
     if o.code != Some(0) {
@@ -733,7 +733,7 @@ pub(super) async fn pkg_run_streamed(bin: Bin, args: &[&str], on_line: std::sync
 
 /// 卸载类命令统一出口：无流式输出需求。
 pub(super) async fn pkg_run(bin: Bin, args: &[&str]) -> Result<()> {
-    let o = crate::cmd::run(bin, args, CmdOpt { timeout: Duration::from_secs(1800), ..Default::default() }).await?;
+    let o = crate::cmd::run_package_write(bin, args, CmdOpt { timeout: Duration::from_secs(1800), ..Default::default() }).await?;
     if o.code != Some(0) {
         return Err(PanelError::Command { bin: bin.as_str().into(), detail: panel_core::sanitize::stderr(&o.stderr) });
     }

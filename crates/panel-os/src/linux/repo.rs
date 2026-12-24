@@ -319,7 +319,7 @@ async fn ensure_repo_inner(repo: &ThirdPartyRepo, sources_content: &str, on_line
     // 先 clone 一份 'static 句柄交给 CmdOpt（其 on_line 字段要求捕获值 'static），
     // 避免把 `cb` 整体 move 进闭包导致后面无法再调用 `cb(...)`。
     let cb_for_apt = cb.clone();
-    crate::cmd::run_checked(Bin::Apt, &["update"], CmdOpt {
+    crate::cmd::run_package_write_checked(Bin::Apt, &["update"], CmdOpt {
         timeout: Duration::from_secs(300),
         on_line: Some(std::sync::Arc::new(move |l: &str| cb_for_apt(l.to_string()))),
         ..Default::default()

@@ -616,6 +616,64 @@ pub async fn run_checked(bin: Bin, args: &[&str], opt: CmdOpt) -> Result<CmdOutp
     }
 }
 
+/// `/var/lib/dpkg`（apt/dpkg 数据库）是否被只读挂载（官方单元 `ProtectSystem=strict` 会这样）。
+/// 用 `statvfs` 的 `ST_RDONLY` 判定，零副作用、不建临时文件。
+fn dpkg_db_readonly() -> bool {
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(b"/var/lib/dpkg\0".as_ptr() as *const libc::c_char, &mut st) };
+    rc == 0 && (st.f_flag & libc::ST_RDONLY) != 0
+}
+
+/// 包管理**写**命令的统一出口（install / remove / update / hold / unhold）。
+///
+/// 官方单元 `ProtectSystem=strict` 下 `/var/lib/dpkg` 只读，apt 写操作会 EROFS
+/// （`cannot access the dpkg database directory /var/lib/dpkg`）。此时借
+/// `systemd-run` 起一个不继承 ProtectSystem 的一次性 transient 单元执行：主进程
+/// 硬化不变，写 apt/dpkg 数据库与 postinst 写 /etc 的权限只落在这一瞬、这一命令上。
+/// `--quiet` 抑制 systemd 状态行、`--pipe` 把 apt 输出原样接回，故 `on_line` 逐行回调、
+/// 退出码与 stderr 与普通 `run` 同契约；非只读 / 非 systemd 时维持直调。
+pub async fn run_package_write(bin: Bin, args: &[&str], opt: CmdOpt) -> Result<CmdOutput> {
+    if matches!(bin, Bin::Apt | Bin::AptMark | Bin::Dpkg)
+        && opt.run_as.is_none()
+        && dpkg_db_readonly()
+        && Bin::SystemdRun.available()
+    {
+        let sargs = systemd_run_package_args(bin, args, &opt.env)?;
+        let refs: Vec<&str> = sargs.iter().map(String::as_str).collect();
+        return run(Bin::SystemdRun, &refs, opt).await;
+    }
+    run(bin, args, opt).await
+}
+
+/// 构造 `systemd-run` 参数：--quiet 抑制状态行、--pipe 把 apt 输出原样接回；
+/// 环境变量经 --setenv 传给 transient 单元（跳过 PATH/LD_* 以维持安全 PATH）。
+fn systemd_run_package_args(
+    bin: Bin, args: &[&str], env: &HashMap<String, OsString>,
+) -> Result<Vec<String>> {
+    let mut sargs = vec![
+        "--quiet".into(), "--wait".into(), "--collect".into(), "--pipe".into(),
+    ];
+    for (k, v) in env {
+        if k == "PATH" || k.starts_with("LD_") { continue; }
+        sargs.push(format!("--setenv={k}={}", v.to_string_lossy()));
+    }
+    sargs.push(bin.resolved()?.display().to_string());
+    sargs.extend(args.iter().map(|s| s.to_string()));
+    Ok(sargs)
+}
+
+/// 与 [`run_package_write`] 配套的 checked 版本，语义同 [`run_checked`]。
+pub async fn run_package_write_checked(bin: Bin, args: &[&str], opt: CmdOpt) -> Result<CmdOutput> {
+    let out = run_package_write(bin, args, opt).await?;
+    match out.code {
+        Some(0) => Ok(out),
+        other => Err(PanelError::Command {
+            bin: bin.as_str().into(),
+            detail: format!("exit={other:?} stderr={}", panel_core::sanitize::stderr(&out.stderr)),
+        }),
+    }
+}
+
 /// 同步执行命令（出口唯一性纪律内的**同步**分支）。
 ///
 /// 存在理由：CLI 的 `run()` 是纯同步函数，卸载这种一次性、确定性的运维动作
@@ -1336,5 +1394,22 @@ mod tests {
         assert!(!is_executable_file(&ldangle), "断链必须判否且不 panic");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// apt 写命令借 systemd-run 委托时，--quiet/--wait/--collect/--pipe 必在前，
+    /// apt 命令原样跟后；env 只透传非 PATH/LD_* 项（如 DEBIAN_FRONTEND）。
+    #[test]
+    fn systemd_run_package_args_keep_apt_command_and_env() {
+        let mut env = HashMap::new();
+        env.insert("DEBIAN_FRONTEND".to_string(), OsString::from("noninteractive"));
+        env.insert("PATH".to_string(), OsString::from("/evil"));
+        env.insert("LD_PRELOAD".to_string(), OsString::from("/evil.so"));
+        let args = systemd_run_package_args(Bin::AptMark, &["hold", "nginx"], &env).unwrap();
+        let bin = Bin::AptMark.resolved().unwrap().display().to_string();
+        assert_eq!(args, vec![
+            "--quiet", "--wait", "--collect", "--pipe",
+            "--setenv=DEBIAN_FRONTEND=noninteractive",
+            bin.as_str(), "hold", "nginx",
+        ]);
     }
 }
