@@ -140,6 +140,23 @@ pub fn expose_acme_webroot() -> PathBuf {
     PathBuf::from("/var/www/html")
 }
 
+/// Debian 系第三方 apt 源的隔离 keyring 目录。
+///
+/// `LinuxRepo::ensure_repo`（写 keyring）与安装器下发的 systemd `ReadWritePaths`
+/// （`panel-cli::bootstrap::writable_dirs`）都直写它，必须同源：任一处单独改目录，
+/// 硬化单元（`ProtectSystem=strict`）下加源第一步就会 EROFS。
+///
+/// 定义在本文件（panel-os 内）即被 `check-layering.sh` 规则 [3] 豁免：发行版包管理
+/// 目录属平台知识，业务层应经此函数获取，而不是自己拼 `/etc/apt/...`。
+pub fn apt_keyrings_dir() -> PathBuf {
+    PathBuf::from("/etc/apt/keyrings")
+}
+
+/// Debian 系第三方 apt 源的清单目录（`*.list` / `*.sources`）。理由同 [`apt_keyrings_dir`]。
+pub fn apt_sources_list_dir() -> PathBuf {
+    PathBuf::from("/etc/apt/sources.list.d")
+}
+
 /// certbot deploy-hook 脚本路径。必须是**固定路径**：certbot 会把它写进
 /// `/etc/letsencrypt/renewal/*.conf`，续期时按这个绝对路径回调；带随机数会失效。
 pub fn expose_cert_deploy_hook_path() -> PathBuf {

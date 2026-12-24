@@ -76,7 +76,10 @@ TOTAL_PIN = 103
 # 2026-12-07：公网访问自动证书新增 3 处接线（external_output 1 + stderr 2）→ 49。
 # 2026-12-14：ufw 白名单迁移新增「default deny incoming」错误回显 → 50。
 # 2026-12-19：ufw restore_snapshot 回滚重放规则非 0 退出回显接线 sanitize::stderr → 51。
-SANITIZE_PIN = 51
+# 2026-12-24：`/etc` 只读时 useradd 借 systemd-run 执行（bd04606），useradd 失败
+#   回显接线 sanitize::stderr → 52（users.rs）。扫描构造点 103、违例 0；
+#   只更新账本，不放宽违例检查——第 52 处是**新增的真实接线**，不是漏网。
+SANITIZE_PIN = 52
 
 HEAD = re.compile(r"(?:PanelError::)?(Command|ConfigInvalid)\s*\{")
 FIELD = re.compile(r"\bdetail\s*:")

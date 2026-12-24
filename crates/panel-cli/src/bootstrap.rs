@@ -154,11 +154,12 @@ pub fn writable_dirs(layout: &dyn panel_os::PathLayout)
         layout.service_dir(),
         layout.ssh_dropin_dir(),
     ];
-    // 第三方 apt 源（`repo.rs::ensure_repo`）直写 GPG keyring 与 sources.list.d：
-    // 与 web 配置目录同属「面板功能直写的 /etc 落点」，不进白名单则
+    // 第三方 apt 源（`panel-os` 的 `LinuxRepo::ensure_repo`）直写 GPG keyring 与
+    // sources.list.d：与 web 配置目录同属「面板功能直写的 /etc 落点」，不进白名单则
     // ProtectSystem=strict 下装外部源包（grafana / postgresql 等）第一步即 EROFS。
-    optional.push(std::path::PathBuf::from("/etc/apt/keyrings"));
-    optional.push(std::path::PathBuf::from("/etc/apt/sources.list.d"));
+    // 目录常量定义在 panel-os（平台知识），与写 keyring 的实现共用同一事实源。
+    optional.push(panel_os::paths::apt_keyrings_dir());
+    optional.push(panel_os::paths::apt_sources_list_dir());
     (required, optional)
 }
 

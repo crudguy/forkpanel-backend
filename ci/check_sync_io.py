@@ -44,7 +44,7 @@ MICRO = {
     "create_dir_all", "remove_file", "metadata", "read_dir", "set_permissions",
     "Permissions", "symlink_metadata",
 }
-MICRO_PIN = 34  # 2026-11-18 复审：P2-10 dns-01 新增 6 处元数据级操作
+MICRO_PIN = 33  # 2026-11-18 复审：P2-10 dns-01 新增 6 处元数据级操作
 # （hook 目录 create_dir_all、hook/凭据文件 set_permissions、签发后 remove_file
 # ——都是改目录项/inode 属性或删文件，不读内容、不递归，符合 MICRO 语义；
 # 两处内容级 fs::write 已按约定包进 panel_os::fs::blocking）
@@ -52,6 +52,10 @@ MICRO_PIN = 34  # 2026-11-18 复审：P2-10 dns-01 新增 6 处元数据级操�
 # 新增 1 处，仍属元数据级快操作，复审计入。
 # 2026-12-23：删站摘除 Web 配置（sites/crud.rs remove_conf_before_delete，Web 服务器
 # 缺席分支）新增 remove_file 1 处：单个 conf 文件 unlink，不读内容、不递归，符合 MICRO。
+# 2026-12-24：write_crontab 改为 `crontab -` + stdin 传内容（d731937），不再落 /tmp
+# 临时文件，随之移除 remove_file 1 处 → 33。已逐项复核当前 33 处仍全为元数据级快操作
+# （create_dir_all / remove_file / metadata / read_dir / set_permissions 等），
+# 不是把重 IO 漏进白名单；只更新账本。
 
 SCAN_DIRS = ["crates/panel-api/src", "crates/panel-os/src",
              "crates/panel-task/src", "crates/panel-db/src",

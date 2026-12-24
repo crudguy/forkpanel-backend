@@ -11,8 +11,8 @@
 //!    `Io`（权限），不假装成功。
 
 use crate::cmd::{Bin, CmdOpt};
+use crate::paths::{apt_keyrings_dir, apt_sources_list_dir};
 use panel_core::{PanelError, Result};
-use std::path::Path;
 use std::time::Duration;
 
 /// apt 仓库描述格式。
@@ -179,15 +179,16 @@ pub fn build_sources_content(repo: &ThirdPartyRepo, codename: &str) -> String {
     } else {
         repo.suite.to_string()
     };
-    let keyring = format!("/etc/apt/keyrings/{}", repo.keyring_name);
+    let keyring = apt_keyrings_dir().join(repo.keyring_name);
     match repo.format {
         RepoFormat::DebList => {
-            format!("deb [signed-by={keyring}] {} {suite}\n", repo.url)
+            format!("deb [signed-by={}] {} {suite}\n", keyring.display(), repo.url)
         }
         RepoFormat::Deb822 => {
             format!(
-                "Types: deb\nURIs: {}\nSuites: {suite}\nSigned-By: {keyring}\nBy-Hash: Yes\nEnabled: Yes\n",
-                repo.url
+                "Types: deb\nURIs: {}\nSuites: {suite}\nSigned-By: {}\nBy-Hash: Yes\nEnabled: Yes\n",
+                repo.url,
+                keyring.display()
             )
         }
     }
@@ -238,8 +239,8 @@ async fn ensure_repo_inner(repo: &ThirdPartyRepo, sources_content: &str, on_line
     // 用一个 Arc 持有回调：既能直接调用 `cb(...)`，又能 clone 出一个 `'static` 闭包交给
     // CmdOpt::on_line（其字段类型是 `Arc<dyn Fn(&str)+Send+Sync+'static>`，要求捕获值 'static）。
     let cb: std::sync::Arc<dyn Fn(String) + Send + Sync> = std::sync::Arc::from(on_line);
-    let keyrings_dir = Path::new("/etc/apt/keyrings");
-    let sources_dir = Path::new("/etc/apt/sources.list.d");
+    let keyrings_dir = apt_keyrings_dir();
+    let sources_dir = apt_sources_list_dir();
     let keyring_path = keyrings_dir.join(repo.keyring_name);
     let sources_path = sources_dir.join(repo.sources_name);
 
@@ -303,13 +304,13 @@ async fn ensure_repo_inner(repo: &ThirdPartyRepo, sources_content: &str, on_line
     cb(format!("[panel] {} GPG 密钥指纹校验通过", repo.logical));
 
     // 3) 写隔离 keyring（/etc/apt/keyrings 需 root）
-    tokio::fs::create_dir_all(keyrings_dir).await
+    tokio::fs::create_dir_all(&keyrings_dir).await
         .map_err(|e| PanelError::Io(format!("创建 {} 失败{}：{e}", keyrings_dir.display(), io_why(&e))))?;
     tokio::fs::copy(&tmp_key, &keyring_path).await
         .map_err(|e| PanelError::Io(format!("写入 keyring {} 失败{}：{e}", keyring_path.display(), io_why(&e))))?;
 
     // 4) 写 sources.list.d
-    tokio::fs::create_dir_all(sources_dir).await
+    tokio::fs::create_dir_all(&sources_dir).await
         .map_err(|e| PanelError::Io(format!("创建 {} 失败{}：{e}", sources_dir.display(), io_why(&e))))?;
     tokio::fs::write(&sources_path, sources_content).await
         .map_err(|e| PanelError::Io(format!("写入 sources {} 失败{}：{e}", sources_path.display(), io_why(&e))))?;
