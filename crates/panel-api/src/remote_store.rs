@@ -8,7 +8,10 @@
 //!
 //! ## 纪律
 //! 1. URL 经与 webhook 同一份实现校验（仅 http/https、拦控制字符）；
-//! 2. 凭据（`--user "ak:sk"`）作为**单个 argv** 传入，不拼进 shell 字符串；
+//! 2. **凭据绝不进 argv**：早先用 `--user "ak:sk"` 直传，而同机任意用户可读
+//!    `/proc/<pid>/cmdline`（连 `ps` 都不用），AK/SK 与 WebDAV 口令等于明文暴露。
+//!    现在凭据只经 `curl -K -`（`--config -`，配置从 stdin 读）传入，**不落盘**、
+//!    不出现在进程参数里；非机密的 `--aws-sigv4` 仍走 argv；
 //! 3. 固定 `--max-time`：备份产物可能很大，但"无限挂起"比"传失败"更糟——
 //!    挂住的任务会一直占着调度槽；
 //! 4. 失败只返回 Err，**由调用方决定是否影响"本次备份成功"的判定**
@@ -117,7 +120,11 @@ impl RemoteTarget {
         validate_remote_url(&u)
     }
 
-    /// 凭据相关的 argv（两种协议都用 `--user`，S3 另需 `--aws-sigv4`）。
+    /// 非机密的协议参数（两种协议都用）；S3 需要 `--aws-sigv4`。
+    ///
+    /// ⚠ **凭据不走 argv**：`--user "ak:sk"` 会出现在 `/proc/<pid>/cmdline`，
+    /// 同机任意用户可读。凭据只经 [`Self::credential_config`] 走 `curl -K -`
+    /// 的 stdin（见模块文档）。
     fn auth_args(&self) -> Vec<String> {
         let mut a: Vec<String> = Vec::new();
         if self.kind == RemoteKind::S3 {
@@ -129,17 +136,42 @@ impl RemoteTarget {
             a.push("--aws-sigv4".into());
             a.push(format!("aws:amz:{region}:s3"));
         }
-        if let (Some(u), Some(s)) = (&self.user, &self.secret) {
-            if !u.is_empty() {
-                // 整个 "user:secret" 作为单个 argv，不经 shell、无拼接注入面
-                a.push("--user".into());
-                a.push(format!("{u}:{s}"));
-            }
-        }
         a
     }
 
-    async fn run_curl(&self, args: Vec<String>, timeout_secs: u64) -> Result<(), PanelError> {
+    /// curl 配置文件内容（含明文凭据）：调用方必须走 `--config -` 的 stdin，
+    /// **不得**把它拼进 argv，也不得落盘。
+    ///
+    /// 用 curl config 的 `user = "..."` 等价于 `--user`；值里的 `\` `"` 与换行
+    /// 按 curl config 语法转义（凭据可能含特殊字符，未转义会被截断甚至注入
+    /// 额外配置行）。
+    fn credential_config(&self) -> Option<String> {
+        match (&self.user, &self.secret) {
+            (Some(u), Some(s)) if !u.is_empty() => {
+                Some(format!("user = \"{}\"\n", escape_curl_config(&format!("{u}:{s}"))))
+            }
+            _ => None,
+        }
+    }
+
+    /// 把凭据接成 `--config -`（stdin），返回要写给 curl 的配置内容。
+    fn with_auth(&self, mut args: Vec<String>) -> (Vec<String>, Option<String>) {
+        match self.credential_config() {
+            Some(cfg) => {
+                args.push("--config".into());
+                args.push("-".into());
+                (args, Some(cfg))
+            }
+            None => (args, None),
+        }
+    }
+
+    async fn run_curl(
+        &self,
+        args: Vec<String>,
+        timeout_secs: u64,
+        stdin: Option<String>,
+    ) -> Result<(), PanelError> {
         if !Bin::Curl.available() {
             // 宿主无 curl：诚实失败，不假装传成功
             return Err(PanelError::Unsupported("curl"));
@@ -152,6 +184,7 @@ impl RemoteTarget {
             CmdOpt {
                 // 给 curl 留出"自己超时后写错误信息"的余量
                 timeout: Duration::from_secs(timeout_secs + 30),
+                stdin,
                 ..Default::default()
             },
         )
@@ -166,7 +199,12 @@ impl RemoteTarget {
     }
 
     /// 需要读响应体的调用（LIST）：与 [`Self::run_curl`] 同纪律，但返回 stdout。
-    async fn curl_stdout(&self, args: Vec<String>, timeout_secs: u64) -> Result<String, PanelError> {
+    async fn curl_stdout(
+        &self,
+        args: Vec<String>,
+        timeout_secs: u64,
+        stdin: Option<String>,
+    ) -> Result<String, PanelError> {
         if !Bin::Curl.available() {
             return Err(PanelError::Unsupported("curl"));
         }
@@ -174,7 +212,11 @@ impl RemoteTarget {
         let out = panel_os::run(
             Bin::Curl,
             &arg_refs,
-            CmdOpt { timeout: Duration::from_secs(timeout_secs + 30), ..Default::default() },
+            CmdOpt {
+                timeout: Duration::from_secs(timeout_secs + 30),
+                stdin,
+                ..Default::default()
+            },
         )
         .await?;
         if out.code != Some(0) {
@@ -280,8 +322,9 @@ impl RemoteTarget {
             ];
             args.extend(extra);
             args.extend(self.auth_args());
+            let (mut args, stdin) = self.with_auth(args);
             args.push(url);
-            let body = self.curl_stdout(args, LIST_TIMEOUT_SECS).await?;
+            let body = self.curl_stdout(args, LIST_TIMEOUT_SECS, stdin).await?;
 
             let mut page: Vec<String> = match self.kind {
                 RemoteKind::Webdav => {
@@ -333,8 +376,9 @@ impl RemoteTarget {
             dest_s.to_string(),
         ];
         args.extend(self.auth_args());
+        let (mut args, stdin) = self.with_auth(args);
         args.push(url);
-        self.run_curl(args, DOWNLOAD_TIMEOUT_SECS).await
+        self.run_curl(args, DOWNLOAD_TIMEOUT_SECS, stdin).await
     }
 
     /// 上传本地文件到远端。返回远端地址（展示 / 日志用）。
@@ -355,8 +399,9 @@ impl RemoteTarget {
             local_s.to_string(),
         ];
         args.extend(self.auth_args());
+        let (mut args, stdin) = self.with_auth(args);
         args.push(url.clone());
-        self.run_curl(args, UPLOAD_TIMEOUT_SECS).await?;
+        self.run_curl(args, UPLOAD_TIMEOUT_SECS, stdin).await?;
         Ok(url)
     }
 
@@ -377,8 +422,9 @@ impl RemoteTarget {
             "DELETE".into(),
         ];
         args.extend(self.auth_args());
+        let (mut args, stdin) = self.with_auth(args);
         args.push(url);
-        self.run_curl(args, DELETE_TIMEOUT_SECS).await
+        self.run_curl(args, DELETE_TIMEOUT_SECS, stdin).await
     }
 
     /// 连接自检：上传一个探针对象，再删除它。返回探针对象 URL。
@@ -470,16 +516,71 @@ mod tests {
     }
 
     #[test]
-    fn auth_args_shape() {
-        // webdav：只有 --user
-        let a = webdav().auth_args();
-        assert_eq!(a, vec!["--user".to_string(), "u:p".to_string()]);
-        // s3：先 --aws-sigv4（带 region），再 --user
+    fn auth_args_carry_only_non_secret_protocol_flags() {
+        // webdav：凭据走 stdin，argv 里什么都不该有
+        assert!(webdav().auth_args().is_empty(), "凭据不得出现在 argv");
+        // s3：先 --aws-sigv4（带 region），凭据同样不在 argv
         let b = s3().auth_args();
         assert_eq!(b[0], "--aws-sigv4");
         assert_eq!(b[1], "aws:amz:cn-north-1:s3");
-        assert_eq!(b[2], "--user");
-        assert_eq!(b[3], "AK:SK");
+        assert!(
+            !b.iter().any(|a| a.contains("AK:SK") || a == "--user"),
+            "AK/SK 绝不进 argv：/proc/<pid>/cmdline 同机可读"
+        );
+    }
+
+    #[test]
+    fn credential_config_goes_to_curl_stdin_not_argv() {
+        let t = webdav();
+        let (args, stdin) = t.with_auth(vec!["--fail".into()]);
+        assert_eq!(args, vec!["--fail", "--config", "-"], "必须用 `-K -` 从 stdin 读配置");
+        assert_eq!(stdin.as_deref(), Some("user = \"u:p\"\n"));
+        // 无凭据时不加 --config，也不写 stdin（不能凭空空转）
+        let mut t2 = webdav();
+        t2.user = None;
+        t2.secret = None;
+        let (args2, stdin2) = t2.with_auth(vec!["--fail".into()]);
+        assert_eq!(args2, vec!["--fail"]);
+        assert_eq!(stdin2, None);
+    }
+
+    /// 凭据里出现引号 / 反斜杠 / 换行时，必须转义成单个 config 值——
+    /// 否则值被截断，甚至注入额外配置行（`url = "http://attacker"`）。
+    #[test]
+    fn credential_values_are_escaped_for_curl_config() {
+        let mut t = webdav();
+        t.user = Some("a\"b".into());
+        t.secret = Some("p\\w\nurl = \"http://evil\"".into());
+        let cfg = t.credential_config().expect("有凭据就应有配置");
+        assert!(cfg.starts_with("user = \""), "{cfg}");
+        assert!(cfg.ends_with("\"\n"), "{cfg}");
+        assert!(!cfg.trim_end_matches('\n').trim_end_matches('"').contains('\n'),
+            "换行必须被转义，否则注入额外配置行：{cfg}");
+        assert!(cfg.contains("\\\""), "双引号必须转义：{cfg}");
+        assert!(cfg.contains("\\\\"), "反斜杠必须转义：{cfg}");
+    }
+
+    /// 源码守卫：生产段不得再出现 `--user`，且 4 个 curl 调用点都接 `with_auth`。
+    /// 纯函数单测挡不住「新加一个调用点又用回 --user」——那是本次修复的原始形态。
+    #[test]
+    fn production_code_never_puts_credentials_in_argv() {
+        let src = include_str!("remote_store.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        let code: Vec<&str> = prod
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect();
+        let joined = code.join("\n");
+        assert!(!joined.contains("--user"), "生产段不得再用 `--user` 传凭据");
+        assert!(
+            joined.contains("--config"),
+            "凭据必须走 `--config -`（stdin），否则又回到 argv"
+        );
+        assert_eq!(
+            joined.matches("self.with_auth(").count(),
+            4,
+            "list/download/upload/delete 四个 curl 调用点都必须接凭据配置；新增调用点请复审本守卫"
+        );
     }
 
     #[test]
@@ -556,6 +657,26 @@ fn urlencode(s: &str) -> String {
             o.push(b as char);
         } else {
             o.push_str(&format!("%{b:02X}"));
+        }
+    }
+    o
+}
+
+/// 把任意凭据转义成 curl config 的双引号字符串内容。
+///
+/// curl 的 `-K` 配置解析器认 `\\` `\"` `\t` `\n` `\r` `\v`；不转义时一个引号
+/// 就能截断值、一个换行就能注入额外配置行（例如 `url = "http://attacker"`）。
+/// 只做这几种转义即可覆盖「值本身是任意字节串」的需求。
+fn escape_curl_config(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => o.push_str("\\\\"),
+            '"' => o.push_str("\\\""),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            _ => o.push(c),
         }
     }
     o
