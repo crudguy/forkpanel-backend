@@ -95,6 +95,9 @@ pub async fn overview(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<J
     // 与采样环形缓冲共用同一口径：按 device 去重，排除 bind mount 重复计数
     // （实测同一块 196 GiB 盘被 9 条 bind mount 累加成 1.75 TiB）。
     let (disk_total, disk_used) = panel_os::sum_local_disks(&snap.disks);
+    // 网络只累加物理上行口：容器网桥/veth、bond、tun/wg 与 lo 会和物理网卡
+    // 重复计同一份流量（见 panel_os::sum_net_rates）。
+    let (net_in, net_out) = panel_os::sum_net_rates(&snap.nets);
     Ok(ok(OverviewResp {
         ts: snap.ts_unix,
         uptime_sec: snap.uptime_sec,
@@ -102,11 +105,13 @@ pub async fn overview(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<J
         mem_used_kib: snap.mem.used_kib,
         mem_total_kib: snap.mem.total_kib,
         load1: snap.cpu.load1,
-        disks: snap.disks.len(),
+        // 数量必须与上面的容量求和同口径：此前直接用 snap.disks.len()，把 tmpfs、
+        // devpts、snap 的 loop squashfs 和同一块盘的 bind mount 全算成「磁盘」。
+        disks: panel_os::local_disk_count(&snap.disks),
         disk_used_bytes: disk_used,
         disk_total_bytes: disk_total,
-        net_in_bps: snap.nets.iter().filter(|n| n.iface != "lo").map(|n| n.rx_rate_bps).sum(),
-        net_out_bps: snap.nets.iter().filter(|n| n.iface != "lo").map(|n| n.tx_rate_bps).sum(),
+        net_in_bps: net_in,
+        net_out_bps: net_out,
         tier: match state.tier {
             panel_core::Tier::Nano => "nano",
             panel_core::Tier::Small => "small",
@@ -251,8 +256,15 @@ pub async fn history(
 /// （CPU 总体 + per-core、load1/5/15、内存 + swap 明细、每挂载点磁盘、每网卡吞吐、进程数）。
 pub async fn snapshot(State(state): State<Shared>, Auth(s): Auth) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::SYSTEM_VIEW)?;
-    let snap = state.os.metrics().snapshot().await?;
-    Ok(ok(snap))
+    // 与 overview 同一条规矩：只读采集循环缓存的快照，**绝不自己调 snapshot()**——
+    // CPU/网速都是区间值，谁调谁重置 panel-os 的共享采样基准：调用方拿到被截断的
+    // 抖动值，同时把采集循环下一次的窗口也截短（专业页每 2s 轮询一次，等于每秒
+    // 多插一个采样点）。缓存尚未产出（首启 1 秒内）才兜底。
+    let snap = match state.cached_snapshot().await {
+        Some(s) => s,
+        None => std::sync::Arc::new(state.os.metrics().snapshot().await?),
+    };
+    Ok(ok(&*snap))
 }
 
 /// 枚举本机系统账户（只读 `/etc/passwd`），供「运行用户」下拉等选择入口使用。
@@ -752,6 +764,35 @@ mod tests {
                 "{name} 必须且只能有一处按 (total, used) 顺序解构（顺序反了会让容量与已用对调）");
             assert!(!code.contains("!d.is_network_fs).map(|d| d."),
                 "{name} 不得退回逐条累加（bind mount 会重复计数）");
+        }
+    }
+
+    /// 概览与专业快照都必须读采集循环写好的缓存快照。
+    /// CPU/网速是区间值：谁调 `snapshot()` 谁重置 panel-os 的共享采样基准，
+    /// 于是调用方拿到被截断的抖动值、采集循环下一次的窗口也被截短
+    /// （专业页每 2s 轮询一次，等于每秒多插一个采样点）。
+    #[test]
+    fn both_metric_endpoints_read_cached_snapshot() {
+        let code = crate::test_support::production_source(include_str!("system.rs"));
+        assert_eq!(code.matches("state.cached_snapshot().await").count(), 2,
+            "overview 与 snapshot 都必须读缓存快照（只有首启兜底才允许现采）");
+        assert!(!code.contains("let snap = state.os.metrics().snapshot().await?;"),
+            "不得退回每次请求现采（会截断采集循环的采样窗口）");
+    }
+
+    /// 网络汇总必须共用 `sum_net_rates`：只排除 lo 的旧写法会把 veth/网桥/tun
+    /// 上的同一份流量重复累加（实测带隧道的主机会显示 2~3 倍带宽）。
+    #[test]
+    fn net_rates_use_shared_virtual_iface_filter() {
+        for (name, src) in [
+            ("overview", include_str!("system.rs")),
+            ("sample", include_str!("../../../panel-cli/src/cmd/serve.rs")),
+        ] {
+            let code = crate::test_support::production_source(src);
+            assert_eq!(code.matches("panel_os::sum_net_rates(&snap.nets)").count(), 1,
+                "{name} 必须且只能有一处整机吞吐求和");
+            assert!(!code.contains("n.iface != \"lo\""),
+                "{name} 不得退回只排除 lo 的逐口求和（虚拟口会重复计数）");
         }
     }
 

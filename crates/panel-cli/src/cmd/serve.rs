@@ -484,6 +484,9 @@ async fn register_internal_jobs(
                 // 既拿到抖动值、又截短下一次采样窗口（见 AppState::cached_snapshot）。
                 let snap = Arc::new(snap);
                 let (disk_total, disk_used) = panel_os::sum_local_disks(&snap.disks);
+                // 网络与 overview 共用 sum_net_rates：排除 lo 与 veth/网桥/bond/tun 等
+                // 虚拟口，否则同一份流量会被物理口和虚拟口各算一遍。
+                let (net_in, net_out) = panel_os::sum_net_rates(&snap.nets);
                 state_for_sample.record_snapshot(snap.clone()).await;
                 let mut g = metrics.lock().unwrap_or_else(|e| e.into_inner());
                 g.record(panel_db::ring::Sample {
@@ -494,12 +497,11 @@ async fn register_internal_jobs(
                     swap_used_kib: snap.mem.swap_used_kib,
                     // 与 /system/overview 共用 panel_os::sum_local_disks：按 device 去重，
                     // 排除 bind mount 重复计数与内存/网络盘。两处各写一遍求和必漂移。
-                    // 网络速率排除回环接口 lo。
+                    // 网络速率走 sum_net_rates（排除 lo 与虚拟/隧道口）。
                     disk_used_bytes: disk_used,
                     disk_total_bytes: disk_total,
-                    // SystemSnapshot 字段是 nets（复数）；NetSample 速率字段是 rx/tx_rate_bps
-                    net_in_bps: snap.nets.iter().filter(|n| n.iface != "lo").map(|n| n.rx_rate_bps).sum(),
-                    net_out_bps: snap.nets.iter().filter(|n| n.iface != "lo").map(|n| n.tx_rate_bps).sum(),
+                    net_in_bps: net_in,
+                    net_out_bps: net_out,
                     load1: snap.cpu.load1,
                 });
                 Ok(())

@@ -55,6 +55,30 @@ pub struct DiskSample {
     pub is_network_fs: bool,
 }
 
+/// 内存 / 伪文件系统：占的是内存（内存卡已体现），既不计容量也不计磁盘数量。
+const MEMORY_OR_PSEUDO_FS: &[&str] = &[
+    "tmpfs", "ramfs", "devtmpfs", "hugetlbfs", "efivarfs",
+    "proc", "sysfs", "cgroup", "cgroup2", "pstore", "mqueue",
+    "securityfs", "bpf", "debugfs", "fusectl", "tracefs", "configfs",
+    "devpts", "autofs", "binfmt_misc",
+];
+
+/// 真正参与「本地磁盘」统计的挂载条目：排除网络盘与内存/伪 fs，并按 `device` 去重。
+///
+/// 容量求和与磁盘数量**都必须走这里**：此前数量用的是 `/proc/mounts` 未过滤行数，
+/// 一台只有 2 个文件系统的主机报出 21、线上一台报 32（tmpfs、devpts、snap 的 loop
+/// squashfs、同一块盘的 bind mount 各算一条），与容量口径自相矛盾。
+fn local_disk_samples(disks: &[DiskSample]) -> Vec<&DiskSample> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for d in disks {
+        if d.is_network_fs || MEMORY_OR_PSEUDO_FS.contains(&d.fs_type.as_str()) { continue; }
+        if !seen.insert(d.device.as_str()) { continue; }
+        out.push(d);
+    }
+    out
+}
+
 /// 本地物理磁盘汇总 `(总字节, 已用字节)`：概览卡与采样环形缓冲**共用同一口径**。
 ///
 /// ⚠ 必须按 `device` 去重：`/proc/mounts` 里 systemd 的 `BindPaths` / 容器挂载会让
@@ -63,22 +87,19 @@ pub struct DiskSample {
 /// 内存/伪文件系统不计入磁盘容量（占的是内存，内存卡已体现）；网络盘同样排除。
 /// 明细列表仍保留全部挂载点——去重只发生在汇总层，不影响专业快照页。
 pub fn sum_local_disks(disks: &[DiskSample]) -> (u64, u64) {
-    const MEMORY_OR_PSEUDO_FS: &[&str] = &[
-        "tmpfs", "ramfs", "devtmpfs", "hugetlbfs", "efivarfs",
-        "proc", "sysfs", "cgroup", "cgroup2", "pstore", "mqueue",
-        "securityfs", "bpf", "debugfs", "fusectl", "tracefs", "configfs",
-        "devpts", "autofs", "binfmt_misc",
-    ];
-    let mut seen = std::collections::HashSet::new();
     let mut total = 0u64;
     let mut used = 0u64;
-    for d in disks {
-        if d.is_network_fs || MEMORY_OR_PSEUDO_FS.contains(&d.fs_type.as_str()) { continue; }
-        if !seen.insert(d.device.as_str()) { continue; }
+    for d in local_disk_samples(disks) {
         total = total.saturating_add(d.total_bytes);
         used = used.saturating_add(d.used_bytes);
     }
     (total, used)
+}
+
+/// 本地磁盘数量：与 [`sum_local_disks`] **完全同口径**（同一过滤 + 同一 device 去重），
+/// 因此它等于「参与容量求和的设备数」，而不是 `/proc/mounts` 的行数。
+pub fn local_disk_count(disks: &[DiskSample]) -> usize {
+    local_disk_samples(disks).len()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -89,6 +110,30 @@ pub struct NetSample {
     /// 上次采样以来的速率（字节/秒），由实现计算
     pub rx_rate_bps: u64,
     pub tx_rate_bps: u64,
+}
+
+/// 虚拟 / 隧道接口的命名前缀：它们与物理网卡承载**同一份流量**。
+///
+/// `/proc/net/dev` 是按接口列计数器的，一条报文在「容器 veth → 网桥 → 上行网卡」
+/// 上会被每个接口各记一次；只排除 `lo` 再全机求和，概览网速就会是真实带宽的
+/// 2~3 倍（实测一台带 tun 的机器：`ens33` 与 `singbox_tun` 把同一份流量各算一遍）。
+const VIRTUAL_IFACE_PREFIXES: &[&str] = &[
+    "lo", "veth", "docker", "br", "virbr", "vnet", "tap", "tun", "wg", "bond",
+    "ppp", "cni", "flannel", "cali", "cilium", "lxc", "lxd", "dummy", "ifb",
+    "vmnet", "vxlan",
+];
+
+/// 是否为回环 / 虚拟 / 隧道接口（不应计入整机吞吐）。
+pub fn is_virtual_iface(name: &str) -> bool {
+    VIRTUAL_IFACE_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// 整机真实吞吐 `(入站, 出站)`，单位 bit/s：只累加物理上行网卡，
+/// 排除回环、容器网桥/veth、bond 与 tun/wg 等隧道口，避免同一份流量重复计数。
+pub fn sum_net_rates(nets: &[NetSample]) -> (u64, u64) {
+    nets.iter().filter(|n| !is_virtual_iface(&n.iface)).fold((0u64, 0u64), |(rx, tx), n| {
+        (rx.saturating_add(n.rx_rate_bps), tx.saturating_add(n.tx_rate_bps))
+    })
 }
 
 /// 温度传感器读数（取自 `/sys/class/hwmon`，内核以**毫摄氏度**暴露）。
@@ -2612,6 +2657,49 @@ mod tests {
         let (total, used) = sum_local_disks(&list);
         assert_eq!(total, 296 * 1024 * 1024 * 1024, "同一 device 只算一次 + 另一块真盘");
         assert_eq!(used, 171 * 1024 * 1024 * 1024);
+    }
+
+    /// 磁盘数量必须与容量同口径：同一份夹具里 12 条挂载（9 条 bind mount、tmpfs、
+    /// NFS、一块真盘）只能报 2。此前用 `snap.disks.len()`，线上因此把 21 条挂载点
+    /// 报成「21 块磁盘」（内存/伪 fs 与 bind mount 全被算进去）。
+    #[test]
+    fn local_disk_count_uses_capacity_scope_not_mount_lines() {
+        let mut list: Vec<DiskSample> =
+            (0..9).map(|_| disk("/dev/sda2", "ext4", 196, 141, false)).collect();
+        list.push(disk("tmpfs", "tmpfs", 8, 1, false));
+        list.push(disk("server:/data", "nfs4", 500, 400, true));
+        list.push(disk("/dev/sdb1", "xfs", 100, 30, false));
+
+        assert_eq!(list.len(), 12, "夹具本身要有 12 条挂载行");
+        assert_eq!(local_disk_count(&list), 2, "只数参与容量求和的设备");
+        assert_eq!(local_disk_count(&[]), 0);
+    }
+
+    fn net(iface: &str, rx: u64, tx: u64) -> NetSample {
+        NetSample {
+            iface: iface.into(), rx_bytes: 0, tx_bytes: 0,
+            rx_rate_bps: rx, tx_rate_bps: tx,
+        }
+    }
+
+    /// 整机吞吐只累加物理上行口：回环、容器 veth/网桥、bond 与 tun/wg 隧道
+    /// 承载的是同一份流量，全加会把真实带宽放大 2~3 倍。
+    #[test]
+    fn sum_net_rates_skips_loopback_and_virtual_ifaces() {
+        let nets = vec![
+            net("lo", 9_000_000, 9_000_000),
+            net("eth0", 8_000_000, 2_000_000),
+            net("enp3s0", 1_000_000, 500_000),
+            net("veth1a2b3c", 7_000_000, 7_000_000),
+            net("docker0", 6_000_000, 6_000_000),
+            net("br-d58cfbae676b", 5_000_000, 5_000_000),
+            net("virbr0", 4_000_000, 4_000_000),
+            net("bond0", 3_000_000, 3_000_000),
+            net("tun0", 2_000_000, 2_000_000),
+            net("wg0", 1_000_000, 1_000_000),
+        ];
+        assert_eq!(sum_net_rates(&nets), (9_000_000, 2_500_000), "只有 eth0 + enp3s0 计入");
+        assert_eq!(sum_net_rates(&[]), (0, 0));
     }
 
     #[test]
