@@ -3,8 +3,9 @@
 #
 # 前提（在 CI / 有网环境执行）：
 #   cargo install cargo-zigbuild     # 只是 cargo 子命令，**不会**自动下载 zig 本体
-#   zig（0.13+）                     # ⚠ 必须单独安装，否则报 Failed to find zig 直接挂
-#                                     #   CI 见 release.yml 的 mlugg/setup-zig@v2
+#   zig（0.13+；CI 钉 0.16.0）      # ⚠ 必须单独安装，否则报 Failed to find zig 直接挂
+#                                     #   CI 见 release.yml 的「安装 Zig 编译器」步骤：
+#                                     #   下官方 tarball + sha256 校验 + 解压进 PATH
 #   openssl（1.1.1+）                # ed25519 签名，签用 pkeyutl -sign -rawin
 #                                     #   ⚠ 不能用 dgst -sign：官方文档明确不支持 Ed25519
 #   openssl genpkey -algorithm ed25519 -out "$KEY"   # 生成您的签名私钥（妥善保管，勿入库）
@@ -29,7 +30,7 @@ command -v cargo-zigbuild >/dev/null 2>&1 || { echo "缺少 cargo-zigbuild：car
 # 在这里提前拦住并说清病因，省去下一次「看不出为什么」的 CI 红。
 command -v zig >/dev/null 2>&1 || {
   echo "缺少 zig 编译器（cargo-zigbuild 依赖它，且不会自动下载）：" >&2
-  echo "  Debian/Ubuntu：下载官方 tarball 解压后加进 PATH；CI 见 release.yml 的 mlugg/setup-zig@v2" >&2
+  echo "  Debian/Ubuntu：下载官方 tarball 解压后加进 PATH；CI 见 release.yml 的「安装 Zig 编译器」步骤" >&2
   exit 1
 }
 command -v openssl >/dev/null 2>&1 || { echo "缺少 openssl" >&2; exit 1; }

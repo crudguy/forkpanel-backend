@@ -67,7 +67,7 @@ jobs:
           tool: sccache
 
       - name: 缓存 sccache 编译中间产物
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/sccache-cache
           key: sccache-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
@@ -83,14 +83,38 @@ jobs:
       # ⚠ cargo-zigbuild 只是 cargo 子命令包装器，**不含 zig 编译器本体**——
       #   缺 zig 时它报 `Failed to find zig / cannot find binary path` 直接挂。
       #   必须单独装 zig（taiki-e/install-action 的工具清单里没有 zig，只能走
-      #   cargo-binstall 兜底，而 zig 不是 Rust crate ⇒ 兜底也失败，故用官方 setup-zig）。
+      #   cargo-binstall 兜底，而 zig 不是 Rust crate ⇒ 兜底也失败）。
+      # ⭐ 不再用 mlugg/setup-zig：它的 action.yml 至今（含最新 v2.2.1 / main）声明
+      #   `runs.using: node20`，runner 已于 2026-09-23 移除 Node 20，每次发版都会打
+      #   「Node.js 20 is deprecated…forced to run on Node.js 24」告警，而上游没有可换的
+      #   node24 版本。改成纯 run 步骤（无 JS runtime，告警源头消失），并顺带多一层
+      #   sha256 校验——比「信 action 下什么就是什么」更严。
       - name: 安装 Zig 编译器（cargo-zigbuild 的 linker 后端）
-        uses: mlugg/setup-zig@v2
-        with:
-          # 钉死版本，理由同 rust 1.100.1：留空（""）会 fallback 到 latest，
-          # 某天 zig 发新版改了 musl/CLI 行为就把发版搞红，属于同一类「移动靶」。
+        run: |
+          set -euo pipefail
+          # 钉死版本，理由同 rust 1.100.1：用 latest 时某天 zig 发新版改了 musl/CLI
+          # 行为就把发版搞红，属于同一类「移动靶」。
           # 0.16.0 = cargo-zigbuild 维护者 Dockerfile 实际验证过的版本。
-          version: "0.16.0"
+          ZIG_VERSION="0.16.0"
+          # sha256 取自 ziglang.org 官方 tarball 实测值（2026-12-24 重算核对），
+          # 钉住内容而不只是版本号：上游若重打包同版本号，这里会当场判红。
+          case "$(uname -m)" in
+            x86_64)  ZIG_ARCH="x86_64";  ZIG_SHA256="70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00" ;;
+            aarch64) ZIG_ARCH="aarch64"; ZIG_SHA256="ea4b09bfb22ec6f6c6ceac57ab63efb6b46e17ab08d21f69f3a48b38e1534f17" ;;
+            *) echo "不支持的 runner 架构：$(uname -m)" >&2; exit 1 ;;
+          esac
+          url="https://ziglang.org/download/${ZIG_VERSION}/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz"
+          echo "下载 $url"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "$url"
+          echo "${ZIG_SHA256}  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          # tarball 只有一个顶层目录（zig-<arch>-linux-<ver>/），剥掉它再解压
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+          # 当场验版本：跑得起来且版本号对得上，才算这一步真的装好了
+          got="$("$RUNNER_TEMP/zig/zig" version)"
+          [ "$got" = "$ZIG_VERSION" ] || { echo "zig 版本不符：期望 $ZIG_VERSION，实得 $got" >&2; exit 1; }
+          echo "zig $got 就绪：$RUNNER_TEMP/zig"
 
       - name: Node.js 26.15.0 LTS
         uses: actions/setup-node@v5
@@ -219,7 +243,7 @@ jobs:
       # ⚠ 先传成 **draft**：此刻用户看不到这个 Release。见文件末尾的「自动回滚」。
       - name: 上传为草稿 Release（用户不可见）
         id: publish
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           draft: true
           tag_name: ${{ steps.meta.outputs.tag }}
