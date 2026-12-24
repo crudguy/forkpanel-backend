@@ -384,7 +384,7 @@ fn build_router_with(state: Shared, strict: bool) -> Router {
         .route("/api/v1/backups/test-remote", post(backups::test_remote))
         // 系统自动备份（面板库每日快照）。静态段优先于 `{id}`，与 test-remote 同理。
         .route("/api/v1/backups/system", get(backups::system_artifacts))
-        .route("/api/v1/backups/system/{name}", get(backups::system_download))
+        .route("/api/v1/backups/system/{name}", get(backups::system_download).delete(backups::system_delete))
         .route("/api/v1/backups/{id}", patch(backups::patch).delete(backups::delete))
         .route("/api/v1/backups/{id}/run", post(backups::run))
         .route("/api/v1/backups/{id}/artifacts", get(backups::artifacts))

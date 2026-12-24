@@ -3858,6 +3858,21 @@ paths:
         '200': { description: 二进制流（application/octet-stream） }
         '400': { description: 文件名非法 }
         '404': { description: 产物不存在 }
+    delete:
+      operationId: delete_backups_system_name
+      tags: [backups]
+      summary: 删除某份系统自动备份
+      description: |
+        需 `backup.manage`；同样经文件名白名单 `^panel-[0-9]+\.db$` + canonicalize
+        父目录校验，只删这一份快照，不影响备份计划与其余产物。
+      security: [cookieAuth, csrfHeader]
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: 已删除 }
+        '400': { description: 文件名非法 }
+        '403': { description: "无 backup.manage 权限，或路径逃逸" }
+        '404': { description: 产物不存在 }
 
   /api/v1/backups/{id}:
     patch:

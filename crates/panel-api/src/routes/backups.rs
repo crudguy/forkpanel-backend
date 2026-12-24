@@ -2797,6 +2797,36 @@ pub async fn system_download(
     download_response(&canon, &name).await
 }
 
+/// `DELETE /api/v1/backups/system/{name}`：删除某份系统自动备份。
+///
+/// 与下载同等级的两道沙箱校验（文件名白名单 + canonicalize 父目录），
+/// 且只准 `BACKUP_MANAGE`——查看权不该能删掉最后一次快照。
+pub async fn system_delete(
+    State(state): State<Shared>,
+    Auth(s): Auth,
+    AxPath(name): AxPath<String>,
+) -> ApiResult<axum::http::StatusCode> {
+    crate::auth::require(&s, perm::BACKUP_MANAGE)?;
+    if !is_daily_db_name(&name) {
+        return Err(ApiError::bad_request("name", "invalid backup name"));
+    }
+    let dir = state.os.paths().backup_dir();
+    let canon_dir = tokio::fs::canonicalize(&dir)
+        .await
+        .map_err(|_| ApiError::not_found("backup dir"))?;
+    let canon = tokio::fs::canonicalize(dir.join(&name))
+        .await
+        .map_err(|_| ApiError::not_found("backup"))?;
+    if canon.parent() != Some(canon_dir.as_path()) {
+        return Err(ApiError::forbidden(perm::BACKUP_MANAGE));
+    }
+    tokio::fs::remove_file(&canon)
+        .await
+        .map_err(|e| PanelError::Internal(format!("删除系统备份 {name} 失败：{e}")))?;
+    audit(&state, &s, "backup.system.delete", &name, "ok").await;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
 /// 把一个**已通过沙箱校验**的本地文件包成下载响应：流式 + 下载头。
 /// 系统快照与计划产物共用，避免两处各拼一遍头（漏一个 Content-Length 就会
 /// 变成不确定长度的 chunked，下载体验差且不好断点续传）。
