@@ -60,8 +60,12 @@ pub const IP_LIMIT: usize = 600;
 pub const IP_WINDOW: Duration = Duration::from_secs(60);
 
 /// 全局 per-IP 限流桶。与 `ActionLimiter` 刻意分开：后者按 `(user, action)`
-/// 分桶、只护已认证的重活；这里按**TCP 对端 IP** 分桶，护整站所有请求。
+/// 分桶、只护已认证的重活；这里按**客户端 IP** 分桶，护整站所有请求。
 /// 两者互不挤占额度——一个用户狂点安装不该让同 IP 的其他请求被连带限流。
+///
+/// ⚠ 「客户端 IP」由 [`crate::routes::auth::client_ip`] 给出（全仓唯一判据，
+/// 反代场景只在回环 peer 时才采信转发头）；本类型只负责按 key 计数，
+/// **不做任何来源判定**——判据分叉就是限流被绕过。
 pub struct IpLimiter {
     inner: ActionLimiter,
 }
@@ -74,11 +78,21 @@ impl IpLimiter {
     /// 放行 `Ok(())` 并记账；超限返回 `Err(retry_after_secs)`（不记账）。
     /// `now` 仅为可测注入，生产传 `Instant::now()`。
     pub fn check_ip(&self, ip: std::net::IpAddr, now: Instant) -> Result<(), u64> {
-        self.inner.check_at(&ip.to_string(), "all", now)
+        self.check_key_at(&ip.to_string(), now)
     }
 
     pub fn check(&self, ip: std::net::IpAddr) -> Result<(), u64> {
         self.check_ip(ip, Instant::now())
+    }
+
+    /// 按**已解析的客户端 key** 记账。key 的防伪造由调用方负责
+    /// （见 `client_ip`），这里只把它当不透明字符串。
+    pub fn check_key(&self, key: &str) -> Result<(), u64> {
+        self.check_key_at(key, Instant::now())
+    }
+
+    fn check_key_at(&self, key: &str, now: Instant) -> Result<(), u64> {
+        self.inner.check_at(key, "all", now)
     }
 }
 

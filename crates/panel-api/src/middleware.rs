@@ -319,12 +319,17 @@ pub async fn read_only_guard(
 /// `request_log` 之前——被 429 的请求也要留日志行。具体次序与唯一性由
 /// cmd/serve.rs 装配、main.rs 接线守卫钉死。
 ///
-/// # IP 来源：只认 TCP 对端，不认转发头
-/// 取 `ConnectInfo<SocketAddr>`（由 `into_make_service_with_connect_info`
-/// 注入），**不读** `X-Forwarded-For` / `X-Real-IP`：无反代时那些头等于
-/// 客户端自填，改一个头就能绕过限流。代价是面板置于 nginx 之后时所有
-/// 请求落在同一桶（对端是 nginx）——那应由 nginx 自己限速，而不是让
-/// 面板信任可伪造的头。
+/// # IP 来源：与登录侧**同一判据**（`auth::client_ip`）
+/// 判据收敛在 `client_ip` 一处：**只有 TCP peer 是回环时才信 `X-Real-IP` /
+/// `X-Forwarded-For`**，公网直连一律用 TCP 对端。
+///
+/// 此前这里直接拿 `ConnectInfo` 的 peer IP 分桶，而官方反代（`panel expose`）
+/// 固定 `proxy_pass 127.0.0.1` ⇒ 所有客户端共用 `127.0.0.1` 一个桶：既互相
+/// 挤额度（600/min 被十几个人刷新就打 429），又给了任意客户端「狂打即全站 429」
+/// 的免认证 DoS 开关。反代场景下登录侧已按真实 IP 分桶，限流不能退化成单桶。
+///
+/// 防伪造纪律不变：不要把这里改成「无条件读转发头」——公网 peer 自填的
+/// `X-Real-IP` 一旦被采信，换一个头就换一个桶，限流等于不存在。
 pub async fn ip_rate_limit(
     State(limiter): State<Arc<crate::ratelimit::IpLimiter>>,
     req: Request,
@@ -336,7 +341,8 @@ pub async fn ip_rate_limit(
         // 任何内嵌调用都 429，反而制造「配了就用不了」的假控制。
         return next.run(req).await;
     };
-    match limiter.check(peer.0.ip()) {
+    let ip = crate::routes::auth::client_ip(req.headers(), Some(peer.0));
+    match limiter.check_key(&ip) {
         Ok(()) => next.run(req).await,
         Err(wait) => ApiError::too_many_requests(wait).into_response(),
     }
@@ -754,6 +760,63 @@ mod tests {
     // `wiring_guard_tests`——生产 serve 链在 main.rs 里又设了一次 SPA fallback
     // （`.fallback(embed::static_handler)`），日志层挂在本库 build_router 上罩不住
     // 它；完整论述见 routes.rs 接线段注释。
+
+    /// 反代场景（复盘 A2）：`panel expose` 从回环 `proxy_pass 127.0.0.1`，
+    /// 必须按 `X-Real-IP`（真实客户端）分桶，不能全站共用 `127.0.0.1` 单桶；
+    /// 而公网 peer 伪造同一个头**不得换桶**（否则改个头就绕过限流）。
+    /// 负向对照：把判据改回裸 `peer.0.ip()` ⇒ 第二段（不同头独立桶）立刻变红。
+    #[tokio::test]
+    async fn ip_rate_limit_buckets_by_real_ip_only_from_loopback() {
+        use axum::body::Body;
+        use axum::extract::ConnectInfo;
+        use axum::http::{Request, StatusCode};
+        use axum::{routing::get, Router};
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
+
+        async fn ping() -> &'static str { "pong" }
+        async fn hit_as(app: Router, peer: SocketAddr, real_ip: Option<&str>) -> StatusCode {
+            let mut b = Request::builder().uri("/ping");
+            if let Some(ip) = real_ip {
+                b = b.header("x-real-ip", ip);
+            }
+            let req = b.extension(ConnectInfo(peer)).body(Body::empty()).unwrap();
+            app.oneshot(req).await.unwrap().status()
+        }
+
+        let limiter = std::sync::Arc::new(crate::ratelimit::IpLimiter::new());
+        let app = Router::new()
+            .route("/ping", get(ping))
+            .layer(axum::middleware::from_fn_with_state(limiter, ip_rate_limit));
+
+        let loopback: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let a = "203.0.113.10";
+        let b = "203.0.113.11";
+        for _ in 0..crate::ratelimit::IP_LIMIT {
+            assert_eq!(hit_as(app.clone(), loopback, Some(a)).await, StatusCode::OK);
+        }
+        assert_eq!(
+            hit_as(app.clone(), loopback, Some(a)).await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "反代下必须按 X-Real-IP 分桶：同一真实客户端超限就该 429"
+        );
+        assert_eq!(
+            hit_as(app.clone(), loopback, Some(b)).await,
+            StatusCode::OK,
+            "不同真实客户端必须各自成桶——否则十几个人的刷新会互相挤额度（全站单桶）"
+        );
+
+        // 公网 peer 直连：头由客户端自填，必须完全忽略（用 TCP 对端的桶）
+        let public: SocketAddr = "198.51.100.7:5000".parse().unwrap();
+        for _ in 0..crate::ratelimit::IP_LIMIT {
+            assert_eq!(hit_as(app.clone(), public, None).await, StatusCode::OK);
+        }
+        assert_eq!(
+            hit_as(app.clone(), public, Some("203.0.113.12")).await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "公网 peer 伪造 X-Real-IP 不得换桶：否则改个头就绕过全局限流"
+        );
+    }
 
     /// 中间件端到端（真 Router + 真 Next）：HTML 响应被注入 nonce，且 CSP 头的
     /// nonce 与 HTML `<html data-csp-nonce>` 上的**完全一致**——这是整条方案的关键：

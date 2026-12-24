@@ -836,9 +836,11 @@ pub async fn bootstrap(
 /// 一旦采信，换个头就换一个 `{ip}:{username}` key 绕过 LoginGuard，还能
 /// 借 `auto_ban_on_lockout` 反射式封掉无辜 IP。
 ///
-/// 与 `ip_rate_limit` 同一纪律：不以可伪造的请求头作安全判据。peer 缺失
-/// （库用法/oneshot 直调）时返回 `unknown`，不拿头补位。
-fn client_ip(h: &HeaderMap, peer: Option<SocketAddr>) -> String {
+/// 这是全仓**唯一**的 IP 判据：登录侧（本函数）与全局 per-IP 限流
+/// （[`crate::middleware::ip_rate_limit`]）共用它——两套判据一旦分叉，
+/// 漏的那套就是被绕过的那套（反代下曾退化成全站单桶）。
+/// peer 缺失（库用法/oneshot 直调）时返回 `unknown`，不拿头补位。
+pub(crate) fn client_ip(h: &HeaderMap, peer: Option<SocketAddr>) -> String {
     let from_loopback = peer.map(|p| p.ip().is_loopback()).unwrap_or(false);
     if from_loopback {
         if let Some(ip) = h.get("x-real-ip")
@@ -959,7 +961,8 @@ mod tests {
         let src = panel_testutil::production_source(include_str!("auth.rs"));
         let start = src.find("pub async fn bootstrap(").expect("bootstrap 必须在生产段里");
         let rest = &src[start..];
-        let end = rest.find("\nfn client_ip(").expect("bootstrap 之后应是 client_ip 定义");
+        let end = rest.find(" fn client_ip(").map(|i| i + 1)
+            .expect("bootstrap 之后应是 client_ip 定义");
         let body = &rest[..end];
         let peek = body.find("bootstrap.peek_valid(").expect("必须先做初始化码预检");
         let hash = body.find("hash_password(").expect("argon2 哈希必须存在");
