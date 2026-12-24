@@ -678,15 +678,24 @@ pub fn default_run_user(app_name: &str) -> String {
     format!("site-{app_name}")
 }
 
+/// 「空串 = 没填」的归一化：显式名字（trim 后非空）原样返回，空串 / 全空白 → `None`。
+///
+/// PATCH 用**传空串**表达「改回自动分配」（见 OpenAPI AppPatch.run_user）。不归一化
+/// 就会被当成一个显式名字 `""`——既过不了名字校验，也走不到下面的自动建号分支，
+/// 用户清空输入框后保存只会得到一句与操作无关的 400。
+fn explicit_run_user(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
 /// 确保运行用户存在；用户显式填了 `root` 等既有用户时**只校验、不创建**。
 ///
 /// 返回实际使用的运行用户。刻意**不递归 chown 工作目录**——那会改掉用户
 /// 仓库里所有文件的所有者（可能正被 git 跟踪，且是不可逆的副作用）；
 /// 只把 `User=` 写进单元，目录权限由用户自己按需调整。
 async fn ensure_run_user(state: &Shared, app_name: &str, explicit: Option<&str>) -> ApiResult<String> {
+    // 先归一化：空串与缺省同义，都是「交给面板自动分配 site-<应用名>」。
+    let explicit = explicit_run_user(explicit);
     let wanted: String = explicit
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| default_run_user(app_name));
     if !panel_core::rules::is_valid_system_user(&wanted) {
@@ -1469,6 +1478,20 @@ mod tests {
                 "{u} 必须是通过系统用户校验的名字"
             );
         }
+    }
+
+    /// 留空 = 自动分配：`null`、空串、全空白都必须落到「自动建号」分支，
+    /// 而不是被当成显式名字去查询/报错。
+    ///
+    /// 编辑态尤其容易漏——PATCH 里空串是**唯一**能表达「改回自动」的写法；
+    /// 归一化没做的话，用户清空输入框保存只会得到「系统里没有用户「site-blog」」。
+    #[test]
+    fn blank_run_user_means_auto_assign_not_an_explicit_name() {
+        assert_eq!(explicit_run_user(None), None, "字段缺省 = 自动分配");
+        assert_eq!(explicit_run_user(Some("")), None, "空串 = 改回自动分配");
+        assert_eq!(explicit_run_user(Some("   ")), None, "全空白同样算没填");
+        assert_eq!(explicit_run_user(Some(" root ")), Some("root"), "显式名字去空白后保留");
+        assert_eq!(explicit_run_user(Some("site-blog")), Some("site-blog"));
     }
 
     /// 单元渲染里 `User=` / `Group=` 必须真的落进去（此前字段永远为 None，
