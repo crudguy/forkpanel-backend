@@ -40,11 +40,13 @@ if [ -z "$FE_SRC" ]; then
   exit 1
 fi
 
-# 当前实际最大值：.vue 1121（SiteFormDialog.vue）、.ts 493（api/endpoints.ts，types.ts 已豁免）
+# 当前实际最大值：.vue 1122（SiteFormDialog.vue）、.ts 499（composables/useSiteForm.ts；
+# api/endpoints.ts 493，types.ts 已豁免）
 # 已完成：ExposeWizardView.behavior.test.ts 按 describe 拆成 behavior(281) + guards(167)，
 #         共享夹具 exposeWizardFixture.ts(104)；此前 495 行贴 TS_MAX=500 红线。
 #         ⚠ endpoints.ts 被后端 ci/check-api-method.py 硬编码单文件解析（MIN_ENDPOINTS=50），
-#           把端点搬到别的 .ts 会让那道契约门禁静默失明——不要拆它，TS_MAX 也就无法再收紧。
+#           把端点条目搬到别的 .ts 会让那道契约门禁静默失明——不要拆它；
+#           但**查询串拼装**属于纯逻辑，可以抽到 api/query.ts（2026-12-24 已这样做）。
 # 已完成：AppsView 拆出 AppFormDialog（1072 → 350）、ServicesView 拆出 usePackageOps（1067 → 952）、
 #        SiteFormDialog 拆出 useSiteSave / useSiteLogs（1351 → 1125）、
 #        BackupsView 拆出 backupModel / useBackupPlans / useBackupSystem / useBackupArtifacts /
@@ -56,8 +58,11 @@ fi
 # 2026-12-23 再收紧：WafView 抽 useDraftLeaveGuard / useWafUriRules（1155 → 1118）、
 # SiteFormDialog 抽 useSiteSectionNav（1142 → 1118）。
 # 2026-12-24 WafView 抽 useWafIdleTimeout（1129 → 1112，空闲超时校验同时抽成
-# siteWaf.validateIdleTimeout 并有单测）。当前最大值 1121（SiteFormDialog），
-# VUE_MAX 保持 1123（只差 2 行余量，下次动 SiteFormDialog 必须顺手拆）。
+# siteWaf.validateIdleTimeout 并有单测）。
+# 2026-12-24 endpoints.ts 501 → 493：5 处 URLSearchParams 查询拼装抽到 api/query.ts
+# （含单测），端点条目与路径字面量仍留在 endpoints.ts，契约门禁解析不受影响。
+# 当前最大值 1122（SiteFormDialog），VUE_MAX 保持 1123（只差 1 行余量，下次动
+# SiteFormDialog 必须顺手拆）。
 VUE_MAX=1123
 TS_MAX=500
 
