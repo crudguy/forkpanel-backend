@@ -607,6 +607,26 @@ pub async fn run_shell(command: &str, opt: CmdOpt) -> Result<CmdOutput> {
 
 pub async fn run_checked(bin: Bin, args: &[&str], opt: CmdOpt) -> Result<CmdOutput> {
     let out = run(bin, args, opt).await?;
+    checked_output(bin, out)
+}
+
+/// 任意路径是否被只读挂载（`statvfs` 的 `ST_RDONLY` 位）。零副作用、不建临时文件。
+fn path_readonly(path: &str) -> bool {
+    let Ok(c) = std::ffi::CString::new(path) else { return false };
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
+    rc == 0 && (st.f_flag & libc::ST_RDONLY) != 0
+}
+
+/// `/var/lib/dpkg`（apt/dpkg 数据库）是否被只读挂载（官方单元 `ProtectSystem=strict` 会这样）。
+fn dpkg_db_readonly() -> bool { path_readonly("/var/lib/dpkg") }
+
+/// `/etc` 是否只读：systemd 的 `ProtectSystem=strict`/`full` 都会让 `/etc` 只读，
+/// 且 `/etc` 必然存在，故作为通用写命令「是否需要 transient 单元委托」的统一探针。
+fn etc_readonly() -> bool { path_readonly("/etc") }
+
+/// 把命令输出按 [`run_checked`] 语义收成 `Result`（非 0 退出码 → `PanelError::Command`）。
+fn checked_output(bin: Bin, out: CmdOutput) -> Result<CmdOutput> {
     match out.code {
         Some(0) => Ok(out),
         other => Err(PanelError::Command {
@@ -616,38 +636,50 @@ pub async fn run_checked(bin: Bin, args: &[&str], opt: CmdOpt) -> Result<CmdOutp
     }
 }
 
-/// `/var/lib/dpkg`（apt/dpkg 数据库）是否被只读挂载（官方单元 `ProtectSystem=strict` 会这样）。
-/// 用 `statvfs` 的 `ST_RDONLY` 判定，零副作用、不建临时文件。
-fn dpkg_db_readonly() -> bool {
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(b"/var/lib/dpkg\0".as_ptr() as *const libc::c_char, &mut st) };
-    rc == 0 && (st.f_flag & libc::ST_RDONLY) != 0
-}
-
-/// 包管理**写**命令的统一出口（install / remove / update / hold / unhold）。
+/// 通用特权**写**命令出口（防火墙 / 计划任务 / 证书签发 / 加入用户组等）。
 ///
-/// 官方单元 `ProtectSystem=strict` 下 `/var/lib/dpkg` 只读，apt 写操作会 EROFS
-/// （`cannot access the dpkg database directory /var/lib/dpkg`）。此时借
-/// `systemd-run` 起一个不继承 ProtectSystem 的一次性 transient 单元执行：主进程
-/// 硬化不变，写 apt/dpkg 数据库与 postinst 写 /etc 的权限只落在这一瞬、这一命令上。
-/// `--quiet` 抑制 systemd 状态行、`--pipe` 把 apt 输出原样接回，故 `on_line` 逐行回调、
+/// 官方单元 `ProtectSystem=strict` 下 `/etc` 与 `/var` 只读，外部命令往系统目录
+/// 落盘会 EROFS。此时借 `systemd-run` 起一个不继承 ProtectSystem 的一次性
+/// transient 单元执行：主进程硬化不变，写权限只落在这一瞬、这一条命令上。
+/// `--quiet` 抑制 systemd 状态行、`--pipe` 把输出原样接回，故 `on_line` 逐行回调、
 /// 退出码与 stderr 与普通 `run` 同契约；非只读 / 非 systemd 时维持直调。
-pub async fn run_package_write(bin: Bin, args: &[&str], opt: CmdOpt) -> Result<CmdOutput> {
-    if matches!(bin, Bin::Apt | Bin::AptMark | Bin::Dpkg)
-        && opt.run_as.is_none()
-        && dpkg_db_readonly()
-        && Bin::SystemdRun.available()
-    {
-        let sargs = systemd_run_package_args(bin, args, &opt.env)?;
+pub async fn run_privileged_write(bin: Bin, args: &[&str], opt: CmdOpt) -> Result<CmdOutput> {
+    if opt.run_as.is_none() && etc_readonly() && Bin::SystemdRun.available() {
+        let sargs = systemd_run_args(bin, args, &opt.env)?;
         let refs: Vec<&str> = sargs.iter().map(String::as_str).collect();
         return run(Bin::SystemdRun, &refs, opt).await;
     }
     run(bin, args, opt).await
 }
 
-/// 构造 `systemd-run` 参数：--quiet 抑制状态行、--pipe 把 apt 输出原样接回；
-/// 环境变量经 --setenv 传给 transient 单元（跳过 PATH/LD_* 以维持安全 PATH）。
-fn systemd_run_package_args(
+/// 与 [`run_privileged_write`] 配套的 checked 版本，语义同 [`run_checked`]。
+pub async fn run_privileged_write_checked(bin: Bin, args: &[&str], opt: CmdOpt) -> Result<CmdOutput> {
+    let out = run_privileged_write(bin, args, opt).await?;
+    checked_output(bin, out)
+}
+
+/// 包管理**写**命令的统一出口（install / remove / update / hold / unhold）。
+///
+/// 与 [`run_privileged_write`] 同源（`ProtectSystem=strict` 下 `/var/lib/dpkg`
+/// 只读 → apt 写操作 EROFS），独立保留是因为探针更精确（`/var/lib/dpkg`）且只
+/// 接受包管理器三件套。委托形式与输出/退出码契约一致；非只读 / 非 systemd 直调。
+pub async fn run_package_write(bin: Bin, args: &[&str], opt: CmdOpt) -> Result<CmdOutput> {
+    if matches!(bin, Bin::Apt | Bin::AptMark | Bin::Dpkg)
+        && opt.run_as.is_none()
+        && dpkg_db_readonly()
+        && Bin::SystemdRun.available()
+    {
+        let sargs = systemd_run_args(bin, args, &opt.env)?;
+        let refs: Vec<&str> = sargs.iter().map(String::as_str).collect();
+        return run(Bin::SystemdRun, &refs, opt).await;
+    }
+    run(bin, args, opt).await
+}
+
+/// 构造 `systemd-run` 参数：--quiet 抑制状态行、--wait 等结果、--collect 自动收单元、
+/// --pipe 把输出原样接回；环境变量经 --setenv 传给 transient 单元（跳过 PATH/LD_*
+/// 以维持安全 PATH）。`bin` 用已解析绝对路径，避免 transient 单元 PATH 不同。
+fn systemd_run_args(
     bin: Bin, args: &[&str], env: &HashMap<String, OsString>,
 ) -> Result<Vec<String>> {
     let mut sargs = vec![
@@ -665,13 +697,7 @@ fn systemd_run_package_args(
 /// 与 [`run_package_write`] 配套的 checked 版本，语义同 [`run_checked`]。
 pub async fn run_package_write_checked(bin: Bin, args: &[&str], opt: CmdOpt) -> Result<CmdOutput> {
     let out = run_package_write(bin, args, opt).await?;
-    match out.code {
-        Some(0) => Ok(out),
-        other => Err(PanelError::Command {
-            bin: bin.as_str().into(),
-            detail: format!("exit={other:?} stderr={}", panel_core::sanitize::stderr(&out.stderr)),
-        }),
-    }
+    checked_output(bin, out)
 }
 
 /// 同步执行命令（出口唯一性纪律内的**同步**分支）。
@@ -1396,20 +1422,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// apt 写命令借 systemd-run 委托时，--quiet/--wait/--collect/--pipe 必在前，
-    /// apt 命令原样跟后；env 只透传非 PATH/LD_* 项（如 DEBIAN_FRONTEND）。
+    /// 委托 systemd-run 时，--quiet/--wait/--collect/--pipe 必在前，
+    /// 目标命令原样跟后；env 只透传非 PATH/LD_* 项（如 DEBIAN_FRONTEND）。
+    /// 通用出口（useradd 等）与包管理出口共用同一构造器。
     #[test]
-    fn systemd_run_package_args_keep_apt_command_and_env() {
+    fn systemd_run_args_keep_apt_command_and_env() {
         let mut env = HashMap::new();
         env.insert("DEBIAN_FRONTEND".to_string(), OsString::from("noninteractive"));
         env.insert("PATH".to_string(), OsString::from("/evil"));
         env.insert("LD_PRELOAD".to_string(), OsString::from("/evil.so"));
-        let args = systemd_run_package_args(Bin::AptMark, &["hold", "nginx"], &env).unwrap();
+        let args = systemd_run_args(Bin::AptMark, &["hold", "nginx"], &env).unwrap();
         let bin = Bin::AptMark.resolved().unwrap().display().to_string();
         assert_eq!(args, vec![
             "--quiet", "--wait", "--collect", "--pipe",
             "--setenv=DEBIAN_FRONTEND=noninteractive",
             bin.as_str(), "hold", "nginx",
+        ]);
+    }
+
+    /// 通用特权写出口同一构造器：useradd 参数逐字保留，无 env 时不插 --setenv。
+    #[test]
+    fn systemd_run_args_wraps_useradd_verbatim() {
+        let args = systemd_run_args(
+            Bin::UserAdd,
+            &["--system", "--no-create-home", "--shell", "/usr/sbin/nologin", "site-demo"],
+            &HashMap::new(),
+        ).unwrap();
+        let bin = Bin::UserAdd.resolved().unwrap().display().to_string();
+        assert_eq!(args, vec![
+            "--quiet", "--wait", "--collect", "--pipe", bin.as_str(),
+            "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", "site-demo",
         ]);
     }
 }

@@ -32,7 +32,9 @@ impl LinuxFirewall {
     }
 
     async fn ufw(&self, args: &[&str], timeout: Duration) -> Result<crate::cmd::CmdOutput> {
-        crate::cmd::run(Bin::Ufw, args, CmdOpt { timeout, ..Default::default() }).await
+        // ufw 把规则持久化到 /etc/ufw/*.rules 与 /etc/default/ufw：硬化单元下这些目录
+        // 只读，直接调会 EROFS，统一走特权写出口（非只读环境直调，行为不变）。
+        crate::cmd::run_privileged_write(Bin::Ufw, args, CmdOpt { timeout, ..Default::default() }).await
     }
 
     fn ensure_ufw(&self) -> Result<()> {

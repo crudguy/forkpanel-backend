@@ -148,12 +148,17 @@ pub fn writable_dirs(layout: &dyn panel_os::PathLayout)
         layout.site_root(),
         layout.config_dir(),
     ];
-    let optional = vec![
+    let mut optional = vec![
         layout.web_conf_dir(),
         layout.caddy_sites_dir(),
         layout.service_dir(),
         layout.ssh_dropin_dir(),
     ];
+    // 第三方 apt 源（`repo.rs::ensure_repo`）直写 GPG keyring 与 sources.list.d：
+    // 与 web 配置目录同属「面板功能直写的 /etc 落点」，不进白名单则
+    // ProtectSystem=strict 下装外部源包（grafana / postgresql 等）第一步即 EROFS。
+    optional.push(std::path::PathBuf::from("/etc/apt/keyrings"));
+    optional.push(std::path::PathBuf::from("/etc/apt/sources.list.d"));
     (required, optional)
 }
 
@@ -390,7 +395,8 @@ mod tests {
     /// 少了它们，`ProtectSystem=strict` 下官方单元里对应功能必然 EROFS：
     /// - web_conf_dir / caddy_sites_dir：建站（`LinuxWebServer::deploy`）；
     /// - service_dir：应用单元（`install_unit` 写 `panel-app-*.service`）；
-    /// - ssh_dropin_dir：改 SSH 端口、基线加固。
+    /// - ssh_dropin_dir：改 SSH 端口、基线加固；
+    /// - /etc/apt/keyrings、/etc/apt/sources.list.d：第三方 apt 源（`repo.rs::ensure_repo`）。
     ///
     /// 生产日志里 `PATCH /apps/1` 与 `PUT /security/ssh-port` 连续 500 即此因。
     #[test]
@@ -404,12 +410,14 @@ mod tests {
         assert_eq!(optional, vec![
             layout.web_conf_dir(), layout.caddy_sites_dir(),
             layout.service_dir(), layout.ssh_dropin_dir(),
+            std::path::PathBuf::from("/etc/apt/keyrings"),
+            std::path::PathBuf::from("/etc/apt/sources.list.d"),
         ], "功能直写的 /etc 落点一个都不能漏");
-        // 组合生成一遍：八条目、四必填四可选、顺序稳定
+        // 组合生成一遍：十条目、四必填六可选、顺序稳定
         let u = systemd_unit("panel", "config.toml", Tier::Small, &required, &optional);
         let line = u.lines().find(|l| l.starts_with("ReadWritePaths=")).unwrap();
         let expect = format!(
-            "ReadWritePaths={} {} {} {} -{} -{} -{} -{}",
+            "ReadWritePaths={} {} {} {} -{} -{} -{} -{} -/etc/apt/keyrings -/etc/apt/sources.list.d",
             layout.data_dir().display(), layout.log_dir().display(),
             layout.site_root().display(), layout.config_dir().display(),
             layout.web_conf_dir().display(), layout.caddy_sites_dir().display(),

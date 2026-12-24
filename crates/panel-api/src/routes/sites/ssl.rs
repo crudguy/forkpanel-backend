@@ -689,7 +689,7 @@ async fn issue_acme_dns01(
         args.push(task.email.trim());
     }
     args.extend(["--keep-until-expiring", "--quiet"]);
-    let out = panel_os::cmd::run(
+    let out = panel_os::cmd::run_privileged_write(
         panel_os::cmd::Bin::Certbot,
         &args,
         panel_os::cmd::CmdOpt {

@@ -119,7 +119,8 @@ pub async fn issue_acme(
         .first()
         .ok_or_else(|| panel_core::PanelError::Internal("ACME 域名列表为空".into()))?;
     let args = acme_http01_args(domains, email, w);
-    let out = crate::cmd::run(
+    // certbot 写 /etc/letsencrypt 与 /var/lib/letsencrypt：硬化单元下只读，统一走特权写出口。
+    let out = crate::cmd::run_privileged_write(
         Bin::Certbot,
         &args,
         crate::cmd::CmdOpt { timeout: std::time::Duration::from_secs(600), ..Default::default() },
@@ -170,7 +171,7 @@ pub async fn issue_acme_with_hook(
         .first()
         .ok_or_else(|| PanelError::Internal("ACME 域名列表为空".into()))?;
     let args = acme_http01_args_with_hook(domains, email, w, h);
-    let out = crate::cmd::run(
+    let out = crate::cmd::run_privileged_write(
         Bin::Certbot,
         &args,
         CmdOpt { timeout: Duration::from_secs(600), ..Default::default() },
@@ -190,7 +191,7 @@ pub async fn issue_acme_with_hook(
 /// 续期：`certbot renew` 后重读该域名的证书对。
 /// 未到续期窗口时 certbot 会跳过（--keep-until-expiring），读到的仍是当前有效证书。
 pub async fn renew_acme(domain: &str) -> Result<(String, String)> {
-    let out = crate::cmd::run(
+    let out = crate::cmd::run_privileged_write(
         Bin::Certbot,
         &["renew", "--non-interactive", "--quiet"],
         crate::cmd::CmdOpt { timeout: std::time::Duration::from_secs(600), ..Default::default() },

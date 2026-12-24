@@ -180,25 +180,19 @@ async fn read_crontab() -> Result<Vec<String>> {
 }
 
 async fn write_crontab(text: &str) -> Result<()> {
-    // 写临时文件（0600）再 `crontab <file>`：避免 stdin 注入，且保留用户其他内容
-    let dir = std::env::temp_dir();
-    let path = dir.join(format!("panel-crontab-{}.tmp", std::process::id()));
-    let (text_owned, p) = (text.to_string(), path.clone());
-    crate::fs::blocking(move || -> Result<()> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true).create(true).truncate(true)
-            .mode(0o600)
-            .open(&p)
-            .map_err(|e| PanelError::Io(format!("open {p:?}: {e}")))?;
-        use std::io::Write;
-        f.write_all(text_owned.as_bytes()).map_err(|e| PanelError::Io(format!("write {p:?}: {e}")))?;
-        Ok(())
-    }).await??;
-    let res = crate::cmd::run(Bin::Crontab, &[path.to_str().unwrap_or("/dev/null")],
-        CmdOpt { timeout: Duration::from_secs(15), ..Default::default() }).await;
-    let _ = std::fs::remove_file(&path);
-    let out = res?;
+    // 经 stdin 传内容（`crontab -`）而不再落临时文件：硬化单元带 PrivateTmp=yes，
+    // 委托 systemd-run 时 transient 单元有自己的挂载命名空间，看不到主进程 /tmp 里的
+    // 临时文件；且 `crontab` 写 /var/spool/cron 在 ProtectSystem=strict 下只读，
+    // 故走统一特权写出口（非只读环境直调，stdin 契约不变）。
+    let out = crate::cmd::run_privileged_write(
+        Bin::Crontab,
+        &["-"],
+        CmdOpt {
+            timeout: Duration::from_secs(15),
+            stdin: Some(text.to_string()),
+            ..Default::default()
+        },
+    ).await?;
     if out.code != Some(0) {
         return Err(PanelError::Command {
             bin: "crontab".into(),

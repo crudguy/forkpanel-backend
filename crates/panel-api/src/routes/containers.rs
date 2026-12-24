@@ -990,9 +990,11 @@ pub async fn join_docker_group(
         return Err(ApiError::bad_request("docker", "Docker 守护进程已可达，无需加入 docker 组"));
     }
     let user = panel_os::runtime_user();
-    // run_checked：非零退出码即判失败（如非 root 调 usermod），避免"假成功"。
-    let out = cmd::run_checked(cmd::Bin::Usermod, &["-aG", "docker", user.as_str()], cmd::CmdOpt::default())
-        .await?;
+    // run_privileged_write_checked：非零退出码即判失败（如非 root 调 usermod），避免"假成功"；
+    // usermod 写 /etc/group，硬化单元下默认只读，统一出口负责按需委托 transient 单元。
+    let out = cmd::run_privileged_write_checked(
+        cmd::Bin::Usermod, &["-aG", "docker", user.as_str()], cmd::CmdOpt::default(),
+    ).await?;
     audit(&state, &s, "container.join_docker_group", &user, "ok").await;
     Ok(ok(serde_json::json!({ "user": user, "output": out.stdout })))
 }
