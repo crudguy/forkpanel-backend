@@ -1,6 +1,27 @@
 use super::*;
 
 
+/// `/etc` 是否被只读挂载（官方单元 `ProtectSystem=strict` 会这样）。
+/// 用 `statvfs` 的 `ST_RDONLY` 判定，零副作用、不建临时文件；非只读时
+/// 维持直调 `useradd`，不引入无谓的 systemd 依赖。
+fn etc_is_readonly() -> bool {
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(b"/etc\0".as_ptr() as *const libc::c_char, &mut st) };
+    rc == 0 && (st.f_flag & libc::ST_RDONLY) != 0
+}
+
+/// 构造 `systemd-run` 参数，把 `useradd` 交给一次性 transient 单元执行。
+/// `--wait --collect --pipe`：等结果、自动收单元、把 useradd 的 stderr 接回当前进程；
+/// 不指定 `--unit`，由 systemd 生成唯一单元名，避免并发建号撞名。
+fn systemd_run_args(useradd_bin: &Path, useradd_args: &[&str]) -> Vec<String> {
+    let mut v = vec![
+        "--wait".into(), "--collect".into(), "--pipe".into(),
+        useradd_bin.display().to_string(),
+    ];
+    v.extend(useradd_args.iter().map(|s| (*s).to_string()));
+    v
+}
+
 #[derive(Default)]
 pub struct LinuxUsers;
 
@@ -54,11 +75,26 @@ impl UserProvider for LinuxUsers {
         }
         args.push(name.into());
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        crate::cmd::run_checked(
-            Bin::UserAdd,
-            &argv,
-            CmdOpt { timeout: Duration::from_secs(20), ..Default::default() },
-        ).await.map_err(|e| PanelError::Command {
+        let opt = CmdOpt { timeout: Duration::from_secs(20), ..Default::default() };
+        // 官方单元 `ProtectSystem=strict` 下 /etc 只读，而 useradd 要在 /etc 下写
+        // `/etc/passwd.<pid>` 临时文件再 rename ⇒ `cannot lock /etc/passwd`。
+        // 此时借 systemd-run 起一个不继承 ProtectSystem 的一次性单元执行 useradd：
+        // 面板主进程仍 /etc 只读，写账户库的权限只落在这一瞬、这一条命令上。
+        if etc_is_readonly() && Bin::SystemdRun.available() {
+            let bin = Bin::UserAdd.resolved()?.display().to_string();
+            let sargs = systemd_run_args(Path::new(&bin), &argv);
+            let srefs: Vec<&str> = sargs.iter().map(String::as_str).collect();
+            let out = crate::cmd::run(Bin::SystemdRun, &srefs, opt).await?;
+            if out.code != Some(0) {
+                return Err(PanelError::Command {
+                    bin: "useradd".into(),
+                    detail: format!("创建系统用户 {name}: {}",
+                        panel_core::sanitize::stderr(&out.stderr)),
+                });
+            }
+            return Ok(());
+        }
+        crate::cmd::run_checked(Bin::UserAdd, &argv, opt).await.map_err(|e| PanelError::Command {
             bin: "useradd".into(), detail: format!("创建系统用户 {name}: {e}"),
         })?;
         Ok(())
@@ -131,6 +167,20 @@ fn _assert_types(_: Option<UnitName>) {}
 #[cfg(test)]
 mod user_provider_tests {
     use super::*;
+
+    /// `/etc` 只读时借 systemd-run 执行 useradd：参数必须把 useradd 命令原样
+    /// 跟在 systemd-run 选项之后，且带 --wait/--collect/--pipe（等结果、收单元、接 stderr）。
+    #[test]
+    fn systemd_run_args_wraps_useradd_verbatim() {
+        let args = systemd_run_args(
+            Path::new("/usr/sbin/useradd"),
+            &["--system", "--no-create-home", "--shell", "/usr/sbin/nologin", "site-demo"],
+        );
+        assert_eq!(args, vec![
+            "--wait", "--collect", "--pipe", "/usr/sbin/useradd",
+            "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", "site-demo",
+        ]);
+    }
 
     /// 枚举本机账户：读真实 /etc/passwd（测试数据 = 线上形态），验证解析与 login_allowed 判定。
     #[tokio::test]
