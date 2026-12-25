@@ -135,7 +135,7 @@ pub async fn revoke_session(
     if !gone {
         return Err(ApiError::not_found("session"));
     }
-    audit(&state, &s, "session.revoke", &format!("{}…", &id), "ok").await;
+    audit(&state, &s, "session.revoke", &format!("{}…", id), "ok").await;
     Ok(StatusCode::NO_CONTENT)
 }
 
