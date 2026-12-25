@@ -346,7 +346,10 @@ pub async fn apply(
     allow_ids_to_remove.dedup();
 
     // 存量迁移：去掉面板旧 deny，链策略改为默认拒绝。必须在上面所有校验之后。
-    state.os.firewall().migrate_to_allowlist().await?;
+    if let Err(e) = state.os.firewall().migrate_to_allowlist().await {
+        let _ = state.os.firewall().restore_snapshot(&snapshot).await;
+        return Err(ApiError::from(e));
+    }
     let existing_rules = state.os.firewall().list_rules().await?;
 
     // 迁移已经删掉面板旧 deny，之前按「阻塞者」记下的 id 可能已不存在；
@@ -687,9 +690,15 @@ pub async fn set_active(
             let _ = state.os.firewall().restore_snapshot(&snapshot).await;
             return Err(e);
         }
+        // set_active 内部会 migrate_to_allowlist（删表重建）；失败时恢复快照，
+        // 否则内核只剩默认拒绝空表，SSH/面板端口全丢、远程锁死。
+        if let Err(e) = state.os.firewall().set_active(req.active).await {
+            let _ = state.os.firewall().restore_snapshot(&snapshot).await;
+            return Err(ApiError::from(e));
+        }
+    } else {
+        state.os.firewall().set_active(req.active).await.map_err(ApiError::from)?;
     }
-    // 关闭防火墙会暴露所有端口 —— 这是高危操作，必须留痕
-    state.os.firewall().set_active(req.active).await?;
     audit(&state, &s, "firewall.set_active",
           if req.active { "on" } else { "off" }, "ok").await;
     Ok(ok(serde_json::json!({ "active": req.active })))

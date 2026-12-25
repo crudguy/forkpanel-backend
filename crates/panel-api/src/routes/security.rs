@@ -278,7 +278,12 @@ pub async fn ssh_port_set(
         }
         // 面板自己写的旧 deny 由 migrate_to_allowlist 统一清理，这里不再二次 delete：
         // 迁移后它们已不存在，再删会 NotFound 并把一次成功操作误报成失败。
-        state.os.firewall().migrate_to_allowlist().await.map_err(ApiError::from)?;
+        if let Err(e) = state.os.firewall().migrate_to_allowlist().await {
+            if let Some(snap) = snapshot.as_deref() {
+                let _ = state.os.firewall().restore_snapshot(snap).await;
+            }
+            return Err(ApiError::from(e));
+        }
     }
 
     let mut r = state
