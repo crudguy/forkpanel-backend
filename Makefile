@@ -76,6 +76,11 @@ guards:
 	python3 ci/check_sync_io.py --self-test
 	# 前端单文件行数上限：挡住 .vue/.ts 无限膨胀（大视图的直接后果是"纯逻辑没法单测"）
 	bash ci/check-frontend-loc.sh
+	# 后端单文件行数上限（生产段口径，测试段不计）：前端有等价物而后端此前没有，
+	# routes/backups.rs 因此涨到 3440 行才被发现。--self-test 是负向对照：
+	# 超限必红 / 测试段不计 / 中段 `#[cfg(test)]` 不得把后面的生产代码藏掉。
+	python3 ci/check-backend-loc.py
+	python3 ci/check-backend-loc.py --self-test
 	# 前端 UI 守卫（清单以 run-ui-guards.mjs 的 UI_GUARDS 为准，不在此写死数量）：
 	# 此前只有前端仓 package.json 的 `check:ui` 手动入口，`make check` 从不执行
 	# ⇒ 这批守卫「存在但不跑」。它们只依赖

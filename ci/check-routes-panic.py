@@ -78,7 +78,7 @@ def strip_test_module(text: str) -> str:
 def is_whole_test_file(name: str) -> bool:
     """整个文件都是测试（文件名以 _tests / _test / tests.rs 结尾）⇒ 全跳过。
 
-    routes/ 下既有 `mod tests` 内嵌在 handler 文件末尾的（auth.rs / backups.rs …），
+    routes/ 下既有 `mod tests` 内嵌在 handler 文件末尾的（auth.rs / backups/*.rs …），
     也有**独立测试文件**（`tests.rs` / `kind_tests.rs` / `last_applied_tests.rs`）。
     后者的每一行都在测试语境里，guard 必须整体豁免，否则把测试里的合法
     `unwrap` 当生产段误判红。

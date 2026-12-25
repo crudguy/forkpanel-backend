@@ -255,10 +255,10 @@ mod tests {
             (include_str!("routes/services/packages.rs"), "pkg.remove", "services::package_remove"),
             (include_str!("routes/containers.rs"), "image.pull", "containers::pull"),
             (include_str!("routes/containers.rs"), "image.remove", "containers::remove_image"),
-            (include_str!("routes/backups.rs"), "backup.run", "backups::run"),
+            (include_str!("routes/backups/plans.rs"), "backup.run", "backups::run"),
             (include_str!("routes/cron.rs"), "cron.run", "cron::run"),
             // —— 以下 8 个是审计发现的"漏接限流"端点（C 组 P1-19）——
-            (include_str!("routes/backups.rs"), "backup.restore", "backups::restore"),
+            (include_str!("routes/backups/restore.rs"), "backup.restore", "backups::restore"),
             (include_str!("routes/databases.rs"), "db.backup", "databases::backup"),
             (include_str!("routes/databases.rs"), "db.restore", "databases::restore"),
             (include_str!("routes/containers.rs"), "container.install", "containers::install"),
@@ -302,10 +302,11 @@ mod tests {
         // 删掉任一行接线、或多出一行没登记的接线，都会在这里红。
         // ⚠ 边界：抓不到「新增一个完全没接线的重活 handler」——总数不变。
         //   那要靠新增端点时的评审纪律（定长清单 + 按文件计数）兜，别写成全覆盖。
-        let all_route_sources: [(&str, &str); 13] = [
+        let all_route_sources: [(&str, &str); 14] = [
             ("containers", include_str!("routes/containers.rs")),
             ("firewall", include_str!("routes/firewall.rs")),
-            ("backups", include_str!("routes/backups.rs")),
+            ("backups::run", include_str!("routes/backups/plans.rs")),
+            ("backups::restore", include_str!("routes/backups/restore.rs")),
             ("packages", include_str!("routes/services/packages.rs")),
             ("apps", include_str!("routes/apps.rs")),
             ("sites::apply", include_str!("routes/sites/apply.rs")),

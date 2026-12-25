@@ -66,7 +66,7 @@ def strip_cfg_test_blocks(src: str) -> str:
     """把 `#[cfg(test)]` 修饰的模块/函数**按大括号配对整体剥掉**（含其内部全部内容）。
 
     ⚠ 不能用 `src.rfind("#[cfg(test)]")` 一刀切：一个文件里有多个测试模块时，
-    最后一个之前的所有测试代码都会留在"生产段"里（实测 `backups.rs` 的测试夹具
+    最后一个之前的所有测试代码都会留在"生产段"里（实测拆分前的 `backups.rs` 测试夹具
     INSERT 就漏了下来，于是 [2] 看着在跑、实际匹配到的是夹具）。这类"切不干净"
     不会报错，只会让判据慢慢退化成恒绿。
     """
@@ -109,7 +109,8 @@ def production(rel: str) -> str:
     return src
 
 
-BE_BACKUP = "crates/panel-api/src/routes/backups.rs"
+# 2026-12-25 按关注点拆分后，create 路径与 INSERT 落在 plans 子模块。
+BE_BACKUP = "crates/panel-api/src/routes/backups/plans.rs"
 OS_BACKUP = "crates/panel-os/src/backup.rs"
 DB_LIB = "crates/panel-db/src/lib.rs"
 REKEY = "crates/panel-db/src/rekey.rs"

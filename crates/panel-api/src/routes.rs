@@ -919,7 +919,7 @@ mod tests {
     #[test]
     fn capability_gates_census() {
         // (文件, needle, 期望出现次数, 说明)
-        let cases: [(&str, &str, usize, &str); 25] = [
+        let cases: [(&str, &str, usize, &str); 26] = [
             (include_str!("routes/services/mod.rs"), ".get(cap_keys::SERVICE_MANAGE)", 4, "services::*"),
             (include_str!("routes/services/packages.rs"), ".get(cap_keys::PACKAGE_INSTALL)", 5, "packages::*"),
             // 3 = upgradable / upgrade 两个门 + 启动预热的能力位判定（预热不是门：
@@ -946,7 +946,9 @@ mod tests {
             (include_str!("routes/sites/ssl.rs"), ".get(cap_keys::WEBSERVER_MANAGE)", 3, "ssl::*"),
             (include_str!("routes/sites/ssl.rs"), ".get(cap_keys::SSL_ACME)", 5, "ssl_apply 的 http-01 与 dns-01 各一道（P2-10 起两条 ACME 路径独立校验）/ renew / sweep / 设置"),
             (include_str!("routes/sites/ssl.rs"), ".get(cap_keys::SSL_SELFSIGNED)", 2, "ssl_apply / cert_renew"),
-            (include_str!("routes/backups.rs"), ".get(cap_keys::BACKUP_MANAGE)", 3, "backups::*"),
+            // 3 = plans.rs 的 run / sweep_due + restore.rs 的 restore（拆分后按文件分别钉住）
+            (include_str!("routes/backups/plans.rs"), ".get(cap_keys::BACKUP_MANAGE)", 2, "backups::run / sweep_due"),
+            (include_str!("routes/backups/restore.rs"), ".get(cap_keys::BACKUP_MANAGE)", 1, "backups::restore"),
             (include_str!("routes/terminal.rs"), ".get(cap_keys::TERMINAL_MANAGE)", 1, "terminal::ws_handler"),
             (include_str!("routes/expose.rs"), ".get(cap_keys::EXPOSE_MANAGE)", 3, "expose：ensure_supported 两道（supported 判定 + 取 reason）+ status 一道（只报告能力状态，不是门）"),
             (include_str!("routes/expose.rs"), "ensure_supported(&state)?", 2, "apply / remove 各接一道能力门"),

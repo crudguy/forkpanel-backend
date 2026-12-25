@@ -32,8 +32,8 @@
 //!
 //! 豁免面写死在守卫里：`crates/panel-cli/**`（CLI 与 `panel upgrade` 自带
 //! runtime；Web 升级经 `systemd-run` 拉独立进程）、`*/tests.rs` 与
-//! `#[cfg(test)]` 模块。反例与正确写法见 `routes/backups.rs` 的 `backup_file`
-//! （P1-1 修复现场）与 `verify_artifact`（#10 修复现场）。
+//! `#[cfg(test)]` 模块。反例与正确写法见 `routes/backups/artifacts.rs` 的
+//! `verify_artifact`（#10 修复现场）与 `panel-db` 的 `backup_file`（P1-1）。
 
 // 阻塞子进程调用的唯一出口（Q-01）：`panel_os::run_sync` 只许出现在这里，
 // 由 ci/check-blocking-calls.sh 钉住。见该文件的模块文档。
