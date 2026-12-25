@@ -30,6 +30,15 @@ pub struct LinuxScheduler;
 // 互斥保证面板自身请求不会踩踏；跨进程（多面板实例）仍靠管理员协调。
 static CRONTAB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+// max_overlap=1：手动运行用 flock 互斥，与 crontab 触发路径一致。
+// 返回 true=已获取锁可执行；false=锁被他人持有，应跳过。
+pub async fn cron_overlap_lock(job_id: &str) -> Result<bool> {
+    let lock_path = format!("/run/lock/panel-cron-{}", job_id);
+    let _ = std::fs::create_dir_all("/run/lock");
+    let out = crate::run(Bin::Flock, &["-n", &lock_path, "true"], CmdOpt::default()).await?;
+    Ok(out.code == Some(0))
+}
+
 #[derive(Debug)]
 enum Entry {
     Raw(String),

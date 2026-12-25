@@ -622,18 +622,13 @@ impl panel_task::TaskBody for CronRunTask {
         let tx_cb = tx;
         // max_overlap=1：手动执行也遵守 flock，与 crontab 触发路径一致，避免并发重叠
         let _overlap_lock: Option<()> = if job.max_overlap == 1 {
-            let lock_path = format!("/run/lock/panel-cron-{}", job.id);
-            let _ = std::fs::create_dir_all("/run/lock");
-            let out = panel_os::run(
-                panel_os::Bin::Flock,
-                &["-n", &lock_path, "true"],
-                panel_os::CmdOpt::default(),
-            ).await;
-            if out.map(|o| o.code).unwrap_or(None) != Some(0) {
-                progress.set(100, "跳过：上一次执行尚未结束（max_overlap=1）").await;
-                return Ok(panel_task::TaskOutcome { state: panel_task::TaskState::Ok, exit_code: Some(0), output_path: None });
+            match panel_os::cron_overlap_lock(&job.id).await {
+                Ok(true) => None,
+                Ok(false) | Err(_) => {
+                    progress.set(100, "跳过：上一次执行尚未结束（max_overlap=1）").await;
+                    return Ok(panel_task::TaskOutcome { state: panel_task::TaskState::Ok, exit_code: Some(0), output_path: None });
+                }
             }
-            None
         } else {
             None
         };
