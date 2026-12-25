@@ -35,15 +35,28 @@ pub fn totp(secret: &[u8], at_unix: i64) -> u32 {
     hotp(secret, (at_unix / STEP_SECS) as u64)
 }
 
-/// 校验用户输入的 6 位码，允许 ±1 个时间步漂移。
+/// 校验用户输入的 6 位码，返回命中的**时间步**（供调用方做重放防护）。
 ///
-/// **常量时间无关**（比较的是 u32），但防暴力由登录限速（LoginGuard）承担。
-pub fn verify(secret: &[u8], code: &str, at_unix: i64) -> bool {
-    let Ok(input) = code.trim().parse::<u32>() else {
-        return false;
-    };
+/// 允许当前步与前后各 1 步漂移（手机时钟不准是常态）。命中顺序刻意是
+/// 「当前步 → 前一步 → 后一步」：当前步优先，记录到 `users.mfa_last_step` 的
+/// 才是可解释的最近一次。返回 `None` = 格式错误或码不匹配。
+///
+/// ⚠ 本函数**无状态**：同一 30 秒窗口内同一个码可以反复校验通过。防重放必须由
+/// 调用方用 [`verify_step`] 的返回值做严格递增的 CAS（见 auth 服务），
+/// 否则会话被劫持者截获一个码就能重放（复盘 S 级）。
+///
+/// 防暴力由登录限速（LoginGuard）承担；本比较是 u32 相等，不涉及时序侧信道。
+pub fn verify_step(secret: &[u8], code: &str, at_unix: i64) -> Option<i64> {
+    let input = code.trim().parse::<u32>().ok()?;
     let step = at_unix / STEP_SECS;
-    (-DRIFT_STEPS..=DRIFT_STEPS).any(|d| hotp(secret, (step + d) as u64) == input)
+    [0, -DRIFT_STEPS, DRIFT_STEPS].into_iter()
+        .map(|d| step + d)
+        .find(|s| hotp(secret, *s as u64) == input)
+}
+
+/// 是否有任意时间步匹配（不关心重放的调用方用这个）。
+pub fn verify(secret: &[u8], code: &str, at_unix: i64) -> bool {
+    verify_step(secret, code, at_unix).is_some()
 }
 
 /// 生成 TOTP 共享密钥（20 字节，RFC 4226 建议 ≥16）。
@@ -225,6 +238,25 @@ mod tests {
         // 垃圾输入
         assert!(!verify(&s, "abcdef", t));
         assert!(!verify(&s, "", t));
+    }
+
+    /// 重放防护的前提：校验必须返回**命中的时间步**，且当前步优先。
+    ///
+    /// 负向对照：把 `[0, -1, 1]` 改回无序的 `-1..=1`（find 会先命中前一步），
+    /// 或在漂移范围外也接受，本测试即红。
+    #[test]
+    fn verify_step_reports_the_matched_step_for_replay_guard() {
+        let s = b"panel-replay-guard-secret".to_vec();
+        let at = 1_700_000_010i64;
+        let cur = at / STEP_SECS;
+        let code = |step: i64| format!("{:06}", hotp(&s, step as u64));
+
+        assert_eq!(verify_step(&s, &code(cur), at), Some(cur), "当前步应被优先命中");
+        assert_eq!(verify_step(&s, &code(cur - 1), at), Some(cur - 1), "允许前 1 步漂移");
+        assert_eq!(verify_step(&s, &code(cur + 1), at), Some(cur + 1), "允许后 1 步漂移");
+        assert_eq!(verify_step(&s, &code(cur + 2), at), None, "漂移范围外必须拒绝");
+        assert_eq!(verify_step(&s, "abcdef", at), None);
+        assert!(verify(&s, &code(cur), at), "verify 语义保持不变");
     }
 
     #[test]

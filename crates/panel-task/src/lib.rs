@@ -54,6 +54,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio_util::sync::CancellationToken;
 
 // ═══════════════════════════ 状态机 ═══════════════════════════
 
@@ -238,10 +239,29 @@ pub struct TaskRunner {
     /// 超时、`Ok(TaskOutcome{Failed})`），逐个体接线必然漏——备份走的是第三条，
     /// ACME 证书走第一条。统一在终态处判 `state == Failed` 才能一次覆盖全部任务类型。
     failure_hook: std::sync::Mutex<Option<TaskFailureHook>>,
+    /// 运行中任务的取消令牌。
+    ///
+    /// 取消只置库状态是不够的：任务体里的子进程（`apt-get install`、用户脚本）
+    /// 会一直跑到自己的 timeout，期间仍占着 dpkg 锁。这里让取消与超时走**同一条**
+    /// 终止路径——select 丢弃 `body.run(...)` future ⇒ `cmd::run` 的 kill-on-drop
+    /// 守卫杀掉整个进程组。令牌在执行体退出时由 [`CancelGuard`] 摘除。
+    cancels: Arc<Mutex<HashMap<i64, CancellationToken>>>,
 }
 
 /// 任务失败告警钩子，见 [`TaskRunner::set_failure_hook`]。
 pub type TaskFailureHook = Arc<dyn Fn(i64, &'static str, String) + Send + Sync>;
+
+/// 执行体退出时摘除取消令牌（成功 / 失败 / 取消 / permit 关闭提前 return 全覆盖）。
+struct CancelGuard {
+    map: Arc<Mutex<HashMap<i64, CancellationToken>>>,
+    id: i64,
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        panel_core::sync::lock_recover(&self.map).remove(&self.id);
+    }
+}
 
 impl TaskRunner {
     pub fn new(writer: Arc<WriterActor>, tier: Tier, db_path: PathBuf, synchronous: String) -> Self {
@@ -255,6 +275,7 @@ impl TaskRunner {
             db_path,
             synchronous,
             failure_hook: std::sync::Mutex::new(None),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -380,6 +401,10 @@ impl TaskRunner {
         }
 
         // 3) 派发执行（不阻塞提交方）
+        // 取消令牌在 spawn **之前**登记：任务还在排队时被取消，执行体拿到 permit 后
+        // 能立刻看到 is_cancelled 并跳过 body（否则会先跑起来再被杀，等于没取消）。
+        let cancel_token = CancellationToken::new();
+        panel_core::sync::lock_recover(&self.cancels).insert(id, cancel_token.clone());
         let runner = Arc::new(());
         let _ = runner;
         let slots = self.slots.clone();
@@ -391,8 +416,11 @@ impl TaskRunner {
         let gate = rkind.exclusive_group().map(|g| self.group_gate(g));
         // 失败告警钩子同样在 spawn 前取快照（钩子是 Arc，克隆代价可忽略）
         let hook = panel_core::sync::lock_recover(&self.failure_hook).clone();
+        let cancels = self.cancels.clone();
 
         tokio::spawn(async move {
+            // 任何退出路径（含 permit 关闭导致的提前 return）都要摘掉取消令牌。
+            let _cancel_guard = CancelGuard { map: cancels, id };
             // 先占**组闸门**再占全局 slot，顺序不可反：若反序，一串同组任务会把全局
             // 名额全占满并一起堵在组闸门前，备份等其它类型任务将永远拿不到名额。
             // 排队期间任务在库中仍是 queued —— 前端因此能显示"排队中"而非假装在跑。
@@ -407,6 +435,8 @@ impl TaskRunner {
                 Ok(p) => p,
                 Err(_) => return,   // 闸门关闭（正在 shutdown）
             };
+            // 排队期间已被取消：库里已是 canceled，不必再置 running 或执行 body。
+            if cancel_token.is_cancelled() { return; }
             let progress = Progress::new(id, bus.clone());
             if let Err(e) = writer.exec(move |conn| {
                 conn.execute("UPDATE task_runs SET state='running' WHERE id=?1",
@@ -428,17 +458,27 @@ impl TaskRunner {
             //   由 `ci/check_sync_io.py` 机器钉死「async fn 里不得直调重 IO」。
             //   下面这条测试（timeout_fires_when_heavy_io_is_offloaded）真跑一遍
             //   验证：重 IO 已卸载时，超时确实能把任务判成 failed。
-            let outcome = match tokio::time::timeout(timeout, body.run(progress.clone())).await {
-                Ok(Ok(o)) => o,
-                Ok(Err(e)) => {
-                    progress.log(&format!("任务失败：{e}")).await;
-                    failure_reason = Some(e.to_string());
-                    TaskOutcome { state: TaskState::Failed, exit_code: None, output_path: None }
+            // ⚠ 取消与超时必须是**同一条**终止路径：两者都只是丢弃 body future，
+            //   子进程的回收靠 `cmd::run` 的 kill-on-drop 守卫（杀整个进程组）。
+            //   只置库状态不丢 future，`apt-get install` 会继续跑到自己的 timeout。
+            let outcome = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {
+                    progress.log("任务已取消，正在终止其子进程").await;
+                    TaskOutcome { state: TaskState::Canceled, exit_code: None, output_path: None }
                 }
-                Err(_) => {
-                    progress.log(&format!("任务超时（{}s）", timeout.as_secs())).await;
-                    failure_reason = Some(format!("超时（{}s 未完成）", timeout.as_secs()));
-                    TaskOutcome { state: TaskState::Failed, exit_code: None, output_path: None }
+                r = tokio::time::timeout(timeout, body.run(progress.clone())) => match r {
+                    Ok(Ok(o)) => o,
+                    Ok(Err(e)) => {
+                        progress.log(&format!("任务失败：{e}")).await;
+                        failure_reason = Some(e.to_string());
+                        TaskOutcome { state: TaskState::Failed, exit_code: None, output_path: None }
+                    }
+                    Err(_) => {
+                        progress.log(&format!("任务超时（{}s）", timeout.as_secs())).await;
+                        failure_reason = Some(format!("超时（{}s 未完成）", timeout.as_secs()));
+                        TaskOutcome { state: TaskState::Failed, exit_code: None, output_path: None }
+                    }
                 }
             };
 
@@ -506,8 +546,11 @@ impl TaskRunner {
         Ok(ack.rows_changed)
     }
 
-    /// 取消：只置状态位，不强杀子进程（强杀会留下半个副作用）。
-    /// 真正的终止由任务体自己在下一个检查点感知 `is_canceled()` 后优雅退出。
+    /// 取消：置状态位并触发取消令牌。
+    ///
+    /// **与超时同一条终止路径**：令牌让执行体里的 `select!` 丢弃 `body.run(...)`
+    /// future，`cmd::run` 的 kill-on-drop 守卫随即杀掉整个进程组——否则任务显示
+    /// canceled、并发槽已归还，而 `apt-get install` 仍在后台抢 dpkg 锁。
     ///
     /// 返回 `true` = 本次确实把任务从 queued/running 改成了 canceled；`false` =
     /// 任务不存在或已结束（并发下「先查状态再更新」之间任务可能刚好结束）。
@@ -523,6 +566,9 @@ impl TaskRunner {
         let changed = ack.rows_changed > 0;
         // 没改到行就不广播取消事件：不能对已结束的任务发 CancelRequested
         if changed {
+            // 先取令牌再发信号：cancel() 会同步唤醒等待方，但不会在这里重入加锁。
+            let token = panel_core::sync::lock_recover(&self.cancels).get(&id).cloned();
+            if let Some(t) = token { t.cancel(); }
             self.bus.publish(TaskEvent::CancelRequested { id });
         }
         Ok(changed)
@@ -956,6 +1002,82 @@ mod tests {
 
         let p = peak.load(Ordering::SeqCst);
         assert_eq!(p, 2, "无互斥组的任务被意外串行化了（峰值 {p}）：组闸门不该影响它们");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 探针任务体：跑一条会留下后台孙进程的 shell，取消后必须整组被杀。
+    struct ShellProbeBody {
+        script: &'static str,
+        env: HashMap<String, std::ffi::OsString>,
+    }
+
+    #[async_trait::async_trait]
+    impl TaskBody for ShellProbeBody {
+        async fn run(&self, _p: Progress) -> Result<TaskOutcome> {
+            let out = panel_os::run_shell(self.script, panel_os::CmdOpt {
+                timeout: Duration::from_secs(30),
+                env: self.env.clone(),
+                ..Default::default()
+            }).await?;
+            Ok(TaskOutcome {
+                state: if out.code == Some(0) { TaskState::Ok } else { TaskState::Failed },
+                exit_code: out.code,
+                output_path: None,
+            })
+        }
+    }
+
+    /// ⭐ 取消必须真的终止子进程组，而不只是改库状态。
+    ///
+    /// 脚本在后台孙进程里延迟写 done：只 kill 直接子 shell 时，孙进程会被收养并
+    /// 照样写下 done——这正是「任务显示 canceled、槽位已归还，apt 仍在抢 dpkg 锁」。
+    /// 负向对照：去掉 `cancel()` 里的 `token.cancel()`（退回只改状态位），done 会
+    /// 在 0.5s 后出现，本条转红。
+    #[tokio::test]
+    async fn cancel_kills_the_running_process_group() {
+        if !panel_os::Bin::Sh.available() {
+            eprintln!("[skip] 无 sh，跳过取消杀进程组行为测试");
+            return;
+        }
+        let (runner, dir) = runner_for("cancel-kill", Tier::Nano);
+        let pg = dir.join("pg");
+        std::fs::create_dir_all(&pg).unwrap();
+        let started = pg.join("started");
+        let done = pg.join("done");
+        let mut env = HashMap::new();
+        env.insert("PANEL_PROBE_START".to_string(), std::ffi::OsString::from(&started));
+        env.insert("PANEL_PROBE_DONE".to_string(), std::ffi::OsString::from(&done));
+
+        let (id, _) = runner.submit(TaskRequest {
+            idempotency_key: "cancel-kill".into(),
+            kind: TaskKind::Service,
+            label: "cancel kill".into(),
+            timeout: Duration::from_secs(30),
+        }, ShellProbeBody {
+            script: "touch \"$PANEL_PROBE_START\"; (sleep 0.5; touch \"$PANEL_PROBE_DONE\") & wait",
+            env,
+        }).await.expect("提交失败");
+
+        // 等执行体真的把子进程拉起来——否则下面的取消可能发生在 body 尚未运行前，
+        // 这条测试就退化成「取消一个排队任务」，测不到进程组回收。
+        let mut up = false;
+        for _ in 0..300 {
+            if started.exists() { up = true; break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(up, "前置：探针子进程未在 3s 内启动");
+
+        assert!(runner.cancel(id).await.expect("取消失败"), "运行中的任务应可取消");
+        wait_all(&runner, &[id]).await;
+        // 孙进程若还活着，会在 0.5s 后写 done；多等一倍余量再断言
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(!done.exists(),
+            "取消只改了状态位：子进程组仍在运行并写下了 done（apt 会继续抢锁）");
+
+        let c = rusqlite::Connection::open(dir.join("panel.db")).unwrap();
+        let st: String = c.query_row("SELECT state FROM task_runs WHERE id=?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(st, "canceled", "取消后任务终态必须是 canceled");
 
         std::fs::remove_dir_all(&dir).ok();
     }

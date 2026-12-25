@@ -251,52 +251,63 @@ pub async fn login(
         let master = state.require_secret_key()?;
         let secret = master.decrypt(&blob).map_err(ApiError::from)?;
 
-        if crate::totp::verify(&secret, &input, crate::now_unix()) {
-            // 动态口令通过
-        } else {
-            // 退而校验**一次性恢复码**：命中即用掉一个（不重复使用）
-            let given = crate::totp::hash_recovery_code(&input);
-            let mut codes: Vec<String> = codes_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-                .unwrap_or_default();
-            if let Some(pos) = codes.iter().position(|c| c == &given) {
-                codes.remove(pos);
-                let remain = serde_json::to_string(&codes).unwrap_or_else(|_| "[]".into());
-                let uid2 = uid;
-                // ⚠ 写库结果**绝不能吞**：消费记录没落库 = 这个恢复码仍在库里、
-                // 可无限次复用，等于把一次性恢复码变成永久口令，MFA 第二因子被架空。
-                // 曾写作 `let _ = ...` ⇒ 写库失败照样放行且无任何留痕（二轮审计 P0-7）。
-                // 另注意：这里必须用 execute 的**真实行数**构造 WriteAck——原先硬编码
-                // `rows_changed: 1`，即便 UPDATE 一行都没命中也自称成功。
-                match state
-                    .db
-                    .exec(move |conn| {
-                        conn.execute(
-                            "UPDATE users SET mfa_recovery_codes = ?1 WHERE id = ?2",
-                            rusqlite::params![remain, uid2],
-                        )
-                        .map(|n| panel_db::WriteAck { rows_changed: n })
-                        .map_err(|e| panel_core::PanelError::Database(e.to_string()))
-                    })
-                    .await
-                {
-                    Ok(ack) if ack.rows_changed > 0 => {}
-                    Ok(_) => {
-                        eprintln!("[panel] ⚠ [auth] 恢复码消费未命中任何账号，拒绝本次登录");
-                        return Err(ApiError::mfa_recovery_persist_failed());
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[panel] ⚠ [auth] 恢复码消费写库失败，拒绝本次登录（否则该码可无限复用）：{e}"
-                        );
-                        return Err(ApiError::mfa_recovery_persist_failed());
-                    }
+        let at = crate::now_unix();
+        match crate::totp::verify_step(&secret, &input, at) {
+            Some(step) => {
+                // 重放防护（复盘 S 级）：TOTP 本身无状态，同一 30 秒窗口内同一个码
+                // 永远校验通过。这里用「严格递增的时间步」做原子消费——会话被劫持
+                // 者截获刚用过的口令，无法二次登录。
+                if !consume_totp_step(&state, uid, step).await? {
+                    eprintln!("[panel] ⚠ [auth] 动态口令重放被拒（时间步 {step} 已消费）");
+                    note_login_failure(&state, &ip, &ua, &req.username, "totp_replayed").await;
+                    return Err(ApiError::unauthorized());
                 }
-            } else {
-                // 第二因子错误同样计入防暴力（否则可无限爆破 6 位码）
-                note_login_failure(&state, &ip, &ua, &req.username, "bad_totp").await;
-                return Err(ApiError::unauthorized());
+            }
+            None => {
+                // 退而校验**一次性恢复码**：命中即用掉一个（不重复使用）
+                let given = crate::totp::hash_recovery_code(&input);
+                let mut codes: Vec<String> = codes_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                    .unwrap_or_default();
+                if let Some(pos) = codes.iter().position(|c| c == &given) {
+                    codes.remove(pos);
+                    let remain = serde_json::to_string(&codes).unwrap_or_else(|_| "[]".into());
+                    let uid2 = uid;
+                    // ⚠ 写库结果**绝不能吞**：消费记录没落库 = 这个恢复码仍在库里、
+                    // 可无限次复用，等于把一次性恢复码变成永久口令，MFA 第二因子被架空。
+                    // 曾写作 `let _ = ...` ⇒ 写库失败照样放行且无任何留痕（二轮审计 P0-7）。
+                    // 另注意：这里必须用 execute 的**真实行数**构造 WriteAck——原先硬编码
+                    // `rows_changed: 1`，即便 UPDATE 一行都没命中也自称成功。
+                    match state
+                        .db
+                        .exec(move |conn| {
+                            conn.execute(
+                                "UPDATE users SET mfa_recovery_codes = ?1 WHERE id = ?2",
+                                rusqlite::params![remain, uid2],
+                            )
+                            .map(|n| panel_db::WriteAck { rows_changed: n })
+                            .map_err(|e| panel_core::PanelError::Database(e.to_string()))
+                        })
+                        .await
+                    {
+                        Ok(ack) if ack.rows_changed > 0 => {}
+                        Ok(_) => {
+                            eprintln!("[panel] ⚠ [auth] 恢复码消费未命中任何账号，拒绝本次登录");
+                            return Err(ApiError::mfa_recovery_persist_failed());
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[panel] ⚠ [auth] 恢复码消费写库失败，拒绝本次登录（否则该码可无限复用）：{e}"
+                            );
+                            return Err(ApiError::mfa_recovery_persist_failed());
+                        }
+                    }
+                } else {
+                    // 第二因子错误同样计入防暴力（否则可无限爆破 6 位码）
+                    note_login_failure(&state, &ip, &ua, &req.username, "bad_totp").await;
+                    return Err(ApiError::unauthorized());
+                }
             }
         }
     }
@@ -588,6 +599,16 @@ pub struct MfaCodeReq {
     pub code: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct MfaEnrollReq {
+    /// 当前登录口令：enroll 会写入长期第二因子，必须复核身份。
+    ///
+    /// 复盘 S 级：`mfa_disable` 一直要求第二因子，`enroll` 却不要求——会话被劫持
+    /// （XSS / 共用终端 / 未及时登出）后，攻击者可以直接给自己绑一个 TOTP，
+    /// 既持久化控制、又可能把真正的用户锁在门外。
+    pub password: String,
+}
+
 /// 取当前用户的 MFA 材料：(secret 密文, 恢复码哈希列表, 启用时间)
 async fn mfa_material(
     state: &AppState,
@@ -618,27 +639,70 @@ async fn mfa_material(
     Ok((row.0, codes, row.2))
 }
 
-/// 统一的第二因子校验：动态口令**或**恢复码任一命中即可。
-fn factor_ok(secret: Option<&[u8]>, codes: &[String], input: &str) -> bool {
-    if let Some(s) = secret {
-        if crate::totp::verify(s, input, crate::now_unix()) {
-            return true;
-        }
-    }
+/// 恢复码是否命中（恢复码本身是一次性凭据，消费逻辑由调用方各自负责）。
+fn recovery_hit(codes: &[String], input: &str) -> bool {
     let given = crate::totp::hash_recovery_code(input);
     codes.iter().any(|c| c == &given)
 }
 
+/// 原子消费一个 TOTP 时间步，返回 `true` = 该口令首次使用。
+///
+/// 为什么必须是**库内 CAS** 而不是「先查 last_step 再更新」：后者在并发两个
+/// 请求（撞库脚本 / 双端同时提交）时都能读到旧值并双双通过，重放防护形同虚设。
+/// `mfa_last_step < ?` 让数据库把「比较 + 写入」合成一个原子操作。
+///
+/// 写库失败必须让调用方拒绝本次认证（与恢复码消费同一纪律）：若放行，库里
+/// 没记录，同一个码仍可继续重放。
+async fn consume_totp_step(state: &Shared, uid: i64, step: i64) -> ApiResult<bool> {
+    let ack = state
+        .db
+        .exec(move |conn| {
+            conn.execute(
+                "UPDATE users SET mfa_last_step = ?1 \
+                 WHERE id = ?2 AND (mfa_last_step IS NULL OR mfa_last_step < ?1)",
+                rusqlite::params![step, uid],
+            )
+            .map(|n| panel_db::WriteAck { rows_changed: n })
+            .map_err(|e| panel_core::PanelError::Database(e.to_string()))
+        })
+        .await?;
+    Ok(ack.rows_changed > 0)
+}
+
 /// POST /auth/mfa/enroll —— 生成密钥与恢复码。**此刻尚未生效**，须 verify 通过才启用；
 /// 这样即使 enroll 后用户没完成绑定，也不会把自己锁在门外。
+///
+/// 必须复核当前口令：enroll 会写入长期凭据，仅凭一个被劫持的会话不能自绑 TOTP。
 pub async fn mfa_enroll(
     State(state): State<Shared>,
     Auth(s): Auth,
+    PanelJson(req): PanelJson<MfaEnrollReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let (_, _, enabled) = mfa_material(&state, s.user_id).await?;
     if enabled.is_some() {
         return Err(ApiError::bad_request("mfa", "已启用 MFA；如需更换请先关闭"));
     }
+
+    // 口令复核（与 change_password 同一条验证路径：走 blocking 池 + 同一 argon2 参数）。
+    // 拒绝时字段名用 password，前端据此把错误定位到口令输入框。
+    let uid = s.user_id;
+    let pwd_hash: String = state
+        .pool
+        .with(move |conn| {
+            conn.query_row("SELECT pwd_hash FROM users WHERE id = ?1", [uid], |r| r.get(0))
+                .map_err(|e| panel_core::PanelError::Database(e.to_string()))
+        })
+        .await?;
+    let pwd = req.password.clone();
+    let pwd_ok = tokio::task::spawn_blocking(move || auth::verify_password(&pwd, &pwd_hash))
+        .await
+        .map_err(|e| ApiError::new(10999, StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(ApiError::from)?;
+    if !pwd_ok {
+        audit(&state, &s, "auth.mfa.enroll", &s.username, "bad_password").await;
+        return Err(ApiError::bad_request("password", "当前口令不正确"));
+    }
+
     let master = state.require_secret_key()?;
     let secret = crate::totp::gen_secret();
     let b32 = crate::totp::base32_encode(&secret);
@@ -646,7 +710,6 @@ pub async fn mfa_enroll(
     let hashed: Vec<String> = codes.iter().map(|c| crate::totp::hash_recovery_code(c)).collect();
     let enc = master.encrypt(&secret).map_err(ApiError::from)?;
     let codes_json = serde_json::to_string(&hashed).unwrap_or_else(|_| "[]".into());
-    let uid = s.user_id;
     state
         .db
         .exec(move |conn| {
@@ -682,8 +745,12 @@ pub async fn mfa_verify(
     let master = state.require_secret_key()?;
     let secret = master.decrypt(&blob).map_err(ApiError::from)?;
     // 绑定时只认动态口令（不认恢复码）——恢复码是"逃生通道"，不能用来完成绑定
-    if !crate::totp::verify(&secret, &req.code, crate::now_unix()) {
+    let Some(step) = crate::totp::verify_step(&secret, &req.code, crate::now_unix()) else {
         return Err(ApiError::bad_request("code", "动态口令不正确"));
+    };
+    // 重放防护：绑定确认同样要消费时间步，否则刚用过的码还能再"确认"一次
+    if !consume_totp_step(&state, s.user_id, step).await? {
+        return Err(ApiError::bad_request("code", "动态口令已被使用，请等待下一个口令"));
     }
     let uid = s.user_id;
     let now = crate::now_unix();
@@ -741,7 +808,15 @@ pub async fn mfa_disable(
         }
         _ => None,
     };
-    if !factor_ok(secret.as_deref(), &codes, &req.code) {
+    // 第二因子：动态口令（消费时间步防重放）或恢复码任一命中。
+    let totp_step = secret
+        .as_deref()
+        .and_then(|s| crate::totp::verify_step(s, &req.code, crate::now_unix()));
+    if let Some(step) = totp_step {
+        if !consume_totp_step(&state, s.user_id, step).await? {
+            return Err(ApiError::bad_request("code", "动态口令已被使用，请等待下一个口令"));
+        }
+    } else if !recovery_hit(&codes, &req.code) {
         return Err(ApiError::bad_request("code", "动态口令或恢复码不正确"));
     }
     let uid = s.user_id;
@@ -1236,6 +1311,7 @@ mod tests {
     /// OS 适配器由调用方给：真 Linux 适配器测默认态，Mock 测自动封禁的成功路径。
     async fn login_security_state_with(
         os: std::sync::Arc<dyn panel_os::OsAdapter>, auto_ban_jail: Option<String>,
+        master_key: Option<panel_core::crypto::MasterKey>,
     ) -> (std::sync::Arc<crate::AppState>, std::path::PathBuf) {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1256,7 +1332,7 @@ mod tests {
         let metrics = std::sync::Arc::new(std::sync::Mutex::new(
             panel_db::aggregator::Aggregator::new(tier)));
         let state = std::sync::Arc::new(crate::AppState::new(
-            os, writer, pool, tasks, metrics, tier, None, false, 5,
+            os, writer, pool, tasks, metrics, tier, master_key, false, 5,
             std::time::Duration::from_secs(1800), std::time::Duration::from_secs(43_200),
             90, 50_000, true, 2083, true, "NORMAL".to_string(), 7, false, None,
             std::sync::Arc::new(|_: &str| Ok::<(), panel_core::PanelError>(())), None)
@@ -1280,7 +1356,7 @@ mod tests {
     #[tokio::test]
     async fn login_failures_are_audited_and_lockout_fires_once() {
         let os = panel_os::adapter_with(panel_os::PathOverrides::default());
-        let (state, base) = login_security_state_with(os, None).await;
+        let (state, base) = login_security_state_with(os, None, None).await;
         let lock_after = state.logins.lock_after();
 
         for _ in 0..lock_after {
@@ -1340,7 +1416,7 @@ mod tests {
 
         // ① 默认关闭：即便跨阈值也不写 security.auto_ban
         let os = || std::sync::Arc::new(panel_os::mock::MockOsAdapter::new());
-        let (off, base_off) = login_security_state_with(os(), None).await;
+        let (off, base_off) = login_security_state_with(os(), None, None).await;
         let n = off.logins.lock_after();
         let _ = lock_after;
         for _ in 0..n {
@@ -1355,7 +1431,7 @@ mod tests {
 
         // ② 显式开启：Mock fail2ban 返回 Ok，封禁结果落审计
         let (on, base_on) = login_security_state_with(
-            os(), Some("forkpanel".to_string())).await;
+            os(), Some("forkpanel".to_string()), None).await;
         let n = on.logins.lock_after();
         for _ in 0..n {
             note_login_failure(&on, "203.0.113.9", "curl/8", "victim", "bad_password").await;
@@ -1383,10 +1459,11 @@ mod tests {
         let start = prod.find("pub async fn login(").expect("login 必须存在");
         let end = prod.find("pub async fn logout(").expect("logout 必须存在");
         let body = &prod[start..end];
-        // 用户不存在 / 口令错 / MFA 错 三条真实校验路径
+        // 用户不存在 / 口令错 / MFA 错 / TOTP 重放 四条真实校验路径。
+        // 重放分支也必须留痕（否则「拿刚截获的口令反复试」完全无痕）。
         assert_eq!(
-            body.matches("note_login_failure(&state, &ip, &ua").count(), 3,
-            "三条身份校验失败路径必须全部写审计+告警，漏一条就等于那类爆破无痕"
+            body.matches("note_login_failure(&state, &ip, &ua").count(), 4,
+            "四条身份校验失败路径必须全部写审计+告警，漏一条就等于那类爆破无痕"
         );
         // 429 走 note_lockout（不逐条写审计，但跨阈值必须告警）
         assert_eq!(
@@ -1468,4 +1545,101 @@ mod tests {
         );
     }
 
+    /// ⭐ 重放防护行为测试：同一时间步只能消费一次，且必须拒绝更早的步。
+    ///
+    /// 负向对照：把 CAS 改成「先查后写」（或无 WHERE 的 UPDATE）⇒ 第二次返回
+    /// true ⇒ 转红；这正是会话被劫持后重放刚截获口令的路径。
+    #[tokio::test]
+    async fn totp_step_consumption_rejects_replay_and_allows_next_step() {
+        let os = panel_os::adapter_with(panel_os::PathOverrides::default());
+        let (state, base) = login_security_state_with(os, None, None).await;
+        state.db.exec(|conn| {
+            conn.execute(
+                "INSERT INTO users(id, username, pwd_hash, role, allowed_roots, created_at) \
+                 VALUES(1, 'alice', 'x', 'owner', '[]', 1)", [],
+            ).map_err(|e| panel_core::PanelError::Database(e.to_string()))?;
+            Ok(panel_db::WriteAck { rows_changed: 1 })
+        }).await.unwrap();
+
+        assert!(consume_totp_step(&state, 1, 100).await.unwrap(), "首次使用应放行");
+        assert!(!consume_totp_step(&state, 1, 100).await.unwrap(),
+            "同一时间步的重放必须拒绝");
+        assert!(!consume_totp_step(&state, 1, 99).await.unwrap(),
+            "更早的时间步也必须拒绝（窗口内回放旧码）");
+        assert!(consume_totp_step(&state, 1, 101).await.unwrap(),
+            "下一个合法时间步应放行");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ⭐ enroll 必须复核当前口令：仅有会话（被劫持）不得自绑 TOTP。
+    ///
+    /// 负向对照：删掉 mfa_enroll 里的口令校验 ⇒ 错误口令也会写入 mfa_secret_enc，
+    /// 第一条断言转红——那正是攻击者持久化控制受害账户的路径。
+    #[tokio::test]
+    async fn mfa_enroll_requires_current_password() {
+        let os = panel_os::adapter_with(panel_os::PathOverrides::default());
+        let key = panel_core::crypto::MasterKey::from_bytes(&[7u8; 32]).unwrap();
+        let (state, base) = login_security_state_with(os, None, Some(key)).await;
+        let hash = auth::hash_password("s3cret-pass-123",
+                                       &auth::HashParams::for_tier(panel_core::Tier::Nano)).unwrap();
+        state.db.exec(move |conn| {
+            conn.execute(
+                "INSERT INTO users(id, username, pwd_hash, role, allowed_roots, created_at) \
+                 VALUES(1, 'alice', ?1, 'owner', '[]', 1)",
+                rusqlite::params![hash],
+            ).map_err(|e| panel_core::PanelError::Database(e.to_string()))?;
+            Ok(panel_db::WriteAck { rows_changed: 1 })
+        }).await.unwrap();
+
+        let sess = Session {
+            user_id: 1,
+            username: "alice".into(),
+            role: "owner".into(),
+            permissions: Vec::new(),
+            allowed_roots: Vec::new(),
+            ip: "127.0.0.1".into(),
+            created_at: 0,
+            last_seen: 0,
+            expires_at: i64::MAX,
+        };
+
+        let err = mfa_enroll(
+            State(state.clone()), Auth(sess.clone()),
+            PanelJson(MfaEnrollReq { password: "wrong-password".into() }),
+        ).await.expect_err("错误口令必须被拒，否则被劫持会话可自绑 TOTP");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        let bound: Option<Vec<u8>> = state.pool.with(|conn| {
+            conn.query_row("SELECT mfa_secret_enc FROM users WHERE id = 1", [], |r| r.get(0))
+                .map_err(|e| panel_core::PanelError::Database(e.to_string()))
+        }).await.unwrap();
+        assert!(bound.is_none(), "口令校验失败时绝不能写入 TOTP 密钥");
+
+        let _ = mfa_enroll(
+            State(state.clone()), Auth(sess),
+            PanelJson(MfaEnrollReq { password: "s3cret-pass-123".into() }),
+        ).await.expect("正确口令应允许生成密钥");
+        let bound: Option<Vec<u8>> = state.pool.with(|conn| {
+            conn.query_row("SELECT mfa_secret_enc FROM users WHERE id = 1", [], |r| r.get(0))
+                .map_err(|e| panel_core::PanelError::Database(e.to_string()))
+        }).await.unwrap();
+        assert!(bound.is_some(), "正确口令后应写入待确认的 TOTP 密钥");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 源码接线守卫：三处验 TOTP 的入口都必须走 `verify_step` + 原子消费。
+    /// 任何一处退回无状态 `totp::verify` 都等于留了一条重放通道。
+    #[test]
+    fn every_totp_check_consumes_the_time_step() {
+        let prod = panel_testutil::production_source(include_str!("auth.rs"));
+        assert_eq!(prod.matches("crate::totp::verify_step(").count(), 3,
+            "登录 / mfa_verify / mfa_disable 三处都必须取回命中步");
+        assert_eq!(prod.matches("consume_totp_step(&state").count(), 3,
+            "三处都必须原子消费时间步");
+        assert!(!prod.contains("crate::totp::verify(&secret"),
+            "无状态 verify 复活：该调用不带重放防护");
+        assert!(prod.contains("mfa_last_step < ?1"),
+            "消费必须是库内 CAS（严格递增），不能先查后写");
+    }
 }

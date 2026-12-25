@@ -72,7 +72,9 @@ fn parse_job_line(id: &str, user: &str, payload: &str, enabled: bool) -> Option<
     let parts: Vec<&str> = payload.split_whitespace().collect();
     if parts.len() < 6 { return None; }   // 5 段 + 至少 1 个命令词
     let expr = parts[..5].join(" ");
-    let body = parts[5..].join(" ");
+    // 读回时先把 crontab 的 `\%` 还原成 `%`，再做 flock 逆解析——两处都与
+    // 写入侧严格互逆，否则每保存一次就会多一层反斜杠（命令被静默改写）。
+    let body = unescape_percent(&parts[5..].join(" "));
     let (command, max_overlap) = match unwrap_overlap_guard(&body) {
         Some((c, m)) => (c, m),
         None => (body, 1),
@@ -85,6 +87,28 @@ fn parse_job_line(id: &str, user: &str, payload: &str, enabled: bool) -> Option<
         enabled,
         max_overlap,
     })
+}
+
+/// crontab 的行内 `%` 是**元字符**：未转义时 cron 把它当 stdin 分隔符，
+/// `date +%s > x` 会被静默改写成「执行 `date +`，其余当作 stdin」。
+/// 写入前统一转义成 `\%`（cron 在交给 shell 前会去掉这个反斜杠）。
+fn escape_percent(s: &str) -> String {
+    s.replace('%', "\\%")
+}
+
+/// [`escape_percent`] 的逆操作。逐字符处理以保留 UTF-8（命令可以是中文）。
+fn unescape_percent(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\\' && it.peek() == Some(&'%') {
+            it.next();
+            out.push('%');
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn serialize(entries: &[Entry]) -> String {
@@ -103,6 +127,8 @@ fn serialize(entries: &[Entry]) -> String {
                     command.clone()
                 };
                 s.push_str(&format!("{MARK}{id} user={user}\n"));
+                // `%` 必须转义：否则 cron 会把 `%` 之后当成 stdin，命令被静默截断。
+                let body = escape_percent(&body);
                 if *enabled {
                     s.push_str(expr); s.push(' '); s.push_str(&body); s.push('\n');
                 } else {
@@ -469,7 +495,7 @@ impl Capable for LinuxScheduler {
 
 #[cfg(test)]
 mod tz_tests {
-    use super::{next_fire_times_from, unwrap_overlap_guard, wrap_overlap_guard};
+    use super::{next_fire_times_from, parse_crontab, serialize, unescape_percent, unwrap_overlap_guard, wrap_overlap_guard, Entry};
 
     const OFF8: i64 = 8 * 3600; // 东八区
 
@@ -531,6 +557,42 @@ mod tz_tests {
         // 2 月 31 日不存在 → 1 年窗口内零命中
         let out = next_fire_times_from("0 5 31 2 *", 5, now, 0);
         assert!(out.is_empty());
+    }
+
+    /// 回归（复盘 S 级）：crontab 里裸 `%` 会被 cron 当成 stdin 分隔符，
+    /// `date +%s` 实际执行的是 `date +`，后半段变成标准输入。写入必须转义，
+    /// 读回必须逐字还原（否则每保存一次就多一层反斜杠，命令被静默改写）。
+    ///
+    /// 负向对照：删掉 serialize 里的 `escape_percent` ⇒ 第一条断言转红；
+    /// 删掉 parse_job_line 里的 `unescape_percent` ⇒ 往返后命令多出 `\` ⇒ 转红。
+    #[test]
+    fn percent_is_escaped_on_write_and_restored_on_read() {
+        // 还原逻辑本身必须 UTF-8 安全（命令可以是中文）
+        assert_eq!(unescape_percent(r"echo 100\% 报表"), "echo 100% 报表");
+
+        let mk = |cmd: &str, mo: u32| Entry::Job {
+            id: "job1".into(),
+            user: "root".into(),
+            expr: "0 3 * * *".into(),
+            command: cmd.into(),
+            enabled: true,
+            max_overlap: mo,
+        };
+        // 0 = 裸命令；1 = flock 包裹（宿主机有 flock 时）——两条路径都要转义
+        for mo in [0u32, 1] {
+            let text = serialize(&[mk("date +%s > /tmp/r%report", mo)]);
+            assert!(!text.contains("date +%s"),
+                "裸 % 必须被转义成 \\%（否则 cron 把 % 之后当 stdin）：{text}");
+            assert!(text.contains("date +\\%s"), "转义后的命令体不对：{text}");
+
+            let lines: Vec<String> = text.lines().map(str::to_string).collect();
+            let back = parse_crontab(&lines);
+            let cmd = back.iter().find_map(|e| match e {
+                Entry::Job { command, .. } => Some(command.clone()),
+                Entry::Raw(_) => None,
+            }).expect("应能解析回一条任务");
+            assert_eq!(cmd, "date +%s > /tmp/r%report", "读回必须逐字还原（mo={mo}）");
+        }
     }
 
     // ── P2-3 重叠保护包裹/还原（与 crontab 真实写入互逆，否则会双包裹）──

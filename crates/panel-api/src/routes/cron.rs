@@ -260,23 +260,43 @@ pub async fn create(
         webhook_url: webhook_url.clone(),
         webhook_events: webhook_events.clone(),
     };
-    state.os.scheduler().upsert(job).await?;
-
+    // ① 先落库（复盘 S 级）：crontab 是 root 可写的系统文件，一旦写进去、后续
+    //    步骤失败，就会留下「面板列表看不见、只能手工 crontab -e 才删得掉」的
+    //    定时任务。反过来先写库，库失败时 crontab 还没动，天然一致。
+    //    同名冲突必须在碰 crontab 之前就 409（旧 INSERT OR REPLACE 会静默覆盖）。
     let name = req.name.clone();
+    let expr_db = req.expr.clone();
+    let enabled = req.enabled.unwrap_or(true);
     let events_joined = webhook_events.join(",");
+    let wu_db = webhook_url.clone();
+    let name_for_db = name.clone();
     state.db.exec(move |conn| {
-        conn.execute(
-            "INSERT OR REPLACE INTO cron_jobs(name, expr, kind, payload_json, enabled, timeout_sec, \
-             max_overlap, webhook_url, webhook_events)
-             VALUES(?1, ?2, 'script', '{}', ?3, ?4, ?5, ?6, ?7)",
-            // enabled 必须与调度器侧 ScheduledJob.enabled 保持一致（之前硬编码为 1，
-            // 导致创建 enabled:false 的任务时 crontab 真禁用、列表却显示"启用"）
-            rusqlite::params![name, req.expr, req.enabled.unwrap_or(true) as i64,
-                              timeout_sec, max_overlap as i64,
-                              webhook_url, events_joined],
-        ).map_err(|e| PanelError::Database(e.to_string()))?;
+        insert_cron_meta(conn, &NewCronMeta {
+            name: &name_for_db,
+            expr: &expr_db,
+            enabled,
+            timeout_sec,
+            max_overlap: max_overlap as i64,
+            webhook_url: wu_db.as_deref(),
+            webhook_events: &events_joined,
+        })?;
         Ok(panel_db::WriteAck { rows_changed: 1 })
     }).await?;
+
+    // ② 再写 crontab；失败则回滚 ①，避免留下「库里说有、crontab 里没有」的幽灵任务。
+    if let Err(e) = state.os.scheduler().upsert(job).await {
+        let n = name.clone();
+        let rb = state.db.exec(move |conn| {
+            conn.execute("DELETE FROM cron_jobs WHERE name = ?1", rusqlite::params![n])
+                .map_err(|e| PanelError::Database(e.to_string()))?;
+            Ok(panel_db::WriteAck { rows_changed: 1 })
+        }).await;
+        if let Err(re) = rb {
+            eprintln!("[panel] ⚠ [cron] 写 crontab 失败后回滚 cron_jobs 也失败，\
+                       库中残留 {name} 元数据需人工清理：{re}");
+        }
+        return Err(e.into());
+    }
 
     audit(&state, &s, "cron.create", &req.name, "ok").await;
     Ok(ok(serde_json::json!({ "name": req.name })))
@@ -451,21 +471,44 @@ pub async fn patch_job(
         webhook_url: webhook_url.clone(),
         webhook_events: webhook_events.clone(),
     };
-    state.os.scheduler().upsert(job).await?;
-
+    // ① 先落库，再写 crontab（复盘 S 级：反序会在库写失败时留下面板看不见、
+    //    删不掉的 root 定时任务）。先在库里记下旧值，crontab 写失败时回滚。
+    let prev_meta = cron_meta_snapshot(&state, &id).await;
     let (e, t, mo, wu, we) = (
         enabled, timeout_sec, max_overlap as i64,
         webhook_url, webhook_events.join(","),
     );
+    let expr_db = expr.clone();
     let id_for_db = id.clone();
     state.db.exec(move |conn| {
         conn.execute(
             "UPDATE cron_jobs SET expr = ?2, enabled = ?3, timeout_sec = ?4, \
              max_overlap = ?5, webhook_url = ?6, webhook_events = ?7 WHERE name = ?1",
-            rusqlite::params![id_for_db, expr, e as i32, t, mo, wu, we],
+            rusqlite::params![id_for_db, expr_db, e as i32, t, mo, wu, we],
         ).map_err(|e| PanelError::Database(e.to_string()))?;
         Ok(panel_db::WriteAck { rows_changed: 1 })
     }).await?;
+
+    // ② 写 crontab；失败则把元数据恢复成旧值（无旧行时 UPDATE 本就没改到任何行）。
+    if let Err(err) = state.os.scheduler().upsert(job).await {
+        if let Some(p) = prev_meta {
+            let n = id.clone();
+            let rb = state.db.exec(move |conn| {
+                conn.execute(
+                    "UPDATE cron_jobs SET expr = ?2, enabled = ?3, timeout_sec = ?4, \
+                     max_overlap = ?5, webhook_url = ?6, webhook_events = ?7 WHERE name = ?1",
+                    rusqlite::params![n, p.expr, p.enabled as i32, p.timeout_sec,
+                                      p.max_overlap, p.webhook_url, p.webhook_events],
+                ).map_err(|e| PanelError::Database(e.to_string()))?;
+                Ok(panel_db::WriteAck { rows_changed: 1 })
+            }).await;
+            if let Err(re) = rb {
+                eprintln!("[panel] ⚠ [cron] 写 crontab 失败后回滚 {id} 元数据也失败，\
+                           库中配置可能与 crontab 不一致，需人工核对：{re}");
+            }
+        }
+        return Err(err.into());
+    }
 
     audit(&state, &s, "cron.patch", &id, "ok").await;
     Ok(ok(serde_json::json!({ "name": id })))
@@ -781,6 +824,74 @@ async fn cron_meta_of(state: &Shared, id: &str) -> (u32, Option<String>, Vec<Str
     }
 }
 
+/// 库中一行 cron 元数据快照（crontab 写失败时用于回滚，避免「库新 / crontab 旧」）。
+struct CronMetaRow {
+    expr: String,
+    enabled: bool,
+    timeout_sec: i64,
+    max_overlap: i64,
+    webhook_url: Option<String>,
+    webhook_events: String,
+}
+
+/// 读取完整元数据行；无记录 → None（存量 crontab 任务可能没有元数据行）。
+async fn cron_meta_snapshot(state: &Shared, id: &str) -> Option<CronMetaRow> {
+    let id = id.to_string();
+    state.pool.with(move |conn| {
+        let mut st = conn.prepare(
+            "SELECT expr, enabled, timeout_sec, max_overlap, webhook_url, webhook_events \
+             FROM cron_jobs WHERE name = ?1")
+            .map_err(|e| PanelError::Database(e.to_string()))?;
+        match st.query_row([id.as_str()], |r| Ok(CronMetaRow {
+            expr: r.get(0)?,
+            enabled: r.get::<_, i64>(1)? != 0,
+            timeout_sec: r.get(2)?,
+            max_overlap: r.get(3)?,
+            webhook_url: r.get(4)?,
+            webhook_events: r.get(5)?,
+        })) {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(PanelError::Database(e.to_string())),
+        }
+    }).await.ok().flatten()
+}
+
+/// create 待写入的元数据（参数打包，避免 8 参数函数触发 clippy）。
+struct NewCronMeta<'a> {
+    name: &'a str,
+    expr: &'a str,
+    enabled: bool,
+    timeout_sec: i64,
+    max_overlap: i64,
+    webhook_url: Option<&'a str>,
+    webhook_events: &'a str,
+}
+
+/// 插入 cron_jobs 元数据行。
+///
+/// 依赖 052 迁移建立的 name 唯一索引：同一 name 第二次 create 必须在**碰 crontab
+/// 之前**失败并返回 409，而不是像旧 `INSERT OR REPLACE` 那样静默覆盖旧行——
+/// 旧写法在无唯一约束时实际会插入两行，之后 DELETE/UPDATE WHERE name 会误删。
+///
+/// `enabled` 必须与调度器侧 `ScheduledJob.enabled` 一致（旧实现硬编码 1，导致
+/// 创建 enabled:false 的任务时 crontab 已禁用、列表却显示「启用」）。
+fn insert_cron_meta(conn: &rusqlite::Connection, m: &NewCronMeta<'_>) -> Result<()> {
+    let NewCronMeta { name, expr, enabled, timeout_sec, max_overlap, webhook_url, webhook_events } = *m;
+    conn.execute(
+        "INSERT INTO cron_jobs(name, expr, kind, payload_json, enabled, timeout_sec, \
+         max_overlap, webhook_url, webhook_events)
+         VALUES(?1, ?2, 'script', '{}', ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![name, expr, enabled as i64, timeout_sec, max_overlap,
+                          webhook_url, webhook_events],
+    ).map(|_| ()).map_err(|e| match e {
+        rusqlite::Error::SqliteFailure(f, _)
+            if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+            PanelError::Conflict(format!("计划任务「{name}」已存在")),
+        other => PanelError::Database(other.to_string()),
+    })
+}
+
 /// 把逗号分隔的事件串展开为受控事件子集（过滤非法值，防御库里脏数据）。
 ///
 /// 只保留真实会被投递的事件：`start` 曾在前后端被接受但执行层从不投递（假控制），
@@ -936,6 +1047,63 @@ mod tests {
             "不得退回恒空的 OS adapter runs()");
         assert_eq!(prod.matches("format!(\"cron.run:{id}\")").count(), 1,
             "手动执行的幂等键必须恰好一处");
+    }
+
+    /// 复盘 S 级：同名 create 必须在碰 crontab 之前返回冲突（HTTP 409）。
+    ///
+    /// 旧实现 `INSERT OR REPLACE` 在无唯一约束时不会冲突，而是**追加第二行**；
+    /// 之后 `DELETE/UPDATE ... WHERE name` 会一次影响两行（删一条删两行）。
+    /// 负向对照：把 insert_cron_meta 换回 INSERT OR REPLACE ⇒ 第二次不报错 ⇒ 红。
+    #[test]
+    fn duplicate_cron_name_is_conflict_and_does_not_overwrite() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        panel_db::migrate::apply(&mut conn).unwrap();
+        insert_cron_meta(&conn, &NewCronMeta {
+            name: "nightly", expr: "0 1 * * *", enabled: true, timeout_sec: 1800,
+            max_overlap: 1, webhook_url: None, webhook_events: "",
+        }).unwrap();
+
+        let err = insert_cron_meta(&conn, &NewCronMeta {
+            name: "nightly", expr: "0 2 * * *", enabled: false, timeout_sec: 60,
+            max_overlap: 0, webhook_url: None, webhook_events: "failure",
+        }).expect_err("同名第二次 create 必须冲突（映射为 409）");
+        assert!(matches!(err, PanelError::Conflict(_)), "必须是 Conflict（HTTP 409），实际 {err:?}");
+
+        let (expr, enabled): (String, i64) = conn.query_row(
+            "SELECT expr, enabled FROM cron_jobs WHERE name='nightly'", [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(expr, "0 1 * * *", "冲突时不得静默覆盖旧配置");
+        assert_eq!(enabled, 1);
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM cron_jobs", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "同名只能有一行");
+    }
+
+    /// 跨存储写入顺序：**先落库、再写 crontab**，crontab 失败必须回滚库。
+    ///
+    /// 反序（先 crontab 后库）在库写失败时会留下「面板列表看不见、只能手工
+    /// crontab -e 才删得掉」的 root 定时任务——复盘 S 级原问题。
+    /// 负向对照：把 upsert 挪回 DB 写之前、或删掉回滚语句 ⇒ 红。
+    #[test]
+    fn cron_writes_db_first_and_rolls_back_on_crontab_failure() {
+        let prod = panel_testutil::production_source(include_str!("cron.rs"));
+
+        let create = &prod[prod.find("pub async fn create").expect("找不到 create")..];
+        let create = &create[..create.find("pub async fn remove").expect("找不到 remove")];
+        let ins = create.find("insert_cron_meta(").expect("create 必须经 insert_cron_meta 落库");
+        let upsert = create.find("scheduler().upsert(job)").expect("create 必须写 crontab");
+        assert!(ins < upsert, "create 必须先落库再写 crontab（反序会留下删不掉的 root 任务）");
+        assert!(create[upsert..].contains("DELETE FROM cron_jobs WHERE name = ?1"),
+            "crontab 写失败后必须删除刚插入的库行，否则面板看得见、实际不跑");
+
+        let patch = &prod[prod.find("pub async fn patch_job").expect("找不到 patch_job")..];
+        let patch = &patch[..patch.find("pub async fn run").expect("找不到 run")];
+        let snap = patch.find("cron_meta_snapshot(&state, &id)").expect("patch 必须先快照旧值");
+        let upd = patch.find("UPDATE cron_jobs SET expr").expect("patch 必须更新库");
+        let up2 = patch.find("scheduler().upsert(job)").expect("patch 必须写 crontab");
+        assert!(snap < upd && upd < up2, "patch 顺序必须是 快照 → 落库 → crontab");
+        assert!(patch[up2..].contains("UPDATE cron_jobs SET expr"),
+            "crontab 写失败后必须把旧值写回库");
     }
 
     /// 二轮审计 P0-8：被超时强杀的脚本**绝不能**记成成功。

@@ -294,6 +294,48 @@ struct ResolvedUser {
     groups: Vec<libc::gid_t>,
 }
 
+/// 子进程组回收守卫（kill-on-drop）。
+///
+/// `tokio::time::timeout` 只是 drop 外层 future，**不会**替我们执行 `child.kill()`。
+/// 任务中心正是这种形态：超时/取消时 body future 被丢弃，任务判 failed、并发槽已归还，
+/// 而 `apt-get install` 仍在后台跑，下一个包任务必然撞 dpkg 全局锁（实测）。
+///
+/// 这里把「离开作用域 = 杀掉进程组」钉在类型上：正常结束显式 [`Self::disarm`]，
+/// 其余任何路径（超时、取消、future 被 abort）都在 Drop 里向 `-pid` 发 SIGKILL，
+/// 连带 `setsid` 出来的孙进程。只 kill 直接子进程会把它们留成孤儿。
+struct ProcessGroupGuard {
+    pid: Option<i32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: u32) -> Self {
+        Self { pid: (pid > 0).then_some(pid as i32) }
+    }
+
+    /// 正常结束后调用：此后 Drop 不再发信号（进程组里可能有命令主动拉起的常驻进程）。
+    fn disarm(&mut self) { self.pid = None; }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        let Some(pid) = self.pid else { return };
+        // SAFETY: 仅发信号；负 pid 表示整个进程组（`pre_exec` 里 setsid 后子进程即组长）。
+        // 残留的 exit status 由 tokio 的 orphan reaper 回收，不会变僵尸。
+        unsafe { libc::kill(-pid, libc::SIGKILL); }
+    }
+}
+
+/// 杀掉子进程所在的整个进程组（`setsid` 后子进程即组长）。
+fn kill_process_group(child: &mut tokio::process::Child) {
+    let pid = child.id().unwrap_or(0) as i32;
+    if pid > 0 {
+        // SAFETY: 仅发信号，负 pid 表示进程组
+        unsafe { libc::kill(-pid, libc::SIGKILL); }
+    }
+    // 直接子进程若已退出/未收到组信号，再兜底一次（不等待，由下方 wait 回收）
+    let _ = child.start_kill();
+}
+
 /// 解析系统用户的 uid/gid/附加组。用户不存在/为 root/为空都**响亮报错**——
 /// 降权是安全语义，任何「查不到就按原样跑」都是假控制（以 root 顶替目标用户）。
 fn resolve_run_as(user: &str) -> Result<ResolvedUser> {
@@ -395,6 +437,9 @@ pub async fn run(bin: Bin, args: &[&str], opt: CmdOpt) -> Result<CmdOutput> {
     let mut child = cmd.spawn().map_err(|e| PanelError::Command {
         bin: bin.as_str().into(), detail: format!("spawn failed: {e}")
     })?;
+    // 从这里开始，任何离开作用域的路径（含外层 timeout/取消丢弃本 future）都会
+    // 杀掉整个进程组；正常结束由 wait_fut 显式 disarm。
+    let mut pg_guard = ProcessGroupGuard::new(child.id().unwrap_or(0));
 
     // 写入 stdin 后立即关闭：客户端读到 EOF 才会开始执行脚本。
     // 用 drop 释放句柄，否则 `child.wait()` 会永远等 stdin 持有端关闭。
@@ -419,12 +464,16 @@ pub async fn run(bin: Bin, args: &[&str], opt: CmdOpt) -> Result<CmdOutput> {
 
     let wait_fut = async {
         match timeout(opt.timeout, child.wait()).await {
-            Ok(Ok(st)) => (exit_code(&st), false),
+            Ok(Ok(st)) => { pg_guard.disarm(); (exit_code(&st), false) }
             Ok(Err(e)) => { tracing::warn!("wait failed: {e}"); (None, false) }
             Err(_) => {
-                // 超时：kill 整个进程组（setsid 已确保孙进程同组），并回收避免僵尸
+                // 超时：kill 整个进程组（setsid 已确保孙进程同组），随后 wait 回收。
+                // 与 Drop 守卫走同一条判据（负 pid + SIGKILL），不出现「超时杀子进程、
+                // 取消只杀父进程」两套语义。
                 tracing::warn!("command {:?} timed out after {:?}", bin, opt.timeout);
-                let _ = child.kill().await;
+                kill_process_group(&mut child);
+                let _ = child.wait().await;
+                pg_guard.disarm();
                 (None, true)
             }
         }
@@ -1209,6 +1258,88 @@ mod tests {
         let out = run(Bin::Bash, &["-c", "exit 3"], CmdOpt::default()).await.expect("可执行");
         assert!(!out.timed_out, "正常（哪怕非 0）退出不得标成超时");
         assert_eq!(out.code, Some(3));
+    }
+
+    /// 探针脚本：先落 started 标记，再在**后台子进程**里延迟落 done 标记。
+    ///
+    /// done 在后台孙进程里写，是关键判据：只 kill 直接子 shell 时，孙进程会被
+    /// init 收养并照样在 0.5s 后 touch done——这正是「任务超时了，apt 还在跑」。
+    const GROUP_PROBE_SCRIPT: &str =
+        "touch \"$PANEL_PROBE_START\"; (sleep 0.5; touch \"$PANEL_PROBE_DONE\") & wait";
+
+    fn group_probe_env(tag: &str) -> (HashMap<String, OsString>, std::path::PathBuf, std::path::PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "panel-cmd-pg-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let start = base.join("started");
+        let done = base.join("done");
+        let mut env = HashMap::new();
+        env.insert("PANEL_PROBE_START".to_string(), OsString::from(&start));
+        env.insert("PANEL_PROBE_DONE".to_string(), OsString::from(&done));
+        (env, start, done)
+    }
+
+    async fn wait_for_file(p: &std::path::Path) {
+        for _ in 0..300 {
+            if p.exists() { return }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("探针进程未在 3s 内启动：{}", p.display());
+    }
+
+    /// ⭐ 超时必须 kill **整个进程组**，而不只是直接子 shell。
+    ///
+    /// 旧实现走 `child.kill()`：子 shell 死了，后台孙进程仍在同一进程组里跑完
+    /// 并落 done。对任务中心意味着「任务已 failed、槽位已归还，apt-get 还在后台
+    /// 抢 dpkg 锁」。负向对照：把 `kill_process_group` 改回 `child.kill().await`，
+    /// done 会在 0.5s 后出现，本条转红。
+    #[tokio::test]
+    async fn timeout_kills_the_whole_process_group() {
+        if !Bin::Sh.available() {
+            eprintln!("[skip] 无 sh，跳过进程组回收行为测试");
+            return;
+        }
+        const ARGS: &[&str] = &["-c", GROUP_PROBE_SCRIPT];
+        let (env, start, done) = group_probe_env("timeout");
+        let out = run(Bin::Sh, ARGS, CmdOpt {
+            timeout: Duration::from_millis(200),
+            env,
+            ..Default::default()
+        }).await.expect("超时路径不返回 Err");
+        assert!(out.timed_out);
+        assert!(start.exists(), "前置：探针必须真的跑起来过");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(!done.exists(),
+            "超时只杀了直接子进程：后台孙进程仍活着并写下了 done（任务超时后 apt 仍在跑）");
+        let _ = std::fs::remove_dir_all(start.parent().unwrap_or(std::path::Path::new("/tmp")));
+    }
+
+    /// ⭐ 外层 future 被 drop（任务中心的取消 / 超时）同样要杀进程组。
+    ///
+    /// `tokio::time::timeout` 与 `JoinHandle::abort` 都只是 **drop** future，
+    /// 它们不会替调用方执行 `child.kill()`。这里用 abort 复现「取消」路径：
+    /// 若没有 kill-on-drop 守卫，`run()` 里的 child 被静默丢弃，孙进程继续跑。
+    #[tokio::test]
+    async fn aborting_run_future_kills_child_process_group() {
+        if !Bin::Sh.available() {
+            eprintln!("[skip] 无 sh，跳过 kill-on-drop 行为测试");
+            return;
+        }
+        const ARGS: &[&str] = &["-c", GROUP_PROBE_SCRIPT];
+        let (env, start, done) = group_probe_env("abort");
+        let handle = tokio::spawn(run(Bin::Sh, ARGS, CmdOpt {
+            timeout: Duration::from_secs(30),
+            env,
+            ..Default::default()
+        }));
+        wait_for_file(&start).await;
+        handle.abort();
+        let _ = handle.await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(!done.exists(),
+            "run future 被 drop 后孙进程仍活着：任务取消/超时会留下不可见的后台进程");
+        let _ = std::fs::remove_dir_all(start.parent().unwrap_or(std::path::Path::new("/tmp")));
     }
 
     #[test]

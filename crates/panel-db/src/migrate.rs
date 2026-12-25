@@ -102,10 +102,15 @@ const MIGRATIONS: &[(u32, &str)] = &[
     // 051：WAF 策略模板承载完整粒度——路径限速 / 空闲超时 / 方法白名单，
     // 与 sites 对应列同语义，套用模板不再漏掉这些细项
     (51, include_str!("../../../migrations/051_waf_template_full_detail.sql")),
+    // 052：cron_jobs.name 补唯一索引（先按 name 去重保留最新行）——它一直被当
+    // 主键用（INSERT OR REPLACE / WHERE name），却没有约束，同名会留下两行
+    (52, include_str!("../../../migrations/052_cron_jobs_name_unique.sql")),
+    // 053：TOTP 重放防护——记录最近一次成功消费的时间步，同窗口口令拒绝复用
+    (53, include_str!("../../../migrations/053_users_mfa_last_step.sql")),
 ];
 
 /// 当前 schema 版本
-pub const LATEST: u32 = 51;
+pub const LATEST: u32 = 53;
 
 pub fn apply(conn: &mut Connection) -> Result<u32> {
     conn.execute_batch(
@@ -400,6 +405,58 @@ mod tests {
                     .unwrap();
                 assert_eq!(n, 1, "用户 {uid} 的未读数应为 1（升级即噪音=回填口径错）");
             }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 复盘 S 级：cron_jobs.name 一直被当主键用（INSERT OR REPLACE / WHERE name），
+    /// 但旧表没有唯一约束。升级必须①把历史同名行收敛成一行（保留最新 MAX(id)，
+    /// 否则保留旧行会丢掉用户最后一次编辑），②之后同名写入被库拒绝（API 才能
+    /// 稳定返回 409，而不是静默追加第二行）。
+    ///
+    /// 负向对照：迁移里去掉 CREATE UNIQUE INDEX ⇒ 第 ③ 步的重复 INSERT 成功 ⇒ 红。
+    #[test]
+    fn v052_dedupes_cron_jobs_name_and_creates_unique_index() {
+        let dir = std::env::temp_dir().join(format!("panel-mig052-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("panel.db");
+
+        // ① 造 051 状态：同名两行（复现旧 create 的 INSERT OR REPLACE 其实没冲突）
+        {
+            let mut c = Connection::open(&path).unwrap();
+            apply_to(&mut c, 51).unwrap();
+            for (id, expr) in [(10i64, "0 1 * * *"), (11i64, "0 2 * * *")] {
+                c.execute(
+                    "INSERT INTO cron_jobs(id, name, expr, kind) VALUES(?1, 'nightly', ?2, 'script')",
+                    rusqlite::params![id, expr],
+                ).unwrap();
+            }
+        }
+
+        // ② 升级
+        {
+            let mut c = Connection::open(&path).unwrap();
+            assert_eq!(apply(&mut c).unwrap(), LATEST);
+        }
+
+        // ③ 断言：只剩最新一行，且唯一索引真的生效
+        {
+            let c = Connection::open(&path).unwrap();
+            let rows: Vec<(i64, String)> = {
+                let mut st = c.prepare("SELECT id, expr FROM cron_jobs WHERE name='nightly'").unwrap();
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+                    .collect::<std::result::Result<Vec<_>, _>>().unwrap()
+            };
+            assert_eq!(rows, vec![(11, "0 2 * * *".to_string())],
+                "同名 cron 行应去重且保留最新一行（MAX(id)）");
+
+            let dup = c.execute(
+                "INSERT INTO cron_jobs(id, name, expr, kind) VALUES(12, 'nightly', '0 3 * * *', 'script')",
+                [],
+            );
+            assert!(dup.is_err(), "唯一索引缺失：同名 cron 仍能插入第二行（DELETE/UPDATE WHERE name 会误删）");
         }
 
         let _ = std::fs::remove_dir_all(&dir);

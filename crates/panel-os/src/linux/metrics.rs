@@ -7,11 +7,14 @@ use crate::traits::{
 };
 use async_trait::async_trait;
 use panel_core::Result;
-use std::{collections::HashMap, sync::Mutex};
+use std::{collections::HashMap, sync::{Arc, Mutex}};
 
 pub struct LinuxMetrics {
-    /// 上次 CPU/进程时间片快照（增量计算必需）
-    prev: Mutex<Prev>,
+    /// 上次 CPU/进程时间片快照（增量计算必需）。
+    ///
+    /// `Arc` 是为了让 `top_processes` 把整个 `/proc` 扫描搬进 blocking 池：
+    /// `MutexGuard` 不是 `'static`，只有把锁本身移进闭包才能在闭包里持有它。
+    prev: Arc<Mutex<Prev>>,
 }
 
 #[derive(Default)]
@@ -30,7 +33,7 @@ impl Default for LinuxMetrics {
 }
 
 impl LinuxMetrics {
-    pub fn new() -> Self { Self { prev: Mutex::new(Prev::default()) } }
+    pub fn new() -> Self { Self { prev: Arc::new(Mutex::new(Prev::default())) } }
 }
 
 #[async_trait]
@@ -51,6 +54,9 @@ impl MetricsProvider for LinuxMetrics {
         };
         let mem = parse_meminfo(&meminfo);
         let disks = read_mounts().await?;
+        // /proc 根目录遍历 + 每个 pid 的 stat 属于「耗时随进程数增长」的同步 IO：
+        // 留在 async fn 里会钉住 tokio worker（挂死的挂载点还能把 statvfs 拖成分钟级）。
+        let proc_count = crate::fs::blocking(count_pids).await?;
 
         Ok(SystemSnapshot {
             ts_unix: now_unix(),
@@ -59,14 +65,20 @@ impl MetricsProvider for LinuxMetrics {
             mem,
             disks,
             nets,
-            proc_count: count_pids(),
+            proc_count,
             tcp_conns: 0, // 由 NetworkProvider 提供（/proc/net/tcp 解析成本较高，按需采集）
             temps: read_temps().await,
         })
     }
 
     async fn top_processes(&self, n: usize, sort: ProcessSort) -> Result<Vec<ProcessInfo>> {
-        let mut list = scan_processes(&mut self.prev.lock().unwrap_or_else(|e| e.into_inner()))?;
+        // 扫描 /proc/<pid>/stat + /proc/<pid>/status + /etc/passwd 是同步重 IO，
+        // 必须整体进 blocking 池；锁也一起移进去（guard 不能跨 await，见上方约定）。
+        let prev = self.prev.clone();
+        let mut list = crate::fs::blocking(move || {
+            let mut p = prev.lock().unwrap_or_else(|e| e.into_inner());
+            scan_processes(&mut p)
+        }).await??;
         sort_processes(&mut list, sort);
         // n==0 表示不截断（展示全部进程）；否则截断并兜底上限 8192，防异常大请求。
         if n > 0 { list.truncate(n.min(8192)); }
@@ -284,9 +296,17 @@ fn parse_netdev(s: &str, prev: &mut Prev) -> Vec<NetSample> {
     out
 }
 
-/// 挂载点采样：statvfs；识别网络文件系统（WAL 风险，设计方案 §1.4-7）
+/// 挂载点采样：statvfs；识别网络文件系统（WAL 风险，设计方案 §1.4-7）。
+///
+/// ⚠ `statvfs` 是**可被挂死挂载点钉住**的同步系统调用（NFS/CIFS 失联时内核侧
+/// 可能长时间不返回）：必须进 blocking 池，否则一次采样就能占住 tokio worker，
+/// 整个 API 跟着无响应。解析与 statvfs 放在同一个闭包里，避免逐挂载点切换线程。
 async fn read_mounts() -> Result<Vec<DiskSample>> {
     let s = read_str("/proc/mounts").await?;
+    crate::fs::blocking(move || parse_mounts(&s)).await
+}
+
+fn parse_mounts(s: &str) -> Vec<DiskSample> {
     let mut out = Vec::new();
     for line in s.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
@@ -307,7 +327,7 @@ async fn read_mounts() -> Result<Vec<DiskSample>> {
             is_network_fs: is_network,
         });
     }
-    Ok(out)
+    out
 }
 
 fn statvfs_bytes(path: &str) -> (u64, u64) {
@@ -494,6 +514,27 @@ mod tests {
             "top_processes 必须且只能调用一次共用排序");
         assert!(!prod.contains("partial_cmp(&a.cpu_pct).unwrap()"),
             "不许退回 NaN 时 panic 的 partial_cmp().unwrap()");
+    }
+
+    /// 接线守卫：耗时随数据量/挂载点增长的采样必须真的进 blocking 池。
+    ///
+    /// 纯行为测试抓不到「有人把 `crate::fs::blocking` 拆掉、直接调同步函数」——
+    /// 在空闲开发机上一次扫 /proc 只要几毫秒，测试照样绿；线上挂死的 NFS 上却是
+    /// tokio worker 被钉到分钟级。故直接盯生产段的调用形态（含负向对照：直调形态
+    /// `proc_count: count_pids()` 一旦复活即判红）。
+    #[test]
+    fn blocking_sampling_is_offloaded() {
+        let prod = panel_testutil::production_source(include_str!("metrics.rs"));
+        assert_eq!(prod.matches("crate::fs::blocking(").count(), 3,
+            "预期 3 处阻塞出口（mounts statvfs / count_pids / scan_processes）");
+        assert!(prod.contains("crate::fs::blocking(count_pids)"),
+            "/proc 根目录遍历必须进 blocking 池");
+        assert!(prod.contains("crate::fs::blocking(move || parse_mounts(&s))"),
+            "statvfs 解析必须整体进 blocking 池（挂死的 NFS 会钉住 worker）");
+        assert!(prod.contains("scan_processes(&mut p)"),
+            "/proc 进程扫描必须在 blocking 闭包里执行");
+        assert!(!prod.contains("proc_count: count_pids()"),
+            "count_pids 又被直接调回 async fn 里了");
     }
 
     #[test]
