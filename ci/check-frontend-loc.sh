@@ -40,7 +40,7 @@ if [ -z "$FE_SRC" ]; then
   exit 1
 fi
 
-# 当前实际最大值：.vue 1118（views/WafView.vue）、.ts 493（composables/siteWaf.test.ts 与
+# 当前实际最大值：.vue 1112（views/FilesView.vue）、.ts 493（composables/siteWaf.test.ts 与
 # api/endpoints.ts；types.ts 已豁免）
 # 已完成：ExposeWizardView.behavior.test.ts 按 describe 拆成 behavior(281) + guards(167)，
 #         共享夹具 exposeWizardFixture.ts(104)；此前 495 行贴 TS_MAX=500 红线。
@@ -66,8 +66,11 @@ fi
 #   响应式壳与模板预填）。
 #   SiteFormDialog.vue 1122 → 994（错误呈现抽 useSiteFormErrors、路由表抽
 #   SiteRoutesEditor、预演结果抽 SiteDryRunPanel；均含/沿用守卫与行为测试）。
-# 当前最大值 1118（WafView），VUE_MAX 保持 1123；下一个动到 WafView 时应顺手拆。
-VUE_MAX=1123
+# 2026-12-25 M 级结构改造第一批：WafView 的威胁事件表抽成共享组件
+# components/WafEventTable.vue（WafView 1089 / WafLogsView 106 → 110），
+# SSE 生命周期统一到 composables/useEventStream.ts（六处复制合成一份）。
+# 当前最大值 1112（FilesView），VUE_MAX 由 1123 收紧到 1117（1112 + 5）。
+VUE_MAX=1117
 TS_MAX=500
 
 # 豁免：契约生成物，行数随 openapi.yaml 增长，不代表手写复杂度。
