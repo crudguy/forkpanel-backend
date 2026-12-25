@@ -89,6 +89,7 @@ MICRO_ALLOWLIST = {
     ("crates/panel-os/src/tls.rs", "generate_self_signed", "create_dir_all"): 1,
     ("crates/panel-os/src/tls.rs", "issue_leaf_signed_by_ca", "create_dir_all"): 1,
     ("crates/panel-os/src/traits.rs", "validate", "remove_file"): 1,
+    ("crates/panel-os/src/linux/scheduler.rs", "cron_overlap_lock", "create_dir_all"): 1,
 }
 
 SCAN_DIRS = ["crates/panel-api/src", "crates/panel-os/src",
