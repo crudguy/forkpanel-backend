@@ -1269,7 +1269,14 @@ async fn insert_row(state: &Shared, a: &RawApp) -> ApiResult<i64> {
                     env_json, port, auto_restart, enabled, domains_json, created_at,
                 ],
             )
-            .map_err(db_err)?;
+            .map_err(|e| match e {
+                rusqlite::Error::SqliteFailure(err, _)
+                    if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    PanelError::Conflict("应用名或端口已被占用（并发创建冲突）".to_string())
+                }
+                other => PanelError::Database(other.to_string()),
+            })?;
             Ok(panel_db::WriteAck { rows_changed: 1 })
         })
         .await?;

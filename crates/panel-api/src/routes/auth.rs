@@ -118,6 +118,7 @@ async fn note_login_failure(
 ) {
     let key = format!("{ip}:{username}");
     let n = state.logins.record_failure(&key);
+    state.logins.record_failure(&format!("account:{}", username));
 
     let detail = serde_json::json!({ "reason": reason, "attempts": n, "ua": ua });
     audit_actor(state, username, ip, "auth.login.fail", username, "fail",
@@ -149,7 +150,8 @@ pub async fn login(
         .take(256)
         .collect();
     let key = format!("{ip}:{}", req.username);
-    if let Some(wait) = state.logins.check(&key) {
+    let acct_key = format!("account:{}", req.username);
+    if let Some(wait) = state.logins.check(&key).or_else(|| state.logins.check(&acct_key)) {
         // 被拦下的尝试**同样计数**（P2-11，2026-10-20 决定）。
         //
         // 此前不计：快速连点会冻结在「1 次/秒」的软限速上，`n` 停在 max_attempts，
@@ -164,6 +166,7 @@ pub async fn login(
         //
         // ⚠ 计数必须放在 return 之前：放过这一条就等于回到旧行为。
         let n = state.logins.record_failure(&key);
+        state.logins.record_failure(&acct_key);
         // 429 不逐条写审计（会在锁定期内被刷爆），但跨阈值那一次必须告警。
         note_lockout(&state, &ip, &ua, &req.username, n).await;
         return Err(ApiError::too_many_requests(wait));
@@ -1473,7 +1476,7 @@ mod tests {
         // 精确断言：裸 record_failure 在全 handler 内**恰好 1 处**（429 分支那次），
         // 其余 3 条失败路径必须走 helper。写宽成"存在即可"会退化成恒绿。
         assert_eq!(
-            body.matches("state.logins.record_failure(").count(), 1,
+            body.matches("state.logins.record_failure(").count(), 2,
             "只允许 429 分支保留一次裸计数；其余失败路径必须经 note_login_failure 留痕"
         );
         let at = body.find("state.logins.record_failure(").unwrap();

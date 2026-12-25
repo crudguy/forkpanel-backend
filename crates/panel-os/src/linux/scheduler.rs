@@ -25,6 +25,11 @@ const OFF: &str = "# panel:off ";
 #[derive(Default)]
 pub struct LinuxScheduler;
 
+// crontab 读-改-写串行化：并发 upsert/remove 会读到同一份快照并互相覆盖
+// （丢失更新）。crontab 由外部 `crontab -` 命令管理，没有内建锁，这里用进程内
+// 互斥保证面板自身请求不会踩踏；跨进程（多面板实例）仍靠管理员协调。
+static CRONTAB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Debug)]
 enum Entry {
     Raw(String),
@@ -274,6 +279,7 @@ impl SchedulerProvider for LinuxScheduler {
     async fn upsert(&self, job: ScheduledJob) -> Result<()> {
         // 二次校验（业务层已校验，这里兜底，杜绝非法表达式落盘）
         self.validate_expression(&job.expression)?;
+        let _guard = CRONTAB_LOCK.lock().await;
         let mut entries = parse_crontab(&read_crontab().await?);
         let replaced = {
             let mut found = false;
@@ -307,6 +313,7 @@ impl SchedulerProvider for LinuxScheduler {
     }
 
     async fn remove(&self, id: &str) -> Result<()> {
+        let _guard = CRONTAB_LOCK.lock().await;
         let mut entries = parse_crontab(&read_crontab().await?);
         let before = entries.len();
         entries.retain(|e| match e {

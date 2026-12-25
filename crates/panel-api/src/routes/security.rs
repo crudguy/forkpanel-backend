@@ -98,17 +98,18 @@ pub async fn sessions(
         .list()
         .into_iter()
         .map(|(sid, sess)| {
+            // sid 本身就是可重放凭据，列表只下发其哈希前缀（不泄密、仍可定位）
+            let id = crate::auth::sid_hash(&sid)[..16].to_string();
             json!({
-                "id": sid,
+                "id": id,
                 "user": sess.username,
                 "role": sess.role,
-                // 诚实占位：会话层无对端 IP，返回 null（前端不渲染该信息）
                 "ip": Option::<String>::None,
                 "created_at": sess.created_at,
                 "last_seen": sess.last_seen,
                 "expires_at": sess.expires_at,
                 "idle_secs": (now - sess.last_seen).max(0),
-                "current": sid == cur,
+                "current": id == crate::auth::sid_hash(&cur)[..16],
             })
         })
         .collect();
@@ -123,12 +124,18 @@ pub async fn revoke_session(
     AxPath(id): AxPath<String>,
 ) -> ApiResult<StatusCode> {
     crate::auth::require(&s, perm::SECURITY_MANAGE)?;
-    let gone = state.sessions.remove(&id);
+    // 列表下发的是 sid 哈希前缀，这里反查完整 sid
+    let target = state.sessions.list().into_iter()
+        .find(|(sid, _)| crate::auth::sid_hash(sid)[..16] == id)
+        .map(|(sid, _)| sid);
+    let Some(target) = target else {
+        return Err(ApiError::not_found("session"));
+    };
+    let gone = state.sessions.remove(&target);
     if !gone {
         return Err(ApiError::not_found("session"));
     }
-    // 审计不落完整 sid（sid=凭据，落库等于泄密），截断前 8 位
-    audit(&state, &s, "session.revoke", &format!("{}…", &id[..id.len().min(8)]), "ok").await;
+    audit(&state, &s, "session.revoke", &format!("{}…", &id), "ok").await;
     Ok(StatusCode::NO_CONTENT)
 }
 

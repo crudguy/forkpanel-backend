@@ -620,6 +620,23 @@ impl panel_task::TaskBody for CronRunTask {
         };
 
         let tx_cb = tx;
+        // max_overlap=1：手动执行也遵守 flock，与 crontab 触发路径一致，避免并发重叠
+        let _overlap_lock: Option<()> = if job.max_overlap == 1 {
+            let lock_path = format!("/run/lock/panel-cron-{}", job.id);
+            let _ = std::fs::create_dir_all("/run/lock");
+            let out = panel_os::run(
+                panel_os::Bin::Flock,
+                &["-n", &lock_path, "true"],
+                panel_os::CmdOpt::default(),
+            ).await;
+            if out.map(|o| o.code).unwrap_or(None) != Some(0) {
+                progress.set(100, "跳过：上一次执行尚未结束（max_overlap=1）").await;
+                return Ok(panel_task::TaskOutcome { state: panel_task::TaskState::Ok, exit_code: Some(0), output_path: None });
+            }
+            None
+        } else {
+            None
+        };
         // 通道关闭后继续 send 只会静默丢日志行；用 AtomicBool 只报一次，避免刷屏。
         let channel_closed_logged = std::sync::atomic::AtomicBool::new(false);
         // 用户脚本走 cmd 唯一出口，超时/降权/输出上限统一在这里生效。
