@@ -179,6 +179,9 @@ pub async fn act(
     PanelJson(req): PanelJson<ActionReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::SERVICE_MANAGE)?;
+    if !state.capabilities.get(cap_keys::SERVICE_MANAGE).map(|c| c.supported).unwrap_or(false) {
+        return Err(ApiError::unsupported("service.manage"));
+    }
 
     // 强类型构造点：UnitName 必须由校验器产出，不能直接用路径参数
     let unit = panel_core::unit_name(&name)
@@ -269,6 +272,9 @@ pub async fn start(
     State(state): State<Shared>, Auth(s): Auth, AxPath(name): AxPath<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::SERVICE_MANAGE)?;
+    if !state.capabilities.get(cap_keys::SERVICE_MANAGE).map(|c| c.supported).unwrap_or(false) {
+        return Err(ApiError::unsupported("service.manage"));
+    }
     do_unit_action(state, s, name, "start").await
 }
 
@@ -276,6 +282,9 @@ pub async fn stop(
     State(state): State<Shared>, Auth(s): Auth, AxPath(name): AxPath<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::SERVICE_MANAGE)?;
+    if !state.capabilities.get(cap_keys::SERVICE_MANAGE).map(|c| c.supported).unwrap_or(false) {
+        return Err(ApiError::unsupported("service.manage"));
+    }
     do_unit_action(state, s, name, "stop").await
 }
 
@@ -283,6 +292,9 @@ pub async fn restart(
     State(state): State<Shared>, Auth(s): Auth, AxPath(name): AxPath<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::SERVICE_MANAGE)?;
+    if !state.capabilities.get(cap_keys::SERVICE_MANAGE).map(|c| c.supported).unwrap_or(false) {
+        return Err(ApiError::unsupported("service.manage"));
+    }
     do_unit_action(state, s, name, "restart").await
 }
 
@@ -294,6 +306,9 @@ pub async fn set_enabled(
     AxPath(name): AxPath<String>, PanelJson(req): PanelJson<EnabledReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::SERVICE_MANAGE)?;
+    if !state.capabilities.get(cap_keys::SERVICE_MANAGE).map(|c| c.supported).unwrap_or(false) {
+        return Err(ApiError::unsupported("service.manage"));
+    }
     let unit = panel_core::unit_name(&name)
         .map_err(|_| ApiError::bad_request("name", "invalid unit name"))?;
     state.os.services().set_enabled(&unit, req.enabled).await?;

@@ -252,6 +252,9 @@ pub async fn delete(
     AxPath(id): AxPath<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::CRON_MANAGE)?;
+    if !state.capabilities.get(cap_keys::SCHEDULER_MANAGE).map(|c| c.supported).unwrap_or(false) {
+        return Err(ApiError::unsupported("scheduler.manage"));
+    }
     // 审计要记「删了哪个模板」，所以名字必须在闭包外也拿到。
     // 闭包只能返回 WriteAck（db.exec 的签名），故用 Rc<RefCell> 带出来。
     let label_cell: std::sync::Arc<std::sync::Mutex<Option<String>>> =

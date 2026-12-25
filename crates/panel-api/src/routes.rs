@@ -920,16 +920,16 @@ mod tests {
     fn capability_gates_census() {
         // (文件, needle, 期望出现次数, 说明)
         let cases: [(&str, &str, usize, &str); 26] = [
-            (include_str!("routes/services/mod.rs"), ".get(cap_keys::SERVICE_MANAGE)", 4, "services::*"),
+            (include_str!("routes/services/mod.rs"), ".get(cap_keys::SERVICE_MANAGE)", 9, "services::*"),
             (include_str!("routes/services/packages.rs"), ".get(cap_keys::PACKAGE_INSTALL)", 5, "packages::*"),
             // 3 = upgradable / upgrade 两个门 + 启动预热的能力位判定（预热不是门：
             // 不支持就直接跳过，避免在无 apt 的机器上白跑一次探测并留下错误日志）。
             (include_str!("routes/services/packages.rs"), ".get(cap_keys::PACKAGE_UPGRADE)", 3, "packages::*"),
-            (include_str!("routes/firewall.rs"), ".get(cap_keys::FIREWALL_MANAGE)", 4, "firewall::*"),
+            (include_str!("routes/firewall.rs"), ".get(cap_keys::FIREWALL_MANAGE)", 5, "firewall::*"),
             (include_str!("routes/firewall.rs"), ".get(cap_keys::FAIL2BAN)", 6, "firewall::*（原有 3 + params 读写各 1 + 日志页手动封禁 1）"),
             (include_str!("routes/cron.rs"), ".get(cap_keys::SCHEDULER_MANAGE)", 8, "cron::* 每个 handler 一道（含 remove）"),
             // list 只读、故意不设门（只读账号也要能选模板），故是 2 而不是 4。
-            (include_str!("routes/cron_templates.rs"), ".get(cap_keys::SCHEDULER_MANAGE)", 2, "cron_templates::create / update"),
+            (include_str!("routes/cron_templates.rs"), ".get(cap_keys::SCHEDULER_MANAGE)", 3, "cron_templates::create / update / delete"),
             (include_str!("routes/containers.rs"), ".get(cap_keys::CONTAINER_MANAGE)", 1, "ensure_supported helper 内一道"),
             (include_str!("routes/containers.rs"), "ensure_supported(&state)?", 14, "14 个 handler 的接线（含 docker update 与 limits）"),
             (include_str!("routes/processes.rs"), ".get(cap_keys::PROCESS_LIST)", 1, "processes::list（P1-22 修复）"),

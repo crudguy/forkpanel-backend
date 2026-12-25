@@ -683,6 +683,9 @@ pub async fn set_active(
     State(state): State<Shared>, Auth(s): Auth, PanelJson(req): PanelJson<ActiveReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     crate::auth::require(&s, perm::FIREWALL_MANAGE)?;
+    if !state.capabilities.get(cap_keys::FIREWALL_MANAGE).map(|c| c.supported).unwrap_or(false) {
+        return Err(ApiError::unsupported("firewall.manage"));
+    }
     crate::ratelimit::check_heavy(&state, &s.username, "firewall.set_active")?;
     if req.active {
         let snapshot = state.os.firewall().snapshot().await.map_err(ApiError::from)?;

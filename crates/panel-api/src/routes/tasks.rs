@@ -149,12 +149,21 @@ pub async fn output(
         return Ok(ok(serde_json::json!({ "id": id, "lines": [], "note": "无输出文件" })));
     };
 
-    // 尾部读取：只取最后 n 行，不把整个文件读进内存
+    // 尾部读取：流式读取，只保留最后 n 行，避免把整个文件读进内存
+    // （输出文件可能是 .tar.gz/.db/.sql 等大产物，read_to_string 会 OOM/500）。
     let content = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<String>> {
-        let s = std::fs::read_to_string(&p)?;
-        let all: Vec<&str> = s.lines().collect();
-        let start = all.len().saturating_sub(n);
-        Ok(all[start..].iter().map(|x| x.to_string()).collect())
+        use std::io::{BufRead, BufReader};
+        let f = std::fs::File::open(&p)?;
+        let reader = BufReader::new(f);
+        let mut ring: std::collections::VecDeque<String> = std::collections::VecDeque::with_capacity(n + 1);
+        for line in reader.lines() {
+            let l = line?;
+            if ring.len() == n {
+                ring.pop_front();
+            }
+            ring.push_back(l);
+        }
+        Ok(ring.into_iter().collect())
     }).await;
 
     match content {
