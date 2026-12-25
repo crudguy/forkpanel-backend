@@ -995,8 +995,11 @@ fn validate_sqlite_path(state: &Shared, db: &str) -> ApiResult<()> {
     if !p.is_file() {
         return Err(ApiError::bad_request("database", format!("sqlite 文件不存在: {db}")));
     }
-    // 经跨平台入口判定：业务层不得直接引用 panel_os::linux::*（那会让非 Linux 目标编译不过）
-    if state.os.files().is_sensitive_path(p) {
+    // 经 panel-os::sensitive 的唯一判定：静态黑名单 ∪ 面板库本体（运行时路径），
+    // 且 canonicalize 拦截符号链接 / 路径穿越。业务层不得只查静态黑名单——
+    // 否则持 db.manage 的账号可把 SQLite 连接指向 panel.db 读出会话/凭据哈希。
+    let db_path = state.os.paths().sqlite_path();
+    if panel_os::sensitive::is_sensitive(p, Some(db_path.as_path())) {
         return Err(ApiError::bad_request("database", "path not allowed"));
     }
     Ok(())

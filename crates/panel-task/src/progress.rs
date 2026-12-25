@@ -91,7 +91,13 @@ impl Progress {
     /// 输出一行日志。**不落库**，只广播（完整输出由任务体自行写文件）。
     pub async fn log(&self, line: &str) {
         // 单行上限：防止某个命令刷出 MB 级输出把 SSE 打满
-        let line = if line.len() > 4096 { &line[..4096] } else { line };
+        let line = if line.len() > 4096 {
+            let mut end = 4096;
+            while end > 0 && !line.is_char_boundary(end) { end -= 1; }
+            &line[..end]
+        } else {
+            line
+        };
         self.bus.publish(TaskEvent::Log { id: self.id, line: line.to_string() });
     }
 

@@ -134,7 +134,13 @@ pub async fn read(
 /// 不截断会让单个响应膨胀到数十 MB。
 fn truncate_line(s: &str) -> String {
     const MAX: usize = 4096;
-    if s.len() > MAX { format!("{}…(已截断)", &s[..MAX]) } else { s.to_string() }
+    if s.len() > MAX {
+        let mut end = MAX;
+        while end > 0 && !s.is_char_boundary(end) { end -= 1; }
+        format!("{}…(已截断)", &s[..end])
+    } else {
+        s.to_string()
+    }
 }
 
 /// 解析日志源 id：先查 provider 枚举出的源，再兜底面板应用单元。

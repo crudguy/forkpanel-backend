@@ -133,11 +133,46 @@ const DENY_SUFFIX: &[&str] = &[
 ///
 /// `db_path` 为 `None`（取不到运行时路径）时**一律判定为不敏感**：宁可漏挡一次也不
 /// 误挡整个数据目录——漏挡的那次会在文件页被明确拒绝，误挡会让数据目录变成黑洞。
+/// 面板库本体是否敏感——**必须按运行时路径判定**，不能只靠常量。
+///
+/// 为什么不能写进 `DENY_EXACT`：`sqlite_path = <data_dir>/panel.db`（`paths.rs:31`），
+/// 而 `[paths].data` 是**可配置项**。写死 `/var/lib/forkpanel/panel.db` 会在任何改过
+/// data 目录的部署上失效，而且失效得无声无息（黑名单看起来还在）。
+///
+/// 收录理由同 `master.key`：覆盖它 = 会话、审计、加密凭据、LLM 配置全毁，
+/// **面板即登录系统立刻不可登录**。
+///
+/// `db_path` 为 `None`（取不到运行时路径）时**一律判定为不敏感**：宁可漏挡一次也不
+/// 误挡整个数据目录——漏挡的那次会在文件页被明确拒绝，误挡会让数据目录变成黑洞。
 pub fn is_panel_db_path(s: &str, db_path: Option<&str>) -> bool {
     match db_path {
         Some(db) => !db.is_empty() && s == db,
         None => false,
     }
+}
+
+/// 收敛后的唯一敏感判定：静态黑名单 ∪ 面板库本体（运行时路径），
+/// 且对输入做 canonicalize 以拦截符号链接 / 路径穿越绕过。
+///
+/// 为什么需要它：`files.rs::ensure_not_sensitive` 与 `databases.rs::validate_sqlite_path`
+/// 曾各自手拼 `is_sensitive_path` + `is_panel_db_path`，后者只查静态黑名单——
+/// 持 `db.manage` 的账号即可把 SQLite 连接指向 `panel.db` 读出会话/凭据哈希。
+/// 收敛到此处后两端共用同一份判定，且 canonicalize 防止 `../panel.db` / 符号链接绕过。
+///
+/// `db_path` 为 `None` 时运行时判定退化为 false（与 `is_panel_db_path` 一致）。
+pub fn is_sensitive(p: &std::path::Path, db_path: Option<&std::path::Path>) -> bool {
+    let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = canon.to_string_lossy();
+    if is_sensitive_path_str(&s) {
+        return true;
+    }
+    let db = db_path.and_then(|d| {
+        std::fs::canonicalize(d)
+            .ok()
+            .map(|c| c.to_string_lossy().to_string())
+            .or_else(|| d.to_str().map(|x| x.to_string()))
+    });
+    is_panel_db_path(&s, db.as_deref())
 }
 
 /// 按**字符串**判定敏感（平台无关，供 linux 与 mock 共用）。

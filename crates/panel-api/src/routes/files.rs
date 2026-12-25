@@ -141,9 +141,7 @@ pub(crate) fn perm_octal(m: u32) -> String {
 ///    改过数据目录的部署上静默失效。
 pub(crate) fn ensure_not_sensitive(state: &Shared, p: &SafePath) -> Result<()> {
     let db_path = state.os.paths().sqlite_path();
-    if state.os.files().is_sensitive(p)
-        || panel_os::sensitive::is_panel_db_path(&p.as_path().to_string_lossy(), db_path.to_str())
-    {
+    if panel_os::sensitive::is_sensitive(p.as_path(), Some(db_path.as_path())) {
         return Err(PanelError::PermissionDenied("file.sensitive"));
     }
     Ok(())
@@ -1071,7 +1069,7 @@ mod tests {
     /// ⚠ 判据必须剔 `//` 注释行：本文件里解释敏感黑名单的注释很多，不剔的话
     /// 「删掉调用、留着注释」照样绿（判据指向错 = 恒绿守卫）。
     /// ⭐⭐ **动态判定接线守卫**：静态黑名单挡不住「路径可配」的那一个文件——
-    /// `panel.db` 的位置随 `[paths].data` 变。删掉 `is_panel_db_path` 这一行，
+    /// `panel.db` 的位置随 `[paths].data` 变。删掉 `is_sensitive` 这一行，
     /// 所有静态黑名单断言**仍然全绿**（它本来就不在黑名单里）。
     #[test]
     fn ensure_not_sensitive_also_checks_runtime_panel_db() {
@@ -1087,7 +1085,7 @@ mod tests {
             .expect("源码里找不到 ensure_not_sensitive（改名后请同步本守卫）");
         let body = &code[at..(at + 900).min(code.len())];
         assert!(
-            body.contains("is_panel_db_path"),
+            body.contains("is_sensitive"),
             "ensure_not_sensitive 缺少运行时面板库判定：删掉它不会让任何静态黑名单断言变红"
         );
         assert!(
