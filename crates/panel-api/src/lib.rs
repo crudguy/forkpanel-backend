@@ -20,7 +20,7 @@
 //! | 类别 | 方法 | 要求 |
 //! |---|---|---|
 //! | 重 IO | `read` / `read_to_string` / `write` / `copy` / `OpenOptions` / `remove_dir_all` / `rename` / `canonicalize` | async fn 里**必须**包进 `panel_os::fs::blocking(...)` 或 `tokio::task::spawn_blocking(...)` |
-//! | 微 IO | `create_dir_all` / `remove_file` / `metadata` / `read_dir` / `set_permissions` / `Permissions` | 元数据级快操作，允许直调；**总数钉死**，新增一处必须复审并更新守卫的 `MICRO_PIN` |
+//! | 微 IO | `create_dir_all` / `remove_file` / `metadata` / `read_dir` / `set_permissions` / `Permissions` | 元数据级快操作，允许直调；**必须按 (文件, 函数, 方法) 登记进守卫的 `MICRO_ALLOWLIST`**，未登记即失败 |
 //!
 //! `remove_file` 删几个 GB 的文件也很快（unlink 只摘目录项、不擦内容），别被
 //! 文件大小吓到；反过来 `copy` 一个整库、递归遍历/删解压目录，必须进阻塞池：

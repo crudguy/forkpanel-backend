@@ -38,6 +38,13 @@ guards:
 	# （用 `put` 直接打接口）都看不见「路径对、方法错」这一类，只能单独钉。
 	python3 ci/check-api-method.py
 	bash ci/check-permissions.sh
+	# 后端授权覆盖：枚举 routes.rs（+ serve.rs 的 /healthz、/metrics、SPA fallback）
+	# 每个 (方法, 路径)，要求 handler 内有 require(...) 或具名白名单条目（带理由）。
+	# 此前 check-permissions.sh 只比前端权限字符串：新写 handler 漏调 require
+	# 不会被任何脚本/测试拦下（登录即可越权）。--self-test 是负向对照：删一处
+	# require / 注册未登记路由 / 删注册行，三种变异都必须判红，否则主判据等于恒绿。
+	python3 ci/check-route-auth.py
+	python3 ci/check-route-auth.py --self-test
 	bash ci/check-docs-consistency.sh
 	bash ci/check-pkg-whitelist.sh
 	python3 ci/check_openapi.py
@@ -45,8 +52,11 @@ guards:
 	python3 ci/check_lock_unwrap.py
 	# 外部命令输出回显前必须过 panel_core::sanitize（nginx -t/certbot stderr
 	# 原样回显会泄露校验临时目录与 ACME 账户信息；message 在构造侧已拼好，
-	# API 边界再裁 detail 字段没用，只能钉构造点）
+	# API 边界再裁 detail 字段没用，只能钉构造点）。
+	# 判据：违例数 == 0 + 扫描面非空；例外必须按 (文件, 函数) 登记进具名豁免表
+	# （不再维护 TOTAL_PIN/SANITIZE_PIN 这类总量账本）。--self-test 是负向对照。
 	python3 ci/check-error-sanitize.py
+	python3 ci/check-error-sanitize.py --self-test
 	# 审计 append-only：030 触发器 + prune 令牌 + doctor 留痕四环接线
 	# （此前 append-only 只是注释自称，任何代码路径都能无痕删改）
 	python3 ci/check_audit_append_only.py
@@ -59,9 +69,11 @@ guards:
 	# 依赖审计 CI 接线：前后端 audit job 必须真跑 make audit、不得
 	# continue-on-error / needs / --ignore，工具缺失必须 exit 1
 	python3 ci/check_audit_wired.py
-	# 同步重 IO 不得留在 async 上下文：内容类/递归类必须在 blocking 池、
-	# 微 IO 白名单+计数钉死；顺带保住 panel-task 超时不是假象
+	# 同步重 IO 不得留在 async 上下文：内容类/递归类必须在 blocking 池；
+	# 微 IO 按 (文件, 函数, 方法) 具名登记（不再维护 MICRO_PIN 总量账本）；
+	# 顺带保住 panel-task 超时不是假象。--self-test 是负向对照。
 	python3 ci/check_sync_io.py
+	python3 ci/check_sync_io.py --self-test
 	# 前端单文件行数上限：挡住 .vue/.ts 无限膨胀（大视图的直接后果是"纯逻辑没法单测"）
 	bash ci/check-frontend-loc.sh
 	# 前端 UI 守卫（清单以 run-ui-guards.mjs 的 UI_GUARDS 为准，不在此写死数量）：
@@ -76,8 +88,10 @@ guards:
 	python3 ci/check_firewall_append_only.py
 	# F-02①：测试连接锁已保存 Endpoint、密钥只经 resolve_probe_key（留空回退已存）；行为测试挡不住把密钥发到非已保存 Endpoint
 	python3 ci/check_llm_test_tightening.py
-	# 阻塞子进程调用出口唯一性：run_sync 是同步的，裸调会钉住 tokio worker（Q-01）
+	# 阻塞子进程调用出口唯一性：run_sync 是同步的，裸调会钉住 tokio worker（Q-01）。
+	# 业务侧调用点按 (文件, 函数) 具名登记（不再用「≥4 处」这类总量）；--self-test 负向对照。
 	bash ci/check-blocking-calls.sh
+	bash ci/check-blocking-calls.sh --self-test
 	# 无终端初始化的引导令牌：仅 localhost 可取 + bootstrap 后即删 + 文件 0600。
 	# ⚠ 此前它是**孤儿守卫**：脚本写好却没人调用，且 [3] 的判据在 Q-07 搬迁后
 	#   一直指向已搬空的文件（恒红）⇒ 「守卫存在」不等于「守卫在跑」。

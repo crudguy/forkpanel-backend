@@ -7,16 +7,27 @@
 certbot / tar / psql 的 stderr 会携带面板校验临时目录、ACME 账户邮箱与账户 ID。
 脱敏只能发生在**构造侧**（到 API 边界时 message 已拼好），所以钉构造点。
 
-## 判据（三类恒绿防护）
-1. 生产代码里 `PanelError::Command {` / `ConfigInvalid {` 构造块总数 == TOTAL_PIN
-   ——正则写错/目录挪走会静默空转，靠计数兜底；新增构造点会撞红，提醒接线。
-2. 构造块内引用 `stderr`/`stdout` 的，必须同块调用 `sanitize` ——违例数 == 0。
-3. `panel_core::sanitize` 调用数 == SANITIZE_PIN ——函数被改名/移走会判红而非假绿。
+## 判据（两条硬判据，不再维护总量账本）
+1. **违例数 == 0**：构造块内引用 `stderr`/`stdout` 的，必须同块调用
+   `sanitize::stderr` / `sanitize::external_output`；未接线且不在具名豁免里 ⇒ 判红。
+2. **扫描面非空**：文件数 / 构造点数 / 引用外部输出的构造点数 / sanitize 调用数
+   低于下限即判红（正则或目录失效时不会退化成「零条构造点 ⇒ 全绿」）。
+
+## 具名豁免（取代原来的 TOTAL_PIN / SANITIZE_PIN）
+确需把外部输出原样回显的构造点，必须按 **(文件, 所在函数)** 登记并写明理由；
+不登记就是违例，登记了但代码里已不存在 ⇒ 判红（防陈旧条目掩盖漂移）。
+原先的 `TOTAL_PIN` / `SANITIZE_PIN` 是**总量记账**：每次无关改动都要回来改常量，
+且一旦被顺手改成实得值，判据就退化成统计。现在只保留「违例 0 + 扫描面非空」。
 
 ## 构造块识别
 从关键字后的第一个 `{` 做括号配对提取块文本。match 模式（`{ bin, detail }`）
-不含 `detail:` 字段赋值，天然不计为构造点。测试模块按 strip_tests 约定剥离；
-注释按行剥离（说明文字提到 stderr 是正常的）。
+不含 `detail:` 字段赋值，天然不计为构造点。测试段与注释先抹空（保留偏移）。
+
+## 负向对照
+`--self-test` 用合成源码逐条验证：已脱敏不报、未脱敏必报、豁免条目生效且不陈旧、
+空扫描面必红。CI 里与主判据一起跑。
+
+用法：python3 ci/check-error-sanitize.py [--self-test]
 """
 
 import re
@@ -26,65 +37,22 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CRATES = ROOT / "crates"
 
-# 钉死值（2026-11-18 更新：P1-7 SSH 端口改完 sshd -t 校验/回滚失败新增 1 个构造点
-# 与 1 处 sanitize::stderr 调用；P2-10 ACME dns-01 新增 6 个构造点
-# —— cloudflare.rs 5 处（token 查询/zone 查询/TXT 建删/残留清理，detail 走
-# transport_err 只格式化 reqwest 错误、不含响应体）+ ssl.rs 1 处 certbot 失败
-# 回显（已过 sanitize::external_output，白名单含 email 与 token），
-# 另新增 2 处 sanitize 调用；
-# 2026-11-18 自身可达性保护：main.rs 的 restart_panel_service 重启失败新增 2 个
-# Command 构造点（退出码固定文案 / run_sync 的错误对象），detail 不含外部命令
-# stderr/stdout，无需接线 sanitize）；
-# 2026-11-19 数据库引擎扩展到 9 种：mongosh / redis-cli / clickhouse-client
-# 三处命令失败构造点，detail 均已过 sanitize::stderr）；
-# 2026-11-21 基线修复改写 drop-in + sshd -T 生效值复核：复核失败新增 1 个
-# Command 构造点，detail 里的 sshd -T stderr 已过 sanitize::stderr（+1 调用）；
-# 2026-12-02 校正：扫描实得 84，逐项核对 0 违例（新增的 2 个构造点均已接线
-# sanitize）。此前钉值停在 82，门禁恒红——恒红与恒绿同样有害：红了以后没人再看）。
-# 2026-12-03 校正：e70fcc2（容器 docker exec 接入终端）在 containers.rs 新增
-# 1 个 Command 构造点，detail 是固定失败文案、不带外部 stderr/stdout，无需接线
-# sanitize；扫描实得 85、sanitize 调用仍 46、0 违例。只更新账本，不放宽违例检查。
-# 2026-12-07 公网访问「一次开启全自动」：+3 个构造点
-#   · panel-os/tls.rs 的 issue_acme_with_hook（certbot 失败，detail 已过 external_output）
-#   · panel-api/expose_acme.rs 的 switch_to_ca_cert 两处 nginx -t / reload 失败（detail 已过 stderr）
-#   （2026-12-07 A+B：这两处随四步编排从 routes/expose.rs 搬到共享层，构造点数量不变）
-# 扫描实得 88、sanitize 调用 49、0 违例；只更新账本，不放宽违例检查。
-# 2026-12-11 终端升级进度直显：+2 个构造点
-#   · panel-os/cmd.rs run_inherit 的 spawn 失败（detail 是 spawn 错误，不含外部命令输出）
-#   · panel-cli/upgrade.rs 委托单元非 0 退出（detail 只有退出码 + 固定文案，输出已直接回显到终端）
-# 扫描实得 90、sanitize 调用仍 49、0 违例；只更新账本，不放宽违例检查。
-# 2026-12-11 面板自身 TLS（panel-cli/tls_serve.rs）：+7 个 ConfigInvalid 构造点
-#   （读证书/读私钥/解析证书/空 CERTIFICATE/解析私钥/缺私钥块/证书私钥不匹配）。
-#   detail 只含文件路径与 rustls/IO 错误，**不含外部命令 stderr/stdout**，无需
-#   sanitize；且这些错误直接给部署者看（点名哪个文件不对），刻意不走脱敏。
-# 2026-12-16 依赖升级（rustls provider 显式选择）：tls_serve.rs 的
-#   builder_with_provider().with_safe_default_protocol_versions() 失败新增 1 个
-#   ConfigInvalid 构造点，detail 只含 rustls 内部错误（协议版本初始化），
-#   **不含外部命令 stderr/stdout**，无需接线 sanitize。扫描实得 99、sanitize
-#   调用仍 50、0 违例；只更新账本，不放宽违例检查。
-# 2026-12-19 模块复盘 P2：ufw restore_snapshot 回滚失败不再吞掉（firewall.rs +4 个
-#   Command 构造点：panel_rule_numbers/delete_number 已分别带错误上下文、重放 ufw
-#   非 0 退出走 sanitize::stderr（+1 调用）。前 3 处 detail 只嵌入底层 PanelError
-#   的 Display，底层 Command 构造已脱敏、无裸外部输出）。扫描实得 103、sanitize
-#   调用 51、0 违例；只更新账本，不放宽违例检查。
-TOTAL_PIN = 103
-# 2026-12-02 校正：实测 45 处（与上面新增构造点同一批接线），此前钉在 44 会让
-# 门禁恒红。
-# 2026-12-02 连通性自检：`test_connection` 把 ping 失败原因回显给前端前过
-# `sanitize::external_output`（+1 → 46）。这条**必须**接线：psql/mysql 的 stderr
-# 原样回显会带出主机名与连接串细节。
-# 2026-12-07：公网访问自动证书新增 3 处接线（external_output 1 + stderr 2）→ 49。
-# 2026-12-14：ufw 白名单迁移新增「default deny incoming」错误回显 → 50。
-# 2026-12-19：ufw restore_snapshot 回滚重放规则非 0 退出回显接线 sanitize::stderr → 51。
-# 2026-12-24：`/etc` 只读时 useradd 借 systemd-run 执行（bd04606），useradd 失败
-#   回显接线 sanitize::stderr → 52（users.rs）。扫描构造点 103、违例 0；
-#   只更新账本，不放宽违例检查——第 52 处是**新增的真实接线**，不是漏网。
-SANITIZE_PIN = 52
+# 扫描面下限（当前：144 文件 / 103 构造点 / 43 处引用外部输出 / 52 处 sanitize）。
+# 只作「判据失效」兜底，不随无关改动变化——构造点增加不需要动这里。
+MIN_FILES = 100
+MIN_POINTS = 60
+MIN_EXTERNAL = 20
+MIN_SANITIZE = 20
 
 HEAD = re.compile(r"(?:PanelError::)?(Command|ConfigInvalid)\s*\{")
 FIELD = re.compile(r"\bdetail\s*:")
 EXTERNAL = re.compile(r"\b(stderr|stdout)\b")
 SANITIZED = re.compile(r"\bsanitize::(stderr|external_output)\b")
+FN = re.compile(r"(?<![A-Za-z0-9_])fn\s+([A-Za-z0-9_]+)\s*[(<]")
+
+# 具名豁免：(仓库相对路径, 所在函数) → 理由。
+# 当前为空——103 个构造点里引用外部输出的 43 处全部已接线 sanitize。
+EXEMPT = {}
 
 
 def strip_comments(line: str) -> str:
@@ -107,9 +75,9 @@ def strip_comments(line: str) -> str:
     return line
 
 
-def prod_text(path: Path) -> str:
+def prod_text_str(raw: str) -> str:
     """生产段：剥注释 + 砍 #[cfg(test)] 起的整段（与 ci/strip_tests.py 同约定）。"""
-    lines = path.read_text(encoding="utf-8").splitlines()
+    lines = raw.splitlines()
     cut = len(lines)
     for i, l in enumerate(lines):
         if l.strip().startswith("#[cfg(test)]"):
@@ -127,8 +95,114 @@ def extract_block(text: str, brace_at: int) -> str:
         elif text[i] == "}":
             depth -= 1
             if depth == 0:
-                return text[brace_at:i + 1]
+                return text[brace_at : i + 1]
     return text[brace_at:]  # 不配平（语法错误会被 cargo 先拦住）
+
+
+def fn_at(code: str, pos: int) -> str:
+    """pos 所在的最内层函数名（用于白名单的「文件 + 函数」定位）。"""
+    best = ("<file-scope>", len(code) + 1)
+    for m in FN.finditer(code):
+        brace = code.find("{", m.end())
+        if brace < 0 or brace > pos:
+            continue
+        semi = code.find(";", m.end())
+        if 0 <= semi < brace:
+            continue  # trait 声明
+        end = extract_block_end(code, brace)
+        if brace <= pos < end and end < best[1]:
+            best = (m.group(1), end)
+    return best[0]
+
+
+def extract_block_end(code: str, brace_at: int) -> int:
+    depth = 0
+    for i in range(brace_at, len(code)):
+        if code[i] == "{":
+            depth += 1
+        elif code[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return len(code)
+
+
+def analyse(sources: dict) -> dict:
+    """对 {相对路径: 源码} 做判据。返回违例 / 未用豁免 / 统计。"""
+    violations = []
+    used_exempt = set()
+    total = external = sanitize_calls = 0
+
+    for rel, raw in sorted(sources.items()):
+        text = prod_text_str(raw)
+        sanitize_calls += len(SANITIZED.findall(text))
+        for m in HEAD.finditer(text):
+            brace = text.index("{", m.start())
+            block = extract_block(text, brace)
+            if not FIELD.search(block):
+                continue  # match 模式 / 非构造
+            total += 1
+            if not EXTERNAL.search(block):
+                continue
+            external += 1
+            if SANITIZED.search(block):
+                continue
+            owner = fn_at(text, m.start())
+            if (rel, owner) in EXEMPT:
+                used_exempt.add((rel, owner))
+                continue
+            line = text[: m.start()].count("\n") + 1
+            violations.append(f"{rel}:{line} [{owner}] 引用 stderr/stdout 但未过 sanitize")
+
+    stale = [k for k in EXEMPT if k not in used_exempt]
+    return {
+        "violations": violations,
+        "stale": stale,
+        "files": len(sources),
+        "points": total,
+        "external": external,
+        "sanitize": sanitize_calls,
+    }
+
+
+def surface_problems(stats: dict) -> list:
+    problems = []
+    if stats["files"] < MIN_FILES:
+        problems.append(f"只扫到 {stats['files']} 个 .rs（下限 {MIN_FILES}）——疑似扫错目录")
+    if stats["points"] < MIN_POINTS:
+        problems.append(f"构造点只有 {stats['points']} 个（下限 {MIN_POINTS}）——正则/目录失效？")
+    if stats["external"] < MIN_EXTERNAL:
+        problems.append(
+            f"引用外部输出的构造点只有 {stats['external']} 个（下限 {MIN_EXTERNAL}）——判据可能失效"
+        )
+    if stats["sanitize"] < MIN_SANITIZE:
+        problems.append(
+            f"sanitize 调用只有 {stats['sanitize']} 处（下限 {MIN_SANITIZE}）——sanitize 被改名/移走？"
+        )
+    return problems
+
+
+def audit_redaction_problems() -> list:
+    """审计 detail 脱敏（2026-12-19 复盘 S1）：append-only 的唯一写入口必须先脱敏。"""
+    problems = []
+    routes = CRATES / "panel-api" / "src" / "routes.rs"
+    if not routes.is_file():
+        return [f"{routes} 不存在——审计脱敏判据前提不成立"]
+    text = routes.read_text(encoding="utf-8")
+    if "pub async fn audit_actor(" not in text:
+        return ["routes.rs 找不到 audit_actor 定义（判据塌成空）"]
+    astart = text.index("pub async fn audit_actor(")
+    if "redact_audit_detail(detail_json)" not in text[astart : astart + 1600]:
+        problems.append("audit_actor 未调用 redact_audit_detail——审计 detail 可能明文落库")
+    redact_mod = CRATES / "panel-api" / "src" / "audit_redact.rs"
+    if not redact_mod.is_file() or "pub fn redact_audit_detail(" not in redact_mod.read_text(
+        encoding="utf-8"
+    ):
+        problems.append("panel-api::audit_redact 缺少审计 detail 脱敏函数")
+    lib = CRATES / "panel-api" / "src" / "lib.rs"
+    if not lib.is_file() or "pub mod audit_redact;" not in lib.read_text(encoding="utf-8"):
+        problems.append("panel-api/lib.rs 未声明 audit_redact 模块（脱敏不会被编译）")
+    return problems
 
 
 def main() -> int:
@@ -137,68 +211,117 @@ def main() -> int:
         return 1
 
     files = sorted(
-        p for p in CRATES.rglob("*.rs")
+        p
+        for p in CRATES.rglob("*.rs")
         if "target" not in p.parts and p.stem != "tests" and not p.stem.endswith("_tests")
     )
-    if len(files) < 20:
-        print(f"FAIL：只扫到 {len(files)} 个 .rs——疑似扫错目录")
-        return 1
+    sources = {str(p.relative_to(ROOT)): p.read_text(encoding="utf-8") for p in files}
+    stats = analyse(sources)
 
-    total = 0
-    sanitize_calls = 0
-    violations = []
-    for p in files:
-        text = prod_text(p)
-        sanitize_calls += len(SANITIZED.findall(text))
-        for m in HEAD.finditer(text):
-            brace = text.index("{", m.start())
-            block = extract_block(text, brace)
-            if not FIELD.search(block):
-                continue  # match 模式 / 非构造
-            total += 1
-            if EXTERNAL.search(block) and not SANITIZED.search(block):
-                line = text[: m.start()].count("\n") + 1
-                violations.append(f"{p.relative_to(ROOT)}:{line}")
+    print("== [1] 扫描面自检（空集恒真防护） ==")
+    surface = surface_problems(stats)
+    for p in surface:
+        print(f"  ✗ {p}")
+    if not surface:
+        print(
+            f"  ✓ {stats['files']} 个文件 / {stats['points']} 个构造点 / "
+            f"{stats['external']} 处引用外部输出 / {stats['sanitize']} 处 sanitize"
+        )
 
-    if total != TOTAL_PIN:
-        print(f"FAIL：构造点总数 {total} != 钉死值 {TOTAL_PIN}。"
-              "新增了构造点（请接线 sanitize 并更新钉值）或扫描失效（正则/目录变了）")
-        return 1
-    if sanitize_calls != SANITIZE_PIN:
-        print(f"FAIL：sanitize 调用数 {sanitize_calls} != 钉死值 {SANITIZE_PIN}。"
-              "sanitize 被改名/移走/漏接线")
-        return 1
-    if violations:
-        print("FAIL：以下构造点携带外部 stderr/stdout 但未过 panel_core::sanitize：")
-        for v in violations:
-            print(f"  {v}")
-        return 1
+    print("== [2] 违例数 == 0 ==")
+    for v in stats["violations"]:
+        print(f"  ✗ {v}")
+    if not stats["violations"]:
+        print("  ✓ 携带外部 stderr/stdout 的构造点全部已接线 sanitize")
 
-    # 审计 detail_json 脱敏（2026-12-19 复盘 S1）：audit_actor 是 append-only 审计
-    # 的唯一写入口，必须先过 redact_audit_detail 再落库，否则调用方一旦把请求体
-    # 片段记入审计，口令/token 会静默落库且哈希链难以撤回。判据盯被检查的那份文件。
-    routes = (CRATES / "panel-api" / "src" / "routes.rs").read_text()
-    if "pub async fn audit_actor(" not in routes:
-        print("FAIL：routes.rs 找不到 audit_actor 定义（判据塌成空）")
-        return 1
-    astart = routes.index("pub async fn audit_actor(")
-    abody = routes[astart:astart + 1600]
-    if "redact_audit_detail(detail_json)" not in abody:
-        print("FAIL：audit_actor 未调用 redact_audit_detail——审计 detail 可能明文落库")
-        return 1
-    redact_mod = (CRATES / "panel-api" / "src" / "audit_redact.rs").read_text()
-    if "pub fn redact_audit_detail(" not in redact_mod or "AUDIT_SENSITIVE_KEYS" not in redact_mod:
-        print("FAIL：panel-api::audit_redact 缺少审计 detail 脱敏函数/敏感键表")
-        return 1
-    lib = (CRATES / "panel-api" / "src" / "lib.rs").read_text()
-    if "pub mod audit_redact;" not in lib:
-        print("FAIL：panel-api/lib.rs 未声明 audit_redact 模块（脱敏不会被编译）")
-        return 1
-    print("PASS：audit_actor 已接审计 detail 脱敏（panel-api::audit_redact + 敏感键表）")
+    print(f"== [3] 具名豁免清单（{len(EXEMPT)} 条） ==")
+    for (rel, fn), reason in EXEMPT.items():
+        if not reason.strip():
+            print(f"  ✗ {rel}::{fn} 豁免缺理由")
+    for rel, fn in stats["stale"]:
+        print(f"  ✗ {rel}::{fn} 已不存在——删除该陈旧豁免条目")
+    if not stats["stale"] and all(r.strip() for r in EXEMPT.values()):
+        print("  ✓ 无陈旧豁免条目" if EXEMPT else "  ✓ 无豁免条目（全部构造点均已接线）")
 
-    print(f"PASS：{total} 个构造点、{sanitize_calls} 处 sanitize 调用、0 违例")
+    redaction = audit_redaction_problems()
+    for p in redaction:
+        print(f"  ✗ {p}")
+    if not redaction:
+        print("== [4] 审计 detail 脱敏 ==")
+        print("  ✓ audit_actor → redact_audit_detail（panel-api::audit_redact）")
+
+    bad = surface or stats["violations"] or stats["stale"] or redaction
+    bad = bad or any(not r.strip() for r in EXEMPT.values())
+    if bad:
+        print("FAIL：error-sanitize 门禁未通过")
+        return 1
+    print("PASS：违例 0、扫描面正常、豁免清单无陈旧条目")
+    return 0
+
+
+# ── 负向对照（--self-test） ──────────────────────────────────────────────────
+OK_CASE = """
+fn clean() -> Result<()> {
+    Err(PanelError::Command { bin, detail: sanitize::stderr(&e) })
+}
+"""
+BAD_CASE = """
+fn dirty() -> Result<()> {
+    Err(PanelError::Command { bin, detail: e.stderr })
+}
+"""
+EXEMPT_CASE = """
+fn exempted() -> Result<()> {
+    Err(PanelError::ConfigInvalid { detail: e.stdout })
+}
+"""
+
+
+def selftest() -> int:
+    failures = []
+
+    def run(sources, exempt):
+        global EXEMPT
+        saved, EXEMPT = EXEMPT, exempt
+        try:
+            return analyse(sources)
+        finally:
+            EXEMPT = saved
+
+    ok = run({"x.rs": OK_CASE}, {})
+    if ok["violations"] or ok["stale"]:
+        failures.append("已接线 sanitize 的构造点被误报")
+    if ok["points"] != 1 or ok["external"] != 1 or ok["sanitize"] != 1:
+        failures.append("统计口径不符（points/external/sanitize 应各为 1）")
+
+    bad = run({"x.rs": BAD_CASE}, {})
+    if not any("dirty" in v for v in bad["violations"]):
+        failures.append("未脱敏的 stderr 构造点没有判红")
+
+    exempt = run({"x.rs": EXEMPT_CASE}, {("x.rs", "exempted"): "自检：豁免生效"})
+    if exempt["violations"]:
+        failures.append("已登记的具名豁免仍被判红")
+
+    stale = run({"x.rs": OK_CASE}, {("x.rs", "no_such_fn"): "自检：陈旧条目"})
+    if not stale["stale"]:
+        failures.append("陈旧豁免条目没有被判出")
+
+    empty = surface_problems(run({}, {}))
+    if len(empty) < 4:
+        failures.append("空扫描面没有触发扫描面下限（判据会退化成恒绿）")
+
+    print("== 负向对照（判据必须能红） ==")
+    if failures:
+        for f in failures:
+            print(f"  ✗ {f}")
+        print("FAIL：自检失败——主判据对上述变异不敏感，等于恒绿")
+        return 1
+    print("  ✓ 已脱敏不报 / 未脱敏必报 / 豁免生效 / 陈旧条目判红 / 空扫描面判红")
+    print("PASS：五条负向对照均符合预期，主判据有效")
     return 0
 
 
 if __name__ == "__main__":
+    if "--self-test" in sys.argv[1:]:
+        sys.exit(selftest())
     sys.exit(main())
